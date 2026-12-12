@@ -236,10 +236,10 @@ CREATE TABLE nodes (
     system_uuid TEXT,
     hostname TEXT,
     arch TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'discovering', -- discovering | booting | online | offline | warning | disabled
+    status TEXT NOT NULL DEFAULT 'discovering', -- discovering | booting | online | offline | disabled (warning reserved for v2)
     ip_address TEXT,
-    pinned_image_id TEXT REFERENCES images(id),
-    last_booted_image_id TEXT REFERENCES images(id),
+    pinned_image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
+    last_booted_image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
     last_seen_at DATETIME,
     created_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
@@ -289,7 +289,31 @@ CREATE TABLE image_tags (
     required BOOLEAN NOT NULL DEFAULT 0,
     PRIMARY KEY (image_id, tag)
 );
+
+-- Runtime key/value settings (WORK_PLAN §3 item 1): e.g. ssh_pubkey pasted
+-- in the Web UI quick-setup banner, falling back to FF_SSH_PUBKEY.
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+-- Connected Git image-definition repositories (WORK_PLAN §3 item 2),
+-- backing GET/POST /api/v1/git/repos and POST /api/v1/git/sync.
+CREATE TABLE git_repos (
+    id TEXT PRIMARY KEY,
+    url TEXT UNIQUE NOT NULL,
+    branch TEXT NOT NULL DEFAULT 'main',
+    poll_interval_sec INTEGER NOT NULL DEFAULT 300,
+    last_commit TEXT,
+    last_synced_at DATETIME,
+    last_error TEXT,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
 ```
+
+The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
+[`internal/store/migrations/001_init.sql`](../internal/store/migrations/001_init.sql).
 
 ---
 
@@ -310,8 +334,10 @@ CREATE TABLE image_tags (
 - `GET /api/v1/images` / `POST /api/v1/images` — List or create custom OCI images with tags and priority.
 - `PATCH /api/v1/images/{id}` / `DELETE /api/v1/images/{id}` — Update tags/priority/default flag or remove image.
 - `POST /api/v1/images/{id}/build` — Trigger an OCI pull/build and `squashfs` repack; stream/fetch build logs.
+- `GET /api/v1/images/{id}/logs` — Returns build status + log output (live lines also arrive as `build` events on the SSE stream).
 - `GET /api/v1/git/repos` / `POST /api/v1/git/repos` / `POST /api/v1/git/sync` — Configure Git repositories and trigger sync of `image.yaml` + `Containerfile` definitions.
 - `GET /api/v1/selection/preview` — Simulate tag-based image selection across all discovered nodes for the Web UI.
+- `GET /api/v1/settings` / `PATCH /api/v1/settings` — Runtime key/value settings (currently `ssh_pubkey`), persisted in the `settings` table.
 
 ---
 
