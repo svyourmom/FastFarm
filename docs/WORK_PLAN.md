@@ -63,9 +63,10 @@ FastFarm/
 │   ├── main.go                          # Config loading (FF_*), startup banner, graceful shutdown
 │   └── config.go                        # Env parsing & defaults
 ├── internal/
-│   ├── core/                            # [W0 types/ports] [W1A pure domain logic]
+│   ├── core/                            # [W0 types/ports/dto] [W1A pure domain logic]
 │   │   ├── types.go                     # Node, HardwareReport, Image, GitRepo, Settings, Event
 │   │   ├── ports.go                     # Store, EventBus, ImageBuilder, PXEHealthProvider interfaces
+│   │   ├── dto.go                       # HTTP/SSE wire DTOs (CheckinRequest, NodeDTO, PXEHealthDTO, ...)
 │   │   ├── lifecycle.go                 # State transitions (discovering/booting/online/offline/disabled)
 │   │   ├── tagger.go                    # HardwareReport -> normalized lowercase #tags
 │   │   ├── selector.go                  # Deterministic scoring: (matched_tags * 10) + priority + tie-breakers
@@ -119,6 +120,8 @@ FastFarm/
 
 ## 3. Contract Additions Spotted for Wave 0 Freeze
 
+> **Status**: ✅ Landed in Wave 0 — `settings` + `git_repos` tables are in `internal/store/migrations/001_init.sql`; the logs endpoint is defined by `ImageLogsDTO` in `internal/core/dto.go` and listed in DESIGN_SPEC §7.
+
 To keep frontend and backend tracks aligned with both [DESIGN_SPEC.md](./DESIGN_SPEC.md) and [GETTING_STARTED.md](./GETTING_STARTED.md), Wave 0 must include these three small additions in the initial schema and API contract:
 
 1. **`settings` table + `/api/v1/settings` (`GET` / `PATCH`)**: Stores runtime settings such as `ssh_pubkey` pasted in the Web UI quick-setup banner (falling back to `FF_SSH_PUBKEY`).
@@ -143,7 +146,7 @@ To keep frontend and backend tracks aligned with both [DESIGN_SPEC.md](./DESIGN_
 
 | Track | Milestone | Owned Paths | Key Deliverables | Exit Verification Gate |
 | :--- | :--- | :--- | :--- | :--- |
-| **1A: Core Engine** | M2 / M3 | `internal/core/` (except `types.go`, `ports.go`) | State transition rules, auto-tagger (`0x10de`→`#nvidia`, `0x1002`→`#amd`, `0x0207`/Mellanox→`#infiniband`, arch, `#mem-64g+`, `#mem-256g+`, `#nvme`), deterministic scorer `(matched*10)+priority` + tie-breakers + `PreviewSelection`. | `go test -race -v ./internal/core/...` with >= 90% coverage across scoring tie-breaks and edge cases. |
+| **1A: Core Engine** | M2 / M3 | `internal/core/` (except `types.go`, `ports.go`, `dto.go`) | State transition rules, auto-tagger (`0x10de`→`#nvidia`, `0x1002`→`#amd`, `0x0207`/Mellanox→`#infiniband`, arch, `#mem-64g+`, `#mem-256g+`, `#nvme`), deterministic scorer `(matched*10)+priority` + tie-breakers + `PreviewSelection`. | `go test -race -v ./internal/core/...` with >= 90% coverage across scoring tie-breaks and edge cases. |
 | **1B: SQLite Store** | M1 / M2 | `internal/store/` | WAL setup, automatic migration runner, CRUD for nodes/reports/tags/images/git_repos/settings, cascading delete for re-discovery. | `go test -race -v ./internal/store/...` verifying foreign keys, WAL mode, delete-and-rediscover flow. |
 | **1C: Event Bus** | M1 | `internal/events/` | Non-blocking fan-out pub/sub + ring buffer for initial SSE replay, clean channel teardown on client disconnect. | `go test -race -v ./internal/events/...` including concurrent publish/subscribe stress test. |
 | **1D: PXE & Net** | M1 | `internal/pxe/` | Smart LAN interface detector (respects `FF_BIND_INTERFACE`, skips loopback/docker/tailscale), embedded TFTP (`UDP/69`) with conflict diagnostics & request counters, iPXE script renderer (`Discovery`, `Image`, `Disabled`→`exit`). | `go test -race -v ./internal/pxe/...` testing iPXE script output for every state + TFTP read round-trip on ephemeral port. |
