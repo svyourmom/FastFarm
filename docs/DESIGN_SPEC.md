@@ -1,0 +1,395 @@
+# FastFarm — Design Specification
+
+## 0. Mission
+
+FastFarm exists to turn bare-metal hardware into a functional compute cluster as rapidly and effortlessly as possible. Designed for homelabs, small offices, and compact research environments, it scales pragmatically from a single node to a few racks without the operational overhead of enterprise provisioning suites.
+
+### Guiding Principles
+- **Speed to First Compute**: Prioritize zero-friction defaults so operators can bring up a working environment in minutes rather than days.
+- **Iterate from Real Results**: Deliver solid baseline compute performance immediately, enabling operators to run workloads, identify bottlenecks, and refine images and tuning on subsequent iterations.
+- **Day-1 Workload & Accelerator Readiness (Roadmap)**: When native Kubernetes clustering lands, newly provisioned clusters will boot ready on Day 1 for benchmarking and standard Helm-based deployments, with turnkey options to pre-enable the **NVIDIA GPU Operator** or **AMD ROCm GPU Operator** matched to discovered hardware.
+
+> **Documentation-Driven Development**: [GETTING_STARTED.md](./GETTING_STARTED.md) is the normative user-workflow contract for MVP. All code, defaults, API responses, and Web UI states must conform to it.
+
+---
+
+## 1. Overview
+
+**FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single standard container image deployed via Docker Compose (`network_mode: host`).
+
+It automates bare-metal node onboarding and stateless OS provisioning with a **zero-friction, works-out-of-the-box** default setup:
+1. The user's existing router/DHCP server points PXE clients (Options `66`/`67`) at the FastFarm container.
+2. An unknown node PXE-boots into a lightweight **Discovery OS** served by FastFarm.
+3. The Discovery OS collects basic hardware inventory and posts it to FastFarm.
+4. FastFarm registers the node, derives hardware tags (e.g., `#nvidia`), selects the best matching boot image, and transitions the node into that image.
+5. Once booted, the target OS calls back with its live IP and active image so the operator immediately sees the node turn **Green (`Online`)** in the Web UI.
+
+### Scope
+
+| Area | MVP (v1) | Future (v2+) |
+| :--- | :--- | :--- |
+| **Deployment & Networking** | Single container via `docker compose` (`network_mode: host`), single LAN assumed with router DHCP pointing to FastFarm | **Dual-network support** (management + isolated compute/PXE network) & optional built-in DHCP/ProxyDHCP |
+| **PXE / Boot** | Embedded TFTP (`UDP/69`) + HTTP iPXE server (`TCP/8080`) + live PXE activity feed | Router DHCP/PXE setup helpers & auto-config integrations, Secure Boot / HTTPS boot |
+| **Discovery** | Bundled minimal Linux initramfs gathering core hardware basics | Pluggable custom metric probes & benchmarks |
+| **Images** | Auto-prepared default image + Web UI & Git-defined OCI (`Containerfile` / registry) → `squashfs` pipeline | Image import/export (QCOW2, offline `.tar.zst` bundles) & registry caching |
+| **Scheduling** | Web UI-managed tag-weighted image selection + manual node pinning | Policy rules, cluster pools, quota limits |
+| **Web UI & Auth** | Embedded Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering WIP) with **no login/auth by default** | Multi-user management, authentication & RBAC |
+| **Clustering** | Placeholder **Clustering** page in Web UI marked WIP | Boot bare-metal nodes directly into a managed **Kubernetes (K8s)** cluster with Day-1 Helm & GPU operator options |
+| **Node Health** | `discovering` / `booting` / `online` / `offline` / `disabled` states; delete node to force re-discovery | `warning` flag in Node Inventory forcing dedicated **Diagnostics Image** boot |
+| **Secrets** | Optional default SSH public key injected via Web UI or `FF_SSH_PUBKEY` | Cross-image **Key Broker** (SSH, Munge, WireGuard, K8s join tokens, API tokens) |
+
+---
+
+## 2. System Architecture
+
+FastFarm runs as a single container bundling the control plane, TFTP + HTTP iPXE boot services, OCI-to-netboot builder, image store, embedded Web UI, and embedded database. In MVP, FastFarm assumes the user's existing LAN router/DHCP server points PXE clients (`next-server` / Option 66 and `bootfile` / Option 67) at the FastFarm host IP.
+
+```mermaid
+flowchart LR
+    Router["Existing LAN Router (DHCP Opt 66/67)"]
+    Node["Bare-Metal Node (PXE / iPXE)"]
+    Git["Git Repo (image.yaml + Containerfile)"]
+    Reg["OCI Registry (Optional)"]
+    subgraph Container["FastFarm Container (network_mode: host)"]
+        TFTP["Embedded TFTP (UDP 69)"]
+        HTTP["HTTP Server (iPXE, Images, API, Web UI)"]
+        Engine["Selection Engine (Tag Matcher)"]
+        Builder["Git Sync & OCI-to-SquashFS Builder"]
+        DB["SQLite (WAL)"]
+        Store["Image & Asset Volume (/data/images)"]
+    end
+
+    Node <-->|"1. DHCP Lease + Next-Server"| Router
+    Node <-->|"2. Fetch iPXE (TFTP)"| TFTP
+    Node <-->|"3. Fetch Boot Script & OS (HTTP)"| HTTP
+    Node -->|"4. POST checkin & ready"| HTTP
+    Git -->|"Poll / Webhook"| Builder
+    Reg -->|"Pull OCI Image"| Builder
+    Builder --> DB
+    Builder --> Store
+    HTTP <--> Engine
+    Engine <--> DB
+    HTTP <--> Store
+```
+
+### Internal Components
+- **Embedded TFTP Server (`UDP/69`)**: Auto-detects the host's primary LAN interface/IP (unless overridden via `FF_BIND_INTERFACE`) and serves `undionly.kpxe` (BIOS) and `ipxe.efi` (UEFI), chainloading immediately to HTTP for speed.
+- **HTTP Boot, API & Web UI Server (`TCP/8080`)**: Serves dynamic `/boot/{mac}.ipxe` scripts, the bundled Discovery OS (`vmlinuz` + `initrd`), boot images, the management REST API, a live PXE/boot activity stream, and an embedded Web UI (no auth required out of the box).
+- **Git Sync & OCI-to-SquashFS Builder**: Syncs declarative image definitions (`image.yaml` + `Containerfile`) from Git or pulls OCI images from registries, extracts `/boot/vmlinuz` and `initrd`, and packs the rootfs into a read-only `squashfs` image under `/data/images`.
+- **Selection Engine**: Evaluates node state, manual pins, and derived hardware tags against image tag definitions to choose the boot target.
+- **Embedded State Store**: SQLite (WAL mode) mounted on a persistent host volume (`/data/db/fastfarm.db`).
+
+---
+
+## 3. Node Boot & Discovery Lifecycle
+
+```mermaid
+sequenceDiagram
+    participant N as Bare-Metal Node
+    participant R as LAN Router (DHCP)
+    participant FF as FastFarm
+
+    N->>R: DHCP Request (PXE)
+    R-->>N: IP + Option 66 (FastFarm IP) + Option 67 (ipxe.efi / undionly.kpxe)
+    N->>FF: TFTP Fetch iPXE -> HTTP GET /boot/{mac}.ipxe
+    alt Node is Unknown
+        FF-->>N: Boot Discovery OS (state -> discovering)
+        N->>N: Collect hardware basics (CPU, RAM, PCI/GPU, NICs, Disks)
+        N->>FF: POST /api/v1/checkin (JSON hardware report)
+        FF->>FF: Register node, extract #tags, select image
+        FF-->>N: 200 OK (assigned image metadata)
+        N->>N: Reboot (or kexec) into assigned image
+    else Node is Known
+        FF-->>N: iPXE script for assigned/selected image (state -> booting)
+        N->>FF: Fetch kernel + initrd + squashfs rootfs over HTTP
+        N->>N: Boot workload OS in RAM
+        N->>FF: POST /api/v1/nodes/{mac}/ready (IP + booted image -> state: online)
+    end
+```
+
+### Discovery OS (MVP)
+- Bundled directly inside the FastFarm container and staged to `/data/discovery/` on startup.
+- Minimal RAM-resident Linux (`vmlinuz` + BusyBox/Alpine `initramfs`, target < 40 MB).
+- Runs a single idempotent inventory script at boot using standard Linux interfaces (`/proc/cpuinfo`, `/proc/meminfo`, `/sys/class/net`, `/sys/bus/pci/devices`, `/sys/block`, DMI/SMBIOS).
+- **MVP Metrics Collected**:
+  - `mac_addresses` (primary boot MAC + all NICs with link speeds)
+  - `system_uuid`, `manufacturer`, `product_name`
+  - `arch` (`x86_64`, `arm64`)
+  - `cpu_model`, `cpu_cores`, `cpu_threads`
+  - `memory_mib`
+  - `pci_devices` (vendor ID, device ID, class, human-readable summary — e.g., NVIDIA/AMD GPUs, Mellanox/InfiniBand NICs)
+  - `block_devices` (name, size, transport: NVMe/SATA/SAS)
+- Posts JSON to `http://<fastfarm-host>:<port>/api/v1/checkin`, waits for `200 OK`, and reboots (with exponential backoff retry if unreachable).
+
+### Boot Confirmation & Heartbeat (MVP)
+- The default starter image (and FastFarm's standard initramfs/boot hook for custom images) runs a lightweight `fastfarm-ready` agent after networking comes up.
+- It calls `POST /api/v1/nodes/{mac}/ready` with its live IPv4 address and booted image name, then sends a lightweight heartbeat every 30 seconds.
+- FastFarm marks the node **Green (`online`)** upon receipt and transitions it to **Gray (`offline`)** if heartbeats are missed for > 90 seconds.
+
+---
+
+## 4. Image Management & Tag-Based Selection
+
+### Default Starter Image
+FastFarm automatically prepares a lightweight default Linux netboot image (`default`, minimal Alpine/Debian live rootfs with SSH enabled and `fastfarm-ready` callback baked in) on first launch. If an SSH public key is configured (via Web UI or `FF_SSH_PUBKEY`), FastFarm passes it at boot so operators can SSH in immediately.
+
+### Web UI & Git-Backed Management
+Image management and tag-based selection are user-managed from the **Web UI**, with **Git repository sync** so custom image definitions and tags can live as version-controlled code:
+- **Web UI**: Create/edit/delete images, paste or point to OCI references / `Containerfile`s, manage `#tags` and `required_tags`, adjust `priority` weights, toggle `enabled`/`is_default`, pin specific nodes, monitor build logs, trigger Git syncs, and preview live tag-match scoring against all discovered nodes before rebooting anything.
+- **Git-Backed Definitions**: Users connect one or more Git repositories (polling or webhook sync). Each image lives in a directory containing a declarative `image.yaml` alongside an optional `Containerfile` (or an external `oci_ref` in `image.yaml`). Git-synced images appear in the Web UI with their commit SHA and build status, while still allowing UI-managed local images and node pins.
+
+Example Git repository layout:
+```text
+fastfarm-images/
+├── gpu-cuda/
+│   ├── image.yaml        # name, #nvidia tag, priority, kernel_args
+│   └── Containerfile     # installs kernel, initramfs tools, NVIDIA drivers, workload stack
+└── cpu-compute/
+    ├── image.yaml        # can reference a pre-built oci_ref instead of a local Containerfile
+    └── Containerfile
+```
+
+Example `image.yaml`:
+```yaml
+name: gpu-cuda-ubuntu24
+arch: x86_64
+priority: 20
+source:
+  containerfile: ./Containerfile # or oci_ref: ghcr.io/svyourmom/hpc-cuda:24.04
+tags:
+  - "#nvidia"
+  - "#cuda"
+required_tags:
+  - "#nvidia"
+kernel_args: "console=ttyS0 quiet"
+```
+
+### OCI-to-SquashFS Build Pipeline (MVP)
+For every custom image (defined via Web UI or Git):
+1. **Acquire Rootfs**:
+   - If `oci_ref` is specified → pull the OCI image layers for the target `arch` (e.g., via `skopeo` / OCI library).
+   - If `Containerfile` is specified → build locally (e.g., via rootless `buildah` / BuildKit) with layer caching under `/data/cache/oci`.
+2. **Extract Boot Artifacts**:
+   - Locate `/boot/vmlinuz*` and `/boot/initrd*` (or `initramfs*`) inside the exported rootfs and copy them to `/data/images/<id>/`.
+   - Validate that a netboot-capable initramfs (able to fetch and mount HTTP `squashfs` into RAM/overlayfs) is present, or inject a standard FastFarm initramfs overlay.
+3. **Pack Rootfs**:
+   - Generate `/data/images/<id>/rootfs.squashfs` using `mksquashfs` (zstd compression), excluding `/boot`, `/tmp`, and package caches.
+4. **Atomic Swap**:
+   - Write to a staging directory and atomically swap into place so booting nodes never see partial builds; record build status, digest, and logs in SQLite.
+
+### Custom Image Properties
+- `name`, `version`, and `source` (`ui` | `git`, plus `git_repo_url` / `git_path` / `git_commit`)
+- `oci_ref` or `containerfile_path`, plus `build_status` (`pending` | `building` | `ready` | `failed`) and `oci_digest`
+- `kernel_path`, `initrd_path`, `rootfs_path` (under `/data/images/<id>/`), and optional `kernel_args`
+- `tags`: List of tags such as `#nvidia`, `#amd`, `#infiniband`, `#arm64`, `#highmem`
+- `required_tags` (optional): Tags a node **must** have to be eligible (prevents booting a GPU-specific image on a CPU-only node)
+- `priority` (integer, default `0`): Tie-breaker weight
+- `enabled` (boolean)
+
+### Auto-Tag Extraction (from First-Boot Report)
+FastFarm maps raw hardware attributes into normalized lowercase `#tags` stored on the node (users can also add/remove manual node tags in the Web UI):
+- PCI vendor `0x10de` → `#nvidia` (plus optional model family tags like `#nvidia-h100`, `#nvidia-v100`)
+- PCI vendor `0x1002` (display/accel class) → `#amd`
+- PCI class `0x0207` or Mellanox/ConnectX HCA → `#infiniband`
+- Architecture → `#x86_64` or `#arm64`
+- Memory thresholds → e.g., `#mem-64g+`, `#mem-256g+`
+- NVMe presence → `#nvme`
+
+### Selection Algorithm (Deterministic)
+When `/boot/{mac}.ipxe` is requested for a registered node:
+1. **State Override**:
+   - If `status == disabled` → exit iPXE (`#!ipxe\nexit`) to fall through to local disk.
+   - *(v2)* If `status == warning` → force-select the configured `#diagnostics` image.
+2. **Manual Pin**:
+   - If `pinned_image_id` is set and `build_status == ready` → serve that image directly.
+3. **Tag Scoring**:
+   - Filter images where `enabled == 1`, `build_status == ready`, `arch` matches, and all `required_tags` are present on the node.
+   - Compute score for each candidate image:
+     $$\text{score} = (\text{matched\_tags} \times 10) + \text{priority}$$
+   - Exclude images with `matched_tags == 0` unless the image is marked `is_default`.
+4. **Tie-Breaking**:
+   - Highest `score` → highest `matched_tags` → highest `priority` → most recently updated → fallback to `is_default` image.
+
+---
+
+## 5. Web Interface (MVP)
+
+FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`.
+
+- **Zero-Friction Default**: **No login or authentication** is required by default in MVP—`docker compose up` auto-detects the LAN interface/IP, prepares the default image, and immediately exposes a working UI on the LAN. Multi-user accounts and auth are deferred to v2+.
+- **System Health & Preflight Bar**: Always-visible top strip summarizing TFTP/HTTP readiness, detected interface/IP, Discovery OS & Default Image status, and optional one-paste default SSH public key (linking into the **PXE Management** page for full details).
+- **Core Views**:
+  1. **Node Status Dashboard**: Live overview of all cluster nodes showing hostname/MAC, explicit lifecycle badge (`Discovering` / `Booting` / `Online` / `Offline` / `Disabled`, plus `Warning` in v2), live IP address with copyable `ssh root@<ip>` command, derived `#tags`, active image, and a **Live PXE Activity Feed** streaming boot transitions in real time.
+  2. **Image Management**: Create, edit, enable/disable, and delete custom images; configure OCI refs or Git repositories (`image.yaml` + `Containerfile`); edit `#tags`, `required_tags`, priority, and default image; trigger builds and view build logs; run the live tag-selection preview against discovered nodes.
+  3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot. *(v2 Roadmap: this view will also expose the **Flag Warning / Diagnostics Next Boot** control.)*
+  4. **PXE Management**: Detailed PXE service health panel showing TFTP (`UDP/69`) and HTTP (`TCP/8080`) listener status, detected interface/IP, staged bootloaders (`undionly.kpxe`, `ipxe.efi`), Discovery OS & Default Image readiness, live TFTP/iPXE request counters & recent errors, and a copy-ready **Router DHCP Settings** card (Options `66` & `67`). *(v2 Roadmap: interactive router DHCP/PXE setup guides, router auto-config integrations, and dual-network / built-in DHCP controls.)*
+  5. **Clustering *(WIP in MVP)***: Dedicated top-level page present in navigation and clearly marked as a work-in-progress placeholder in MVP, laying out the upcoming **Kubernetes (K8s) cluster bootstrapping** workflow.
+
+---
+
+## 6. Data Model (SQLite)
+
+```sql
+CREATE TABLE nodes (
+    id TEXT PRIMARY KEY,
+    mac TEXT UNIQUE NOT NULL,
+    system_uuid TEXT,
+    hostname TEXT,
+    arch TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'discovering', -- discovering | booting | online | offline | warning | disabled
+    ip_address TEXT,
+    pinned_image_id TEXT REFERENCES images(id),
+    last_booted_image_id TEXT REFERENCES images(id),
+    last_seen_at DATETIME,
+    created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE node_reports (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    hardware_json TEXT NOT NULL,
+    custom_metrics_json TEXT, -- Reserved for v2 custom metrics
+    reported_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE node_tags (
+    node_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'auto', -- auto | manual
+    PRIMARY KEY (node_id, tag)
+);
+
+CREATE TABLE images (
+    id TEXT PRIMARY KEY,
+    name TEXT UNIQUE NOT NULL,
+    arch TEXT NOT NULL DEFAULT 'x86_64',
+    oci_ref TEXT,
+    containerfile_path TEXT,
+    oci_digest TEXT,
+    build_status TEXT NOT NULL DEFAULT 'pending', -- pending | building | ready | failed
+    build_log TEXT,
+    kernel_path TEXT,
+    initrd_path TEXT,
+    rootfs_path TEXT,
+    kernel_args TEXT,
+    priority INTEGER NOT NULL DEFAULT 0,
+    is_default BOOLEAN NOT NULL DEFAULT 0,
+    is_diagnostics BOOLEAN NOT NULL DEFAULT 0, -- Reserved for v2 warning mode
+    enabled BOOLEAN NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'ui', -- ui | git
+    git_repo_url TEXT,
+    git_path TEXT,
+    git_commit TEXT,
+    updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE image_tags (
+    image_id TEXT NOT NULL REFERENCES images(id) ON DELETE CASCADE,
+    tag TEXT NOT NULL,
+    required BOOLEAN NOT NULL DEFAULT 0,
+    PRIMARY KEY (image_id, tag)
+);
+```
+
+---
+
+## 7. API Surface (MVP)
+
+### Boot & Discovery Endpoints (Node-Facing)
+- `GET /boot/{mac}.ipxe` — Returns dynamic iPXE boot script based on node state and image selection (transitions unknown node to `discovering`, known node to `booting`).
+- `POST /api/v1/checkin` — Accepts hardware JSON from Discovery OS, updates node/tags, returns selected image info.
+- `POST /api/v1/nodes/{mac}/ready` — Called on boot completion and as a 30s heartbeat by the booted OS with its live IP and booted image name; transitions node to `online`.
+- `GET /assets/{image_id}/{file}` — Streams kernel, initrd, and `rootfs.squashfs` over HTTP.
+
+### Management API (Web UI / CLI-Facing)
+- `GET /api/v1/pxe/health` — Returns detailed PXE health (detected interface/IP, TFTP/HTTP listener status, staged bootloaders, Discovery OS & Default Image readiness, request counters, and router Option 66/67 values).
+- `GET /api/v1/events` — Server-Sent Events (SSE) stream for the Live PXE Activity Feed and real-time node state updates.
+- `GET /api/v1/nodes` / `GET /api/v1/nodes/{id}` — List nodes, status, live IP, derived tags, latest hardware report, and selected image.
+- `PATCH /api/v1/nodes/{id}` — Update `hostname`, `status`, `pinned_image_id`, or manual `tags`.
+- `DELETE /api/v1/nodes/{id}` — Delete node record to force Discovery OS auto-re-explore on next boot.
+- `GET /api/v1/images` / `POST /api/v1/images` — List or create custom OCI images with tags and priority.
+- `PATCH /api/v1/images/{id}` / `DELETE /api/v1/images/{id}` — Update tags/priority/default flag or remove image.
+- `POST /api/v1/images/{id}/build` — Trigger an OCI pull/build and `squashfs` repack; stream/fetch build logs.
+- `GET /api/v1/git/repos` / `POST /api/v1/git/repos` / `POST /api/v1/git/sync` — Configure Git repositories and trigger sync of `image.yaml` + `Containerfile` definitions.
+- `GET /api/v1/selection/preview` — Simulate tag-based image selection across all discovered nodes for the Web UI.
+
+---
+
+## 8. Deployment (Docker Compose)
+
+In MVP, FastFarm runs on a single LAN with `network_mode: host` and assumes the user's existing router/DHCP server points PXE clients at the FastFarm host IP.
+
+```yaml
+services:
+  fastfarm:
+    image: ghcr.io/svyourmom/fastfarm:latest
+    container_name: fastfarm
+    network_mode: host
+    restart: unless-stopped
+    cap_add:
+      - NET_BIND_SERVICE
+    environment:
+      FF_BIND_INTERFACE: "" # Optional: auto-detects primary LAN interface if omitted
+      FF_HTTP_PORT: 8080
+      FF_SSH_PUBKEY: "" # Optional: injected into default starter image
+      FF_DATA_DIR: /data
+    volumes:
+      - ./data:/data
+```
+
+### Host Directory Layout (`/data`)
+- `/data/db/fastfarm.db` — SQLite database
+- `/data/discovery/` — Discovery OS `vmlinuz` and `initrd.img`
+- `/data/images/<image_id>/` — Built `vmlinuz`, `initrd.img`, and `rootfs.squashfs`
+- `/data/cache/oci/` — Cached OCI layers for fast rebuilds
+- `/data/git/` — Cloned Git image-definition repositories
+- `/data/keys/` — *(v2)* Encrypted key vault storage
+
+---
+
+## 9. Future Roadmap (v2+)
+
+### 9.1 Dual-Network Support & Router DHCP/PXE Helpers
+- **Dual-Network Container Setup**: Support separating a management/LAN interface (Web UI, Git/OCI pulls) from an isolated cluster/provisioning interface (TFTP/PXE/image streaming), with optional built-in DHCP or ProxyDHCP on the provisioning network.
+- **Router Setup Assistance (PXE Page)**: Interactive vendor-specific setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and optional router API integrations to configure DHCP Options `66`/`67` directly from the **PXE Management** page.
+
+### 9.2 Kubernetes (K8s) Cluster Bootstrapping
+- Managed from the **Clustering** page in the Web UI: define a cluster, assign nodes (manually or via `#tags`) to `control-plane` and `worker` roles (e.g., `#nvidia` and `#amd` nodes auto-labeled as GPU workers), and select a K8s-ready netboot image (such as k3s, Talos-style, or kubeadm-based OCI image).
+- On boot, FastFarm delivers role config and join tokens via the Key Broker so bare-metal nodes automatically initialize or join the Kubernetes cluster and expose a downloadable `kubeconfig` in the UI.
+- **Day-1 Add-ons**: Clusters bootstrap ready for benchmarking and standard Helm-based installs, with opt-in Day-1 deployment of the **NVIDIA GPU Operator** and/or **AMD ROCm GPU Operator** matched to discovered cluster hardware.
+
+### 9.3 Multi-User Management & Authentication
+- Optional opt-in authentication (local users + OIDC/SSO) with role-based access control (Admin, Operator, Read-Only Viewer) and API tokens, while preserving single-user/no-auth mode as an easy default for isolated lab clusters.
+
+### 9.4 Image Import & Export
+- **Import**: Upload or point to external **QCOW2 / raw disk images** (e.g., upstream cloud images or Packer outputs) or pre-built FastFarm `.tar.zst` bundles; run an ingest pipeline to extract kernel/initrd and convert the root partition into `rootfs.squashfs`.
+- **Export**: Export any built FastFarm image (including `image.yaml` metadata, `vmlinuz`, `initrd`, and `rootfs.squashfs`) as a portable `.tar.zst` archive for air-gapped clusters, backups, or migration between FastFarm instances.
+
+### 9.5 Custom Discovery Metrics
+- Allow users to drop executable probe scripts into `/data/probes/` (e.g., `10-gpu-health.sh`, `20-ib-link.sh`).
+- Discovery OS fetches `/api/v1/probes` at boot, executes them with timeouts, and attaches their JSON output to `custom_metrics_json`.
+- Tag extraction rules can match on custom metrics (e.g., `#gpu-healthy`, `#ib-100g`).
+
+### 9.6 Node `warning` Flag & Diagnostics Boot
+- Exposed directly in the **Node Inventory** UI (or via API/automated health trigger): flagging a node as `warning` overrides all normal image pins and tag scores.
+- On next boot, `/boot/{mac}.ipxe` serves the image flagged `is_diagnostics = 1` (a specialized diagnostics OS running RAM, GPU, storage, and NIC tests).
+- The diagnostics OS posts test results to `POST /api/v1/diagnostics/{mac}` and holds the node in `warning` until an operator (or passing threshold) transitions it back to `ready`.
+
+### 9.7 Cross-Image Key & Secret Sharing
+- Introduce a **Key Vault** table (`keys` + `key_bindings` scoped to `global`, `#tag`, or specific `node_id`) storing encrypted secrets (SSH host/authorized keys, Slurm/Munge keys, WireGuard keys, K8s join tokens, API tokens).
+- On boot, FastFarm mints a short-lived, single-use **boot token** embedded in the iPXE script / kernel cmdline (or fetched via initrd).
+- A tiny boot agent present in any compatible image calls `GET /api/v1/keys/bundle` with that one-time token (validated against source IP/MAC and TTL) to materialize keys into `/etc/` or `/run/secrets/` in RAM—keeping OS images completely stateless and free of baked-in secrets.
+
+---
+
+## 10. Suggested Tech Stack & MVP Milestones
+
+- **Backend**: Go (single static binary, strong libraries for TFTP, HTTP, and SQLite; embeds the Web UI via `embed.FS`).
+- **OCI Builder**: `skopeo` / `buildah` (or Go OCI image libraries) + `squashfs-tools` (`mksquashfs`) bundled in the FastFarm container.
+- **Discovery OS**: Alpine Linux or Buildroot minimal `initramfs` built via a reproducible Dockerfile stage.
+
+### Milestones
+1. **M1 — Boot Skeleton & PXE Health**: Docker Compose container with auto-detected LAN interface, embedded TFTP (`UDP/69`) + HTTP iPXE (`TCP/8080`), `/api/v1/pxe/health`, and SSE activity feed.
+2. **M2 — Discovery Loop**: Bundled Discovery OS boots, collects hardware basics, posts to `/api/v1/checkin`, registers node and `#tags` in SQLite.
+3. **M3 — Default Image, Boot-Ready Callback & OCI Pipeline**: Auto-prepared default image boots and calls `/api/v1/nodes/{mac}/ready` (turning nodes **Green/Online** with live IP + SSH); OCI images (`oci_ref` or Git `Containerfile` + `image.yaml`) build into netboot `squashfs` and win selection via tag scoring.
+4. **M4 — Web UI (No-Auth Default)**: Embedded Web UI conforming to [GETTING_STARTED.md](./GETTING_STARTED.md): Node Status Dashboard + Live PXE Feed, Image Management, Node Inventory, PXE Management, and Clustering (WIP).
