@@ -18,7 +18,10 @@ coverage.txt
 
 # Web UI
 web/node_modules/
-web/dist/
+# dist/* (not dist/) so the committed web/dist/index.html placeholder can keep
+# `go build ./...` working before `make ui-build`; the real build overwrites it.
+web/dist/*
+!web/dist/index.html
 
 # Environment & OS
 .env
