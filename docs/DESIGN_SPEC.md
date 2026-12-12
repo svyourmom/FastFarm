@@ -214,7 +214,7 @@ When `/boot/{mac}.ipxe` is requested for a registered node:
 
 ## 5. Web Interface (MVP)
 
-FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`.
+FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`. See [UI_LAYOUT.md](./UI_LAYOUT.md) for detailed page wireframes, status tokens, component hierarchy, API/SSE bindings, and the `web/` file layout.
 
 - **Zero-Friction Default**: **No login or authentication** is required by default in MVP—`docker compose up` auto-detects the LAN interface/IP, prepares the default image, and immediately exposes a working UI on the LAN. Multi-user accounts and auth are deferred to v2+.
 - **System Health & Preflight Bar**: Always-visible top strip summarizing TFTP/HTTP readiness, detected interface/IP, Discovery OS & Default Image status, and optional one-paste default SSH public key (linking into the **PXE Management** page for full details).
@@ -389,6 +389,8 @@ services:
 - **Discovery OS**: Alpine Linux or Buildroot minimal `initramfs` built via a reproducible Dockerfile stage.
 
 ### Milestones
+See [WORK_PLAN.md](./WORK_PLAN.md) for the Contract-First Wave work-splitting plan, target repository/package layout, parallel track ownership boundaries, and verification gates mapping to these milestones.
+
 1. **M1 — Boot Skeleton & PXE Health**: Docker Compose container with auto-detected LAN interface, embedded TFTP (`UDP/69`) + HTTP iPXE (`TCP/8080`), `/api/v1/pxe/health`, and SSE activity feed.
 2. **M2 — Discovery Loop**: Bundled Discovery OS boots, collects hardware basics, posts to `/api/v1/checkin`, registers node and `#tags` in SQLite.
 3. **M3 — Default Image, Boot-Ready Callback & OCI Pipeline**: Auto-prepared default image boots and calls `/api/v1/nodes/{mac}/ready` (turning nodes **Green/Online** with live IP + SSH); OCI images (`oci_ref` or Git `Containerfile` + `image.yaml`) build into netboot `squashfs` and win selection via tag scoring.

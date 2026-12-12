@@ -1,0 +1,197 @@
+# FastFarm — Work-Splitting Method, Repository Layout & Execution Plan
+
+> **Purpose**: Defines *how* FastFarm MVP (`M1`–`M4`) is decomposed into parallel, conflict-free workstreams, specifies the exact repository and package layout, and documents the verification gates required before merging each slice.
+
+---
+
+## 1. Work-Splitting Method: Contract-First Wave Execution
+
+FastFarm's **Modular Monolith (Ports & Adapters)** architecture maps cleanly onto a **Contract-First Wave** method designed for parallel human or AI-agent execution:
+
+1. **Freeze Shared Contracts First (Wave 0 — Serial)**:
+   - Before any parallel work begins, land a single small PR establishing `go.mod`, domain types (`internal/core/types.go`), port interfaces (`internal/core/ports.go`), the complete SQLite migration DDL, and shared HTTP/SSE JSON DTOs.
+   - Because every adapter talks only through `internal/core` interfaces and the API DTO contract, downstream packages can be built and unit-tested completely in isolation using lightweight fakes/mocks.
+2. **Strict File-Ownership Boundaries**:
+   - Every parallel track owns a **disjoint set of directories/files**. No two active tracks edit the same file during a wave, eliminating merge conflicts when workers run in separate git branches/worktrees.
+3. **Bounded Work Packets + Deterministic Verification Gates**:
+   - Each work packet corresponds to one focused PR with a fresh context, explicit acceptance criteria, and automated exit gates (`go vet ./...`, `go test -race ./...`, `npm run build`, or integration tests).
+   - A separate **Verifier** step (or CI + reviewer agent) checks conformance against [GETTING_STARTED.md](./GETTING_STARTED.md), [DESIGN_SPEC.md](./DESIGN_SPEC.md), and [UI_LAYOUT.md](./UI_LAYOUT.md) before merging into `main`.
+
+```mermaid
+flowchart TD
+    W0["Wave 0: Contract Freeze & Scaffold<br/>(go.mod, core types/ports, DDL, API DTOs)"]
+
+    subgraph W1["Wave 1: Parallel Foundation Tracks (Disjoint Dirs)"]
+        T1A["1A: internal/core<br/>State machine, tagger, scorer"]
+        T1B["1B: internal/store<br/>SQLite WAL + repos"]
+        T1C["1C: internal/events<br/>In-process pub/sub + ring buffer"]
+        T1D["1D: internal/pxe<br/>NIC detect, TFTP, iPXE, health"]
+        T1E["1E: discovery/<br/>Discovery OS + fastfarm-ready"]
+        T1F["1F: web/<br/>Embedded SPA per UI_LAYOUT.md"]
+    end
+
+    subgraph W2["Wave 2: Parallel Integration & Pipeline Tracks"]
+        T2A["2A: internal/builder<br/>Default OS + OCI-to-SquashFS"]
+        T2B["2B: internal/gitsync<br/>Git sync + image.yaml parser"]
+        T2C["2C: internal/api + cmd/fastfarm<br/>REST/Boot/SSE wiring + sweeper"]
+    end
+
+    subgraph W3["Wave 3: Container Packaging & E2E Verification"]
+        T3A["3A: Multi-stage Dockerfile + Bootloaders"]
+        T3B["3B: Full Lifecycle E2E & Contract Audit"]
+    end
+
+    W0 --> T1A & T1B & T1C & T1D & T1E & T1F
+    T1A & T1B & T1C --> T2A & T2B
+    T1A & T1B & T1C & T1D & T1F --> T2C
+    T1E & T2A & T2B & T2C --> T3A --> T3B
+```
+
+---
+
+## 2. Target Repository & Package Layout
+
+Every directory maps 1-to-1 to a track so ownership is unambiguous:
+
+```text
+FastFarm/
+├── go.mod / go.sum                      # [W0] Go 1.23+ module definition
+├── Makefile                             # [W0] dev, test, lint, ui-build, docker targets
+├── Dockerfile                           # [W3] Multi-stage image (Go + Web + Discovery + iPXE + Builder tools)
+├── docker-compose.yml                   # Existing zero-config Compose file
+├── cmd/fastfarm/                        # [W2C] Entrypoint & dependency wiring
+│   ├── main.go                          # Config loading (FF_*), startup banner, graceful shutdown
+│   └── config.go                        # Env parsing & defaults
+├── internal/
+│   ├── core/                            # [W0 types/ports] [W1A pure domain logic]
+│   │   ├── types.go                     # Node, HardwareReport, Image, GitRepo, Settings, Event
+│   │   ├── ports.go                     # Store, EventBus, ImageBuilder, PXEHealthProvider interfaces
+│   │   ├── lifecycle.go                 # State transitions (discovering/booting/online/offline/disabled)
+│   │   ├── tagger.go                    # HardwareReport -> normalized lowercase #tags
+│   │   ├── selector.go                  # Deterministic scoring: (matched_tags * 10) + priority + tie-breakers
+│   │   └── *_test.go                    # Table-driven unit tests
+│   ├── store/                           # [W1B] SQLite (WAL) persistence
+│   │   ├── db.go                        # Open WAL, pragmas, embedded SQL migrations
+│   │   ├── migrations/001_init.sql      # nodes, node_reports, node_tags, images, image_tags, git_repos, settings
+│   │   ├── nodes.go                     # Node + report + tag repository methods
+│   │   ├── images.go                    # Image + image_tags repository methods
+│   │   ├── git_repos.go                 # Git repo repository methods
+│   │   ├── settings.go                  # Key-value settings (e.g., default ssh_pubkey)
+│   │   └── *_test.go                    # Temp-dir SQLite tests
+│   ├── events/                          # [W1C] In-process pub/sub bus
+│   │   ├── bus.go                       # Thread-safe Subscribe/Publish + bounded ring buffer (last 200)
+│   │   └── bus_test.go
+│   ├── pxe/                             # [W1D] Network detect, TFTP, iPXE, health
+│   │   ├── netdetect.go                 # Auto-detect primary LAN NIC/IPv4 (skip lo/docker/tailscale)
+│   │   ├── tftp.go                      # Embedded UDP/69 TFTP server + port conflict reporting + counters
+│   │   ├── ipxe.go                      # Dynamic /boot/{mac}.ipxe script renderer (Discovery/Image/Exit)
+│   │   ├── health.go                    # Aggregates TFTP/HTTP/NIC/asset readiness + Option 66/67 info
+│   │   └── *_test.go
+│   ├── builder/                         # [W2A] Image build & default starter OS pipeline
+│   │   ├── pipeline.go                  # OCI pull (skopeo) / build (buildah) -> kernel/initrd -> mksquashfs
+│   │   ├── default_image.go             # Auto-prepares /data/images/default on first launch
+│   │   ├── atomic.go                    # Staging dir + atomic directory swap
+│   │   └── *_test.go                    # Unit tests with mock command runner
+│   ├── gitsync/                         # [W2B] Declarative Git image repo sync
+│   │   ├── parser.go                    # Parses image.yaml + validates Containerfile / oci_ref
+│   │   ├── syncer.go                    # Clone/pull polling loop + manual/webhook sync trigger
+│   │   └── *_test.go
+│   └── api/                             # [W2C] HTTP router, handlers, SSE, static SPA
+│       ├── server.go                    # Route registration, middleware, embed.FS SPA fallback
+│       ├── boot_handlers.go             # GET /boot/{mac}.ipxe, POST /api/v1/checkin, POST /nodes/{mac}/ready, GET /assets/*
+│       ├── node_handlers.go             # GET/PATCH/DELETE /api/v1/nodes/*
+│       ├── image_handlers.go            # CRUD /api/v1/images, POST build, GET logs, GET /selection/preview
+│       ├── git_handlers.go              # GET/POST /api/v1/git/repos, POST /api/v1/git/sync
+│       ├── pxe_handlers.go              # GET /api/v1/pxe/health, GET/PATCH /api/v1/settings, GET /api/v1/events (SSE)
+│       ├── sweeper.go                   # Background 15s ticker marking nodes offline if heartbeat > 90s
+│       └── *_test.go                    # httptest API contract tests
+├── discovery/                           # [W1E] Bundled Discovery OS & node ready agent
+│   ├── Dockerfile.discovery             # Builds minimal Alpine/BusyBox initramfs (< 40 MB)
+│   ├── init                             # PID 1 boot script (bring up DHCP, run scanner, POST checkin, reboot)
+│   ├── scan.sh                          # Collects CPU, RAM, PCI/GPU, NICs, block devices, DMI -> JSON
+│   └── fastfarm-ready.sh                # Boot-ready callback + 30s heartbeat script for target OS images
+└── web/                                 # [W1F] Embedded Web UI (detailed in docs/UI_LAYOUT.md)
+    ├── embed.go
+    └── src/ ...
+```
+
+---
+
+## 3. Contract Additions Spotted for Wave 0 Freeze
+
+To keep frontend and backend tracks aligned with both [DESIGN_SPEC.md](./DESIGN_SPEC.md) and [GETTING_STARTED.md](./GETTING_STARTED.md), Wave 0 must include these three small additions in the initial schema and API contract:
+
+1. **`settings` table + `/api/v1/settings` (`GET` / `PATCH`)**: Stores runtime settings such as `ssh_pubkey` pasted in the Web UI quick-setup banner (falling back to `FF_SSH_PUBKEY`).
+2. **`git_repos` table**: Persists configured Git repositories (`id`, `url`, `branch`, `poll_interval_sec`, `last_commit`, `last_synced_at`, `last_error`) backing `GET/POST /api/v1/git/repos` and `POST /api/v1/git/sync`.
+3. **`GET /api/v1/images/{id}/logs`**: Returns build status + log output (or streams live build lines via SSE `build_log` events) to power the inline build log viewer in Image Management.
+
+---
+
+## 4. Detailed Wave & Track Breakdown
+
+### Wave 0 — Contract Freeze & Repo Scaffold *(Serial, 1 PR)*
+- **Owns**: `go.mod`, `Makefile`, `internal/core/types.go`, `internal/core/ports.go`, `internal/store/migrations/001_init.sql`
+- **Deliverables**:
+  - Go module initialized (`go 1.23`), SQLite driver selected (recommend pure-Go `modernc.org/sqlite` so cross-arch `linux/amd64` + `linux/arm64` static builds need no CGO).
+  - Exact JSON struct tags for every request/response DTO (`CheckinRequest`, `ReadyRequest`, `NodeDTO`, `ImageDTO`, `PXEHealthDTO`, `SelectionPreviewDTO`, `EventDTO`, `SettingsDTO`).
+  - Core port interfaces frozen so Wave 1 tracks compile independently.
+- **Exit Gate**: `go vet ./...` and `go build ./...` pass on `main`.
+
+---
+
+### Wave 1 — Parallel Foundation Tracks *(Up to 6 Parallel Workers)*
+
+| Track | Milestone | Owned Paths | Key Deliverables | Exit Verification Gate |
+| :--- | :--- | :--- | :--- | :--- |
+| **1A: Core Engine** | M2 / M3 | `internal/core/` (except `types.go`, `ports.go`) | State transition rules, auto-tagger (`0x10de`→`#nvidia`, `0x1002`→`#amd`, `0x0207`/Mellanox→`#infiniband`, arch, `#mem-64g+`, `#mem-256g+`, `#nvme`), deterministic scorer `(matched*10)+priority` + tie-breakers + `PreviewSelection`. | `go test -race -v ./internal/core/...` with >= 90% coverage across scoring tie-breaks and edge cases. |
+| **1B: SQLite Store** | M1 / M2 | `internal/store/` | WAL setup, automatic migration runner, CRUD for nodes/reports/tags/images/git_repos/settings, cascading delete for re-discovery. | `go test -race -v ./internal/store/...` verifying foreign keys, WAL mode, delete-and-rediscover flow. |
+| **1C: Event Bus** | M1 | `internal/events/` | Non-blocking fan-out pub/sub + ring buffer for initial SSE replay, clean channel teardown on client disconnect. | `go test -race -v ./internal/events/...` including concurrent publish/subscribe stress test. |
+| **1D: PXE & Net** | M1 | `internal/pxe/` | Smart LAN interface detector (respects `FF_BIND_INTERFACE`, skips loopback/docker/tailscale), embedded TFTP (`UDP/69`) with conflict diagnostics & request counters, iPXE script renderer (`Discovery`, `Image`, `Disabled`→`exit`). | `go test -race -v ./internal/pxe/...` testing iPXE script output for every state + TFTP read round-trip on ephemeral port. |
+| **1E: Discovery OS** | M2 / M3 | `discovery/` | Minimal Alpine/BusyBox `initramfs` build (`< 40 MB`), `scan.sh` producing valid `CheckinRequest` JSON with retry backoff, `fastfarm-ready.sh` ready callback + 30s heartbeat + SSH pubkey injection hook. | Script unit tests against mock `/proc` & `/sys` fixtures + container build producing `vmlinuz` & `initrd.img`. |
+| **1F: Embedded Web UI** | M4 | `web/` | Full SPA matching [UI_LAYOUT.md](./UI_LAYOUT.md): Health bar + SSH key popover, Node Status Dashboard + Live PXE Feed, Image Management + Tag Preview + Logs, Node Inventory + Inspector Drawer, PXE Management + Option 66/67 card, Clustering WIP. Uses mock fixture mode during Wave 1. | `npm run typecheck && npm run build` produces `web/dist/` cleanly; `web/embed.go` compiles with Go. |
+
+---
+
+### Wave 2 — Integration & Build Pipelines *(Up to 3 Parallel Workers)*
+
+| Track | Milestone | Owned Paths | Key Deliverables | Exit Verification Gate |
+| :--- | :--- | :--- | :--- | :--- |
+| **2A: Image Builder** | M3 | `internal/builder/` | Default starter image preparation into `/data/images/default/` on first boot, OCI pull (`skopeo`) & `Containerfile` build (`buildah`), `/boot/vmlinuz*` + `initrd*` extraction, `mksquashfs` (zstd), atomic swap, live build log capture + SSE event publishing. | `go test -race -v ./internal/builder/...` with fake command executor verifying atomic swap & failure rollback. |
+| **2B: Git Sync** | M3 | `internal/gitsync/` | `image.yaml` parser (validated against `examples/images/gpu-cuda/image.yaml`), shallow git clone/pull poller, manual/webhook sync trigger updating `images` + `image_tags` and queueing builds on commit change. | `go test -race -v ./internal/gitsync/...` against local temp bare git repo with commit updates. |
+| **2C: API & Main Wiring** | M1–M4 | `internal/api/`, `cmd/fastfarm/` | All node-facing & management HTTP routes, SSE `/api/v1/events`, asset streaming with Range support, 90s offline heartbeat sweeper, startup banner matching `GETTING_STARTED.md` verbatim, embedded `web/dist/` serving. | `go test -race -v ./internal/api/... ./cmd/...` exercising full HTTP lifecycle via `httptest`. |
+
+---
+
+### Wave 3 — Packaging & End-to-End Verification *(Serial Integration)*
+
+1. **Track 3A — Multi-Stage `Dockerfile` & Asset Bundling**:
+   - Stage 1: Build `web/dist/` (Node)
+   - Stage 2: Build static `fastfarm` Go binary (embedding `web/dist/`)
+   - Stage 3: Build Discovery OS (`vmlinuz` + `initrd.img`) and bundle `undionly.kpxe` + `ipxe.efi`
+   - Stage 4: Final runtime image containing `fastfarm`, `skopeo`, `buildah`, `squashfs-tools`, Discovery OS, and iPXE bootloaders for `linux/amd64` and `linux/arm64`.
+2. **Track 3B — End-to-End Contract Verification**:
+   - Boot container via `docker compose up -d` and assert startup log banner matches `GETTING_STARTED.md`.
+   - Automated E2E simulation script verifying:
+     1. `GET /api/v1/pxe/health` returns all green + Option `66`/`67`.
+     2. Unknown MAC `GET /boot/{mac}.ipxe` → Discovery script (`discovering`) + SSE event.
+     3. `POST /api/v1/checkin` with NVIDIA GPU JSON → node registered, `#nvidia` extracted, image assigned.
+     4. Known MAC `GET /boot/{mac}.ipxe` → assigned image script (`booting`).
+     5. `POST /api/v1/nodes/{mac}/ready` → node `online` with live IP.
+     6. Heartbeat silence (>90s, shortened in test config) → transitions to `offline`.
+     7. `DELETE /api/v1/nodes/{id}` → subsequent `/boot/{mac}.ipxe` serves Discovery OS again.
+   - Optional manual/QEMU PXE smoke test on a Linux VM network.
+
+---
+
+## 5. How to Execute This Plan (Modern Agent Workflow)
+
+Rather than a single unattended bash loop (`while :; do ...`), execute this plan using a **Coordinator + Specialized Workers + Verifier** model:
+
+1. **Run Wave 0 directly** and verify `go build ./...` passes before spawning parallel workers.
+2. **Fan out Wave 1 tracks in isolated branches/worktrees** — each worker receives:
+   - Its exact track scope & owned paths from Section 4,
+   - The normative docs (`GETTING_STARTED.md`, `DESIGN_SPEC.md`, `UI_LAYOUT.md`, `WORK_PLAN.md`),
+   - The frozen `internal/core/types.go` and `ports.go` contracts,
+   - Its exact exit verification command.
+3. **Gate every merge on a fresh-context Verifier**: Run the track's test gate + verify no files outside the track's owned paths were modified + check contract compliance.
+4. **Repeat for Wave 2**, then run **Wave 3** integration & E2E verification.

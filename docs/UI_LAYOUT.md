@@ -1,0 +1,275 @@
+# FastFarm — Web UI Layout & Interaction Specification (MVP)
+
+> **Purpose**: This document defines the concrete page layout, component hierarchy, visual states, and API/SSE bindings for FastFarm's embedded Web UI (`web/`). It complements [GETTING_STARTED.md](./GETTING_STARTED.md) and [DESIGN_SPEC.md](./DESIGN_SPEC.md) so frontend and backend tracks can be implemented in parallel without ambiguity.
+
+---
+
+## 1. Design Principles & Tech Direction
+
+- **Zero-Friction, Operations-First**: High signal-to-noise dashboard designed for homelab and HPC operators. No login screens, no onboarding modals blocking access.
+- **Single Embedded Bundle**: Built into static assets under `web/dist/` and embedded into the Go binary via `//go:embed` (`web/embed.go`), served as an SPA fallback on `FF_HTTP_PORT` (`8080`).
+- **Recommended Frontend Stack**: Vite + React + TypeScript + Tailwind CSS (lightweight, zero runtime server dependency, strict TypeScript types generated or mirrored from the API contract). *(Any equivalent SPA framework is acceptable as long as it outputs static assets to `web/dist/` and conforms to the layouts and bindings below.)*
+- **Responsive Breakpoints**:
+  - Desktop (`>= 1280px`): Persistent left sidebar + main content + right Activity Feed panel on the Dashboard.
+  - Tablet (`768px–1279px`): Collapsible left sidebar; Dashboard Activity Feed stacks below the node table.
+  - Mobile (`< 768px`): Top hamburger nav; tables collapse into summary cards.
+
+---
+
+## 2. Global Application Shell
+
+Every view shares a persistent two-part chrome: the **System Health & Preflight Bar** across the top, and the **Left Navigation Rail**.
+
+```text
++-----------------------------------------------------------------------------------+
+| [● TFTP:69 OK] [● HTTP:8080 OK] [NIC: eth0 192.168.1.10] [Default OS: Ready]      |
+| [SSH Key: Not Set — Paste Key ▾]                                 [PXE Details →]  |
++------------------+----------------------------------------------------------------+
+|  FASTFARM        |                                                                |
+|  v0.1            |                                                                |
+|                  |                                                                |
+|  ● Node Status   |                      <ACTIVE VIEW CONTENT>                     |
+|  ○ Images        |                                                                |
+|  ○ Inventory     |                                                                |
+|  ○ PXE           |                                                                |
+|  ○ Clustering    |                                                                |
+|      [WIP]       |                                                                |
+|                  |                                                                |
+|  ──────────────  |                                                                |
+|  SSE: Connected  |                                                                |
++------------------+----------------------------------------------------------------+
+```
+
+### 2.1 Top System Health & Preflight Bar
+- **Data Source**: `GET /api/v1/pxe/health` (initial load + updated on SSE health events or 15s poll) and `GET /api/v1/settings`.
+- **Always-visible pills**:
+  - **TFTP (`UDP/69`)**: Green dot (`Listening`) | Amber dot (`Port Conflict`) | Red dot (`Stopped`).
+  - **HTTP (`TCP/8080`)**: Green dot (`Reachable`).
+  - **Interface / IP**: Monospace chip, e.g. `enp3s0 · 192.168.1.50`.
+  - **Images Ready**: Shows Discovery OS + Default Image status (e.g., `Default OS: Ready` or animated spinner `Default OS: Preparing...`).
+- **Quick SSH Key Control**:
+  - If unset: compact button `+ Set Default SSH Key` that expands an inline popover (`<textarea>` for `ssh-ed25519 ...` + **Save** → `PATCH /api/v1/settings`).
+  - If set: green badge `SSH Key: Configured (Edit)` showing key fingerprint/comment.
+- **Quick Link**: Clicking any health pill or `PXE Details →` navigates to the **PXE** view.
+
+### 2.2 Left Navigation Rail
+Fixed `220px` width on desktop. Items in exact order:
+1. **Node Status** (`/`) — Default landing view. Badge shows count of `Online` / total nodes.
+2. **Images** (`/images`) — Image Management & Git sync.
+3. **Inventory** (`/inventory`) — Detailed hardware inventory & node actions.
+4. **PXE** (`/pxe`) — PXE health, counters, and Router DHCP Settings card.
+5. **Clustering** (`/clustering`) — Displays muted `WIP` pill.
+- **Footer Indicator**: Live SSE stream status (`SSE: Live` green dot, or `Reconnecting...` amber dot with auto-backoff).
+
+---
+
+## 3. Shared Status Tokens & Badges
+
+Used consistently across all views so operators can scan cluster state at a glance:
+
+| State | Badge Color | Label | Meaning |
+| :--- | :--- | :--- | :--- |
+| `discovering` | Blue (`#2563EB`) | `Discovering` | Running Discovery OS hardware scan |
+| `booting` | Amber (`#D97706`) | `Booting` | Fetching kernel/initrd/squashfs or booting into RAM |
+| `online` | Green (`#16A34A`) | `Online` | Called `/ready` and sending 30s heartbeats |
+| `offline` | Gray (`#6B7280`) | `Offline` | Missed heartbeats > 90s |
+| `disabled` | Slate (`#475569`) | `Disabled` | Exits iPXE to local disk on boot |
+| `warning` *(v2)* | Red/Orange (`#DC2626`) | `Warning` | Flagged for Diagnostics OS next boot |
+
+Build status badges (Image Management):
+- `pending` (Gray), `building` (Blue + spinner), `ready` (Green), `failed` (Red).
+
+---
+
+## 4. Core Views
+
+### 4.1 Node Status Dashboard (`/`)
+
+**Layout**: Top summary KPI strip (4 compact stat cards: `Online`, `Booting / Discovering`, `Offline`, `Total Nodes`) above a **two-column split** (~68% Node Table on the left, ~32% Live PXE Activity Feed on the right).
+
+```text
++--------------------------------------------------+-----------------------------+
+| [Online: 4] [Booting: 1] [Offline: 1] [Total: 6] |                             |
++--------------------------------------------------+  LIVE PXE ACTIVITY FEED     |
+| Filter: [Search host/MAC/tag...] [All States ▾]  |  [● Live] [Pause] [Clear]   |
++--------------------------------------------------+-----------------------------+
+| NODE / MAC     STATE        IP & SSH      IMAGE  |  15:42:11 [ONLINE]          |
+| ──────────────────────────────────────────────── |  node-02 (aa:bb:..:02)      |
+| node-01        ● Online     192.168.1.41  default|  Ready on 192.168.1.42       |
+| aa:bb:cc:01    up 2h 14m    [Copy ssh ⧉]  #x86_64|  image: gpu-ubuntu24        |
+|                                           #nvidia|  ─────────────────────────  |
+| ──────────────────────────────────────────────── |  15:41:48 [BOOTING]         |
+| node-02        ● Booting    —             gpu-24 |  aa:bb:..:02 -> gpu-ubuntu24 |
+| aa:bb:cc:02    12s ago                    #nvidia|  Fetching rootfs.squashfs   |
+| ──────────────────────────────────────────────── |  ─────────────────────────  |
+| (Empty state if 0 nodes: PXE quick-check card    |  15:41:02 [DISCOVERING]     |
+|  linking directly to Router Option 66/67 setup)  |  Unknown MAC aa:bb:..:02    |
+|                                                  |  Serving Discovery OS       |
++--------------------------------------------------+-----------------------------+
+```
+
+- **Node Table Columns**:
+  1. **Node**: Hostname (or MAC fallback) + muted monospace MAC address underneath + uptime/last-seen relative timestamp.
+  2. **Status**: Explicit lifecycle badge (`Discovering` / `Booting` / `Online` / `Offline` / `Disabled`).
+  3. **IP & Access**: Live IPv4 address + one-click copy button copying `ssh root@<ip>` with brief `Copied!` toast (disabled when IP is empty).
+  4. **Active Image**: `last_booted_image` name (with pin icon if `pinned_image_id` is set).
+  5. **Tags**: Compact `#tag` pills (`#x86_64`, `#nvidia`, `#nvme`, etc.; max 4 shown + `+N` overflow).
+- **Row Interaction**: Clicking a row navigates to `/inventory?node=<id>` (opening that node's hardware drawer).
+- **Empty State (0 Nodes)**: Clear card stating *"Waiting for your first PXE boot"*, confirming TFTP/HTTP readiness, and providing a button to open **PXE Settings** (Option 66/67).
+- **Live PXE Activity Feed (Right Pane)**:
+  - Subscribes to `GET /api/v1/events` (SSE), keeping the latest 200 events in memory.
+  - Displays timestamp, event type badge (`TFTP`, `DISCOVERY`, `CHECKIN`, `BOOT`, `ONLINE`, `OFFLINE`, `BUILD`, `ERROR`), MAC/node label, and human-readable detail line.
+  - Controls: `Pause / Resume` scroll, `Clear` view, and level filter (`All` | `PXE/Boot` | `Errors`).
+
+---
+
+### 4.2 Image Management (`/images`)
+
+**Layout**: Header action bar (`+ Add Image`, `Connect Git Repo`, `Preview Selection`) + two tabs or stacked sections (**Images Table** and **Connected Git Repositories**), plus expandable/drawer views for **Create/Edit Image**, **Build Logs**, and **Tag Selection Preview**.
+
+```text
++------------------------------------------------------------------------------+
+| Image Management         [Preview Selection] [Connect Git Repo] [+ Add Image]|
++------------------------------------------------------------------------------+
+| NAME            SOURCE   ARCH    TAGS / REQUIRED        PRI  STATUS   ACTIONS|
+| ──────────────────────────────────────────────────────────────────────────── |
+| default ★       Built-in x86_64  (fallback default)       0  ● Ready  [Logs] |
+| gpu-ubuntu24    Git@a1b2 x86_64  #nvidia* #cuda          20  ● Ready  [Build]|
+|                                  (* = required)                       [Edit] |
+| cpu-compute     UI       x86_64  #x86_64                 10  ◌ Bldg   [Logs] |
++------------------------------------------------------------------------------+
+| CONNECTED GIT REPOSITORIES                                      [Sync All ↻] |
+| https://github.com/org/fastfarm-images (main · a1b2c3d · synced 4m ago)      |
++------------------------------------------------------------------------------+
+```
+
+- **Image Actions**:
+  - **Build / Pull** (`POST /api/v1/images/{id}/build`)
+  - **Logs** (opens slide-over log viewer streaming/fetching `build_log`)
+  - **Edit** (`PATCH /api/v1/images/{id}`): name, `oci_ref` / `Containerfile`, `#tags` chip input, `required_tags` toggle per tag, `priority` integer, `enabled` switch, `is_default` switch.
+  - **Delete** (`DELETE /api/v1/images/{id}`, disabled on active default image unless another default is chosen).
+- **Preview Selection Drawer/Modal** (`GET /api/v1/selection/preview`):
+  - Table of all discovered nodes showing: `Node` | `Node #tags` | `Current Booted Image` | `Next Reboot Image` | `Winning Score & Reason` (e.g., `Pinned`, `Score 30 (2 tags + pri 10)`, or `Fallback default`).
+  - Highlights rows where `Next Reboot Image != Current Booted Image` in amber so operators can verify impact before rebooting nodes.
+- **Add / Edit Image Modal**:
+  - Toggle source mode: **OCI Registry Reference** (`oci_ref`) vs **Containerfile** (inline editor / path).
+  - Tag input auto-normalizes lowercase `#tag` prefixes and lets users mark individual tags as `Required`.
+
+---
+
+### 4.3 Node Inventory (`/inventory`)
+
+**Layout**: Searchable/filterable full-width **Hardware Inventory Table** (Hostname/MAC, Status, Arch, CPU Summary, RAM, GPUs/Accelerators, Storage Summary, `#tags`, Pinned Image) + a right-hand **Node Inspector Drawer** (`480px–560px` wide) when any node is selected.
+
+```text
++-----------------------------------------------+------------------------------+
+| Node Inventory   [Search...] [Tag Filter ▾]   | NODE INSPECTOR: node-01  [✕] |
++-----------------------------------------------+------------------------------+
+| NODE       ARCH   CPU         RAM    GPUS     | Status: ● Online             |
+| ───────────────────────────────────────────── | IP: 192.168.1.41 [Copy ssh ⧉]|
+| node-01    x86_64 32c/64t     256GB  2x H100  | MAC: aa:bb:cc:dd:ee:01       |
+| node-02    x86_64 16c/32t      64GB  —        |                              |
+|                                               | ── Controls ──────────────── |
+|                                               | Hostname: [node-01    ][Save]|
+|                                               | Pin Image: [Auto (Tags)   ▾] |
+|                                               | Boot State: [Enabled ▾]      |
+|                                               |                              |
+|                                               | ── Tags ──────────────────── |
+|                                               | Auto:   [#x86_64] [#nvidia]  |
+|                                               | Manual: [#rack-1 ✕] [+ Add]  |
+|                                               |                              |
+|                                               | ── Hardware Report ───────── |
+|                                               | System: Supermicro SYS-421GE |
+|                                               | CPU: AMD EPYC 9354 (32c/64t) |
+|                                               | Memory: 262,144 MiB          |
+|                                               | PCI/GPUs (table)             |
+|                                               | NICs & Link Speeds (table)   |
+|                                               | Block Devices (table)        |
+|                                               |                              |
+|                                               | ── Danger Zone ───────────── |
+|                                               | [Delete Node (Re-discover)]  |
+|                                               | (v2: Diagnostics Boot Flag)  |
++-----------------------------------------------+------------------------------+
+```
+
+- **Inspector Controls**:
+  - **Hostname Edit** → `PATCH /api/v1/nodes/{id}`
+  - **Pin Image Dropdown** (`Auto (Tag Scoring)` or any `ready` image) → `PATCH /api/v1/nodes/{id}`
+  - **Disable / Enable PXE Boot** (`status: disabled` exits iPXE to local disk) → `PATCH /api/v1/nodes/{id}`
+  - **Manual Tags Editor**: Auto tags shown as read-only chips; manual tags can be added/removed (`PATCH /api/v1/nodes/{id}`).
+  - **Delete Node Button**: Confirmation dialog explaining *"Deleting this node removes its record and forces Discovery OS auto-re-scan on its next PXE boot."* Calls `DELETE /api/v1/nodes/{id}`.
+
+---
+
+### 4.4 PXE Management (`/pxe`)
+
+**Layout**: Two-column grid at top (**Service Health Panel** on left, **Router DHCP Settings Card** on right) + full-width **Boot Assets & Request Telemetry** section underneath.
+
+```text
++----------------------------------------+------------------------------------+
+| SERVICE HEALTH                         | ROUTER DHCP SETTINGS               |
+| ────────────────────────────────────── | Configure these in your router's   |
+| ● TFTP Server (UDP/69)     Listening   | DHCP server to enable PXE boot:    |
+| ● HTTP Boot (TCP/8080)     Reachable   |                                    |
+|   http://192.168.1.50:8080             | Option 66 (Next-Server / TFTP)     |
+| ● Interface   enp3s0 (192.168.1.50)    | [ 192.168.1.50         ] [Copy ⧉]  |
+|   Override via FF_BIND_INTERFACE       |                                    |
+|                                        | Option 67 (Bootfile — UEFI)        |
+| (If UDP/69 conflict: Amber warning     | [ ipxe.efi             ] [Copy ⧉]  |
+|  box naming conflicting listener/err)  |                                    |
+|                                        | Option 67 (Bootfile — Legacy BIOS) |
+|                                        | [ undionly.kpxe        ] [Copy ⧉]  |
++----------------------------------------+------------------------------------+
+| BOOTLOADERS & BUILT-IN IMAGES          | LIVE REQUEST COUNTERS & ERRORS     |
+| ● undionly.kpxe (BIOS)     Ready       | TFTP Requests: 14                  |
+| ● ipxe.efi (UEFI)          Ready       | iPXE Scripts Served: 14            |
+| ● Discovery OS             Ready       | Checkins / Ready Callbacks: 6 / 42 |
+| ● Default Starter Image    Ready       | Recent Errors: None                |
++----------------------------------------+------------------------------------+
+```
+
+- **Data Source**: `GET /api/v1/pxe/health` + live increments via `GET /api/v1/events`.
+- **v2 Placeholder Footer**: Subtle muted note indicating upcoming v2 vendor router setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and dual-network/ProxyDHCP settings.
+
+---
+
+### 4.5 Clustering (`/clustering`) — WIP in MVP
+
+**Layout**: Centered structured roadmap card (clearly badged `Work in Progress — v2`) so the navigation slot is live without dead links:
+- **Header**: `Kubernetes (K8s) Cluster Bootstrapping` + `Planned for v2` badge.
+- **Preview Summary**:
+  - Visual 3-step preview of the planned flow: `1. Select Control-Plane & Worker Nodes (by #tag)` → `2. Choose Day-1 Add-ons (NVIDIA GPU Operator / AMD ROCm Operator / Helm)` → `3. Boot Bare-Metal Nodes & Download kubeconfig`.
+- **Disabled Preview Controls** (non-interactive, clearly labeled preview) or link back to **Node Status** and **Image Management**.
+
+---
+
+## 5. Frontend File Layout (`web/`)
+
+```text
+web/
+├── embed.go                      # Go //go:embed dist/* helper for internal/api
+├── package.json
+├── tsconfig.json
+├── vite.config.ts                # Dev proxy to :8080 for /api, /boot, /assets
+├── index.html
+└── src/
+    ├── main.tsx
+    ├── App.tsx                   # Router + Global Shell
+    ├── api/
+    │   ├── types.ts              # Strict API DTOs matching docs/WORK_PLAN.md contract
+    │   ├── client.ts             # Typed fetch wrapper for /api/v1/*
+    │   └── events.ts             # EventSource (SSE) hook with auto-reconnect
+    ├── components/
+    │   ├── HealthBar.tsx         # Persistent top health & SSH key bar
+    │   ├── Sidebar.tsx           # Left navigation rail + SSE status
+    │   ├── StatusBadge.tsx       # Node & build status badges
+    │   ├── TagPill.tsx           # Normalized #tag chips
+    │   ├── CopyButton.tsx        # One-click copy with toast feedback
+    │   └── ActivityFeed.tsx      # Live PXE Activity Feed panel
+    └── pages/
+        ├── DashboardPage.tsx     # Node Status Dashboard + Live PXE Feed
+        ├── ImagesPage.tsx        # Image table, Git repos, modals, log viewer, preview
+        ├── InventoryPage.tsx     # Inventory table + Node Inspector Drawer
+        ├── PxePage.tsx           # PXE health, counters, Router DHCP card
+        └── ClusteringPage.tsx    # WIP placeholder view
+```
