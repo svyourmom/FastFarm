@@ -1,5 +1,8 @@
 # FastFarm
 
+> **🚧 Work in Progress — Not Ready for Testing**
+> FastFarm is in the pre-implementation phase: this repo currently contains design docs and repository scaffolding only. No functional software exists yet, and the published container image referenced below has not been built. Do not attempt to test or deploy it. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for the execution plan and current status.
+
 **FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single container image via Docker Compose (`network_mode: host`).
 
 Built for homelabs, small offices, and compact research environments (from 1 node to a few racks), FastFarm turns bare-metal hardware into a functional compute cluster as rapidly and effortlessly as possible—with zero-friction defaults and no login required out of the box.
