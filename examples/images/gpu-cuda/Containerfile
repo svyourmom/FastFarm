@@ -1,0 +1,12 @@
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    linux-image-generic \
+    initramfs-tools \
+    openssh-server \
+    curl \
+    ca-certificates \
+    pciutils \
+    && rm -rf /var/lib/apt/lists/*
