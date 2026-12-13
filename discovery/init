@@ -3,7 +3,9 @@
 #
 # Boot flow (docs/DESIGN_SPEC.md §3 "Discovery OS"):
 #   1. mount the pseudo-filesystems and bring up loopback
-#   2. acquire DHCP on the first non-loopback NIC (udhcpc)
+#   2. acquire DHCP on the first non-loopback NIC (udhcpc; the event script
+#      /usr/share/udhcpc/default.script configures address, route and
+#      resolv.conf from the lease)
 #   3. run scan.sh and POST the JSON to /api/v1/checkin with exponential
 #      backoff until the FastFarm server answers 2xx
 #   4. reboot into the assigned image (the server's iPXE flow takes over)
@@ -62,7 +64,8 @@ if [ "${FF_SKIP_NET:-0}" != "1" ]; then
         name=${path##*/}
         [ "$name" = "lo" ] && continue
         # Try each NIC briefly; the first one to get a lease wins.
-        udhcpc -i "$name" -n -q -t 5 2>/dev/null && break || true
+        udhcpc -i "$name" -n -q -t 5 \
+            -s /usr/share/udhcpc/default.script 2>/dev/null && break || true
     done
 fi
 
