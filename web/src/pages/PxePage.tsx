@@ -75,6 +75,14 @@ export function PxePage() {
 
   const conflict = health.tftp.state === 'conflict';
 
+  // The HTTP port comes from the live health payload (health.http.addr, e.g.
+  // ":9090" when FF_HTTP_PORT=9090) — never hardcoded. An empty addr means
+  // the server is not listening; the label/link then degrade gracefully.
+  const httpPort = health.http.addr.includes(':')
+    ? health.http.addr.slice(health.http.addr.lastIndexOf(':') + 1)
+    : '';
+  const httpUrl = httpPort ? `http://${health.ip_address}:${httpPort}` : '';
+
   return (
     <div className="flex flex-col gap-4">
       <div>
@@ -111,16 +119,18 @@ export function PxePage() {
               <ServiceStatusBadge state={health.tftp.state} label={health.tftp.state} />
               <span className="ml-2 font-mono text-xs text-slate-500">{health.tftp.addr}</span>
             </Row>
-            <Row label="HTTP Boot (TCP/8080)">
+            <Row label={`HTTP Boot (TCP/${httpPort || '—'})`}>
               <ServiceStatusBadge state={health.http.state} label={health.http.state} />
-              <a
-                className="ml-2 font-mono text-xs text-cyan-400 hover:underline"
-                href={`http://${health.ip_address}:8080`}
-                target="_blank"
-                rel="noreferrer"
-              >
-                http://{health.ip_address}:8080
-              </a>
+              {httpUrl && (
+                <a
+                  className="ml-2 font-mono text-xs text-cyan-400 hover:underline"
+                  href={httpUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                >
+                  {httpUrl}
+                </a>
+              )}
             </Row>
             <Row label="Interface">
               <span className="font-mono text-xs text-slate-300">
