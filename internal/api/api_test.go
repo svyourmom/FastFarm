@@ -106,16 +106,19 @@ func TestNodeListGetPatchDelete(t *testing.T) {
 		t.Fatalf("booting→online: %d %s", w.Code, w.Body.String())
 	}
 
-	// Illegal transition (online → booting) via API → 409.
-	w = request(t, ts, http.MethodPatch, getURL, map[string]any{"status": string(core.StatusBooting)})
-	if w.Code != http.StatusConflict {
-		t.Errorf("online→booting: %d, want 409", w.Code)
-	}
-
 	// Same-state is a no-op success.
 	w = request(t, ts, http.MethodPatch, getURL, map[string]any{"status": string(core.StatusOnline)})
 	if w.Code != http.StatusOK {
 		t.Errorf("same-state patch: %d, want 200", w.Code)
+	}
+
+	// Fast re-boot (Wave 3.5 boot-chain): online → booting is legal via API.
+	w = request(t, ts, http.MethodPatch, getURL, map[string]any{"status": string(core.StatusBooting)})
+	if w.Code != http.StatusOK {
+		t.Errorf("online→booting: %d, want 200", w.Code)
+	}
+	if got := decode[core.NodeDTO](t, w); got.Status != core.StatusBooting {
+		t.Errorf("status = %q, want booting", got.Status)
 	}
 
 	// Disabled via API is legal from any state.
@@ -193,7 +196,7 @@ func TestNodePatchStatusMatrix(t *testing.T) {
 		want     int
 	}{
 		{"discovering→online invalid", "aa:aa:00:00:00:01", core.StatusDiscovering, core.StatusOnline, http.StatusConflict},
-		{"online→booting invalid", "aa:aa:00:00:00:02", core.StatusOnline, core.StatusBooting, http.StatusConflict},
+		{"online→booting legal (fast re-boot)", "aa:aa:00:00:00:02", core.StatusOnline, core.StatusBooting, http.StatusOK},
 		{"disabled→discovering re-enable", "aa:aa:00:00:00:03", core.StatusDisabled, core.StatusDiscovering, http.StatusOK},
 		{"offline→online legal", "aa:aa:00:00:00:04", core.StatusOffline, core.StatusOnline, http.StatusOK},
 		{"discovering→booting legal", "aa:aa:00:00:00:05", core.StatusDiscovering, core.StatusBooting, http.StatusOK},
