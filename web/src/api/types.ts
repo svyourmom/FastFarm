@@ -1,0 +1,454 @@
+/**
+ * Strict TypeScript mirror of the frozen Wave 0 wire contract:
+ *   internal/core/dto.go + internal/core/types.go
+ *
+ * Field names and JSON shapes MUST match the Go structs field-for-field
+ * (docs/UI_LAYOUT.md §5). Do not rename, add, or drop fields here without an
+ * explicit contract-change PR against internal/core.
+ *
+ * Go `time.Time` maps to ISO-8601 strings; `*time.Time` with `omitempty`
+ * maps to optional (possibly absent) strings.
+ */
+
+// ---------------------------------------------------------------------------
+// Enum unions (internal/core/types.go)
+// ---------------------------------------------------------------------------
+
+/** NodeStatus — boot-lifecycle state of a node (nodes.status). */
+export type NodeStatus =
+  | 'discovering'
+  | 'booting'
+  | 'online'
+  | 'offline'
+  | 'disabled'
+  /** v2-only (diagnostics boot); MVP must never produce it, UI may render it. */
+  | 'warning';
+
+/** BuildStatus — OCI-to-squashfs build state of an image (images.build_status). */
+export type BuildStatus = 'pending' | 'building' | 'ready' | 'failed';
+
+/** ImageSource — where an image definition came from (images.source). */
+export type ImageSource = 'ui' | 'git';
+
+/** TagSource — auto-derived vs operator-added node tags (node_tags.source). */
+export type TagSource = 'auto' | 'manual';
+
+/** EventType — Live PXE Activity Feed classification (wire values lowercase). */
+export type EventType =
+  | 'tftp'
+  | 'discovery'
+  | 'checkin'
+  | 'boot'
+  | 'online'
+  | 'offline'
+  | 'build'
+  | 'error';
+
+/** ServiceState — listener readiness reported by PXEHealth (dto.go). */
+export type ServiceState = 'listening' | 'conflict' | 'stopped' | 'reachable';
+
+/** AssetReadiness — Discovery OS / Default Image staging state (dto.go). */
+export type AssetReadiness = 'ready' | 'preparing' | 'missing';
+
+// ---------------------------------------------------------------------------
+// Boot & discovery (node-facing) — dto.go
+// ---------------------------------------------------------------------------
+
+/** ImageAssignmentDTO — tells a node which image to boot and where to fetch it. */
+export interface ImageAssignmentDTO {
+  id: string;
+  name: string;
+  kernel_url: string;
+  initrd_url: string;
+  rootfs_url: string;
+  /** kernel_args,omitempty */
+  kernel_args?: string;
+}
+
+/** CheckinResponse — POST /api/v1/checkin reply. */
+export interface CheckinResponse {
+  node_id: string;
+  mac: string;
+  /** booting after assignment */
+  status: NodeStatus;
+  /** derived + manual tags */
+  tags: string[];
+  /** image,omitempty */
+  image?: ImageAssignmentDTO;
+}
+
+/** ReadyRequest — POST /api/v1/nodes/{mac}/ready body (boot completion + 30s heartbeat). */
+export interface ReadyRequest {
+  ip: string;
+  /** booted image name */
+  image: string;
+  /** uptime_sec,omitempty */
+  uptime_sec?: number;
+}
+
+// ---------------------------------------------------------------------------
+// Hardware inventory — types.go (stored verbatim as node_reports.hardware_json)
+// ---------------------------------------------------------------------------
+
+/** NICReport — one network interface found during discovery. */
+export interface NICReport {
+  name: string;
+  /** normalized lowercase */
+  mac: string;
+  /** 0 when unknown or link down */
+  speed_mbps: number;
+  link_up: boolean;
+}
+
+/** PCIDevice — one PCI device found during discovery (raw hex IDs for tag extraction). */
+export interface PCIDevice {
+  /** e.g. "0x10de" */
+  vendor_id: string;
+  /** e.g. "0x2330" */
+  device_id: string;
+  /** e.g. "0x0302" (3D controller) */
+  class: string;
+  /** human-readable, e.g. "NVIDIA H100" */
+  summary: string;
+  /** subsystem,omitempty */
+  subsystem?: string;
+}
+
+/** BlockDevice — one block device found during discovery. */
+export interface BlockDevice {
+  /** e.g. nvme0n1, sda */
+  name: string;
+  size_bytes: number;
+  /** nvme | sata | sas | usb | unknown */
+  transport: string;
+  /** model,omitempty */
+  model?: string;
+}
+
+/** HardwareReport — inventory collected by the Discovery OS (POST /api/v1/checkin). */
+export interface HardwareReport {
+  /** primary boot MAC */
+  mac: string;
+  /** hostname,omitempty */
+  hostname?: string;
+  /** system_uuid,omitempty */
+  system_uuid?: string;
+  /** manufacturer,omitempty (DMI/SMBIOS) */
+  manufacturer?: string;
+  /** product_name,omitempty (DMI/SMBIOS) */
+  product_name?: string;
+  /** x86_64 | arm64 */
+  arch: string;
+  cpu_model: string;
+  cpu_cores: number;
+  cpu_threads: number;
+  memory_mib: number;
+  nics: NICReport[];
+  pci_devices: PCIDevice[];
+  block_devices: BlockDevice[];
+}
+
+// ---------------------------------------------------------------------------
+// Nodes (management API) — dto.go
+// ---------------------------------------------------------------------------
+
+/** NodeDTO — Web UI representation of a node. */
+export interface NodeDTO {
+  id: string;
+  /** normalized lowercase, colon-separated */
+  mac: string;
+  /** hostname,omitempty */
+  hostname?: string;
+  status: NodeStatus;
+  /** e.g. x86_64, arm64 */
+  arch: string;
+  /** ip_address,omitempty */
+  ip_address?: string;
+  /** system_uuid,omitempty */
+  system_uuid?: string;
+  /** manufacturer,omitempty — from latest report */
+  manufacturer?: string;
+  /** product_name,omitempty — from latest report */
+  product_name?: string;
+  tags: string[];
+  auto_tags: string[];
+  manual_tags: string[];
+  /** pinned_image_id,omitempty */
+  pinned_image_id?: string;
+  /** pinned_image_name,omitempty */
+  pinned_image_name?: string;
+  /** last_booted_image_id,omitempty */
+  last_booted_image_id?: string;
+  /** last_booted_image_name,omitempty */
+  last_booted_image_name?: string;
+  /** last_seen_at,omitempty (*time.Time) */
+  last_seen_at?: string;
+  created_at: string;
+  /**
+   * hardware,omitempty — full report on GET /api/v1/nodes/{id}; nil on list
+   * endpoints when the caller omits it.
+   */
+  hardware?: HardwareReport;
+}
+
+/** PatchNodeRequest — PATCH /api/v1/nodes/{id} body. Nil fields left unchanged. */
+export interface PatchNodeRequest {
+  hostname?: string;
+  status?: NodeStatus;
+  /** "" clears the pin (back to tag scoring) */
+  pinned_image_id?: string;
+  manual_tags?: string[];
+}
+
+/** NodeListResponse — wraps GET /api/v1/nodes. */
+export interface NodeListResponse {
+  nodes: NodeDTO[];
+}
+
+// ---------------------------------------------------------------------------
+// Images (management API) — dto.go
+// ---------------------------------------------------------------------------
+
+/** ImageTagDTO — one image tag on the wire. */
+export interface ImageTagDTO {
+  tag: string;
+  required: boolean;
+}
+
+/** ImageDTO — Web UI representation of an image (server-side artifact paths excluded). */
+export interface ImageDTO {
+  id: string;
+  /** unique */
+  name: string;
+  arch: string;
+  source: ImageSource;
+  /** git_commit,omitempty */
+  git_commit?: string;
+  /** oci_ref,omitempty */
+  oci_ref?: string;
+  /** containerfile_path,omitempty */
+  containerfile_path?: string;
+  build_status: BuildStatus;
+  /** kernel_args,omitempty */
+  kernel_args?: string;
+  tags: ImageTagDTO[];
+  /** tie-breaker weight, default 0 */
+  priority: number;
+  is_default: boolean;
+  /** v2-reserved (warning mode) */
+  is_diagnostics: boolean;
+  enabled: boolean;
+  updated_at: string;
+}
+
+/** CreateImageRequest — POST /api/v1/images body. Exactly one of oci_ref/containerfile. */
+export interface CreateImageRequest {
+  name: string;
+  /** arch,omitempty — default x86_64 */
+  arch?: string;
+  /** oci_ref,omitempty */
+  oci_ref?: string;
+  /** containerfile,omitempty — inline content or repo path */
+  containerfile?: string;
+  /** tags,omitempty */
+  tags?: ImageTagDTO[];
+  /** priority,omitempty */
+  priority?: number;
+  /** kernel_args,omitempty */
+  kernel_args?: string;
+  /** is_default,omitempty */
+  is_default?: boolean;
+  /** enabled,omitempty — default true */
+  enabled?: boolean;
+}
+
+/** UpdateImageRequest — PATCH /api/v1/images/{id} body. Nil fields unchanged; non-nil Tags replaces the set. */
+export interface UpdateImageRequest {
+  name?: string;
+  arch?: string;
+  oci_ref?: string;
+  containerfile?: string;
+  tags?: ImageTagDTO[];
+  priority?: number;
+  kernel_args?: string;
+  is_default?: boolean;
+  enabled?: boolean;
+}
+
+/** ImageListResponse — wraps GET /api/v1/images. */
+export interface ImageListResponse {
+  images: ImageDTO[];
+}
+
+/** ImageLogsDTO — backs GET /api/v1/images/{id}/logs. */
+export interface ImageLogsDTO {
+  image_id: string;
+  build_status: BuildStatus;
+  log: string;
+  /** updated_at,omitempty (*time.Time) */
+  updated_at?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Selection preview — dto.go
+// ---------------------------------------------------------------------------
+
+/** SelectionPreviewDTO — backs GET /api/v1/selection/preview. */
+export interface SelectionPreviewDTO {
+  generated_at: string;
+  rows: PreviewRowDTO[];
+}
+
+/** PreviewRowDTO — one node's selection outcome. Changed=true → amber highlight. */
+export interface PreviewRowDTO {
+  node_id: string;
+  mac: string;
+  /** hostname,omitempty */
+  hostname?: string;
+  node_tags: string[];
+  /** current_image,omitempty — last booted image name */
+  current_image?: string;
+  /** next_image,omitempty */
+  next_image?: string;
+  /** next_image_id,omitempty */
+  next_image_id?: string;
+  score: number;
+  /** e.g. "Pinned", "Score 30 (2 tags + pri 10)", "Fallback default", "No eligible image" */
+  reason: string;
+  changed: boolean;
+}
+
+// ---------------------------------------------------------------------------
+// Git repos — dto.go / types.go
+// ---------------------------------------------------------------------------
+
+/** GitRepo — a connected Git repository of declarative image definitions. */
+export interface GitRepo {
+  id: string;
+  url: string;
+  /** default "main" */
+  branch: string;
+  /** default 300 */
+  poll_interval_sec: number;
+  /** last_commit,omitempty */
+  last_commit?: string;
+  /** last_synced_at,omitempty (*time.Time) */
+  last_synced_at?: string;
+  /** last_error,omitempty */
+  last_error?: string;
+  created_at: string;
+}
+
+/** GitRepoDTO is the frozen contract alias of GitRepo. */
+export type GitRepoDTO = GitRepo;
+
+/** CreateGitRepoRequest — POST /api/v1/git/repos body. */
+export interface CreateGitRepoRequest {
+  url: string;
+  /** branch,omitempty — default "main" */
+  branch?: string;
+  /** poll_interval_sec,omitempty — default 300 */
+  poll_interval_sec?: number;
+}
+
+/** GitRepoListResponse — wraps GET /api/v1/git/repos. */
+export interface GitRepoListResponse {
+  repos: GitRepoDTO[];
+}
+
+// ---------------------------------------------------------------------------
+// PXE health — dto.go
+// ---------------------------------------------------------------------------
+
+/** ServiceStatus — one listener's health (TFTP or HTTP). */
+export interface ServiceStatus {
+  state: ServiceState;
+  /** e.g. "0.0.0.0:69" / "0.0.0.0:8080" */
+  addr: string;
+  /** error,omitempty — conflict detail naming the holder */
+  error?: string;
+}
+
+/** PXECounters — cumulative request counters shown on the PXE page. */
+export interface PXECounters {
+  tftp_requests: number;
+  ipxe_scripts_served: number;
+  checkins: number;
+  ready_callbacks: number;
+}
+
+/** RecentError — one recent PXE/boot error line. */
+export interface RecentError {
+  time: string;
+  message: string;
+}
+
+/** PXEHealth — full GET /api/v1/pxe/health payload (also powers the top health bar). */
+export interface PXEHealth {
+  /** detected or FF_BIND_INTERFACE override */
+  interface: string;
+  ip_address: string;
+  tftp: ServiceStatus;
+  http: ServiceStatus;
+  /** undionly.kpxe: ready | missing */
+  bootloaders_bios: string;
+  /** ipxe.efi: ready | missing */
+  bootloaders_uefi: string;
+  discovery_os: AssetReadiness;
+  default_image: AssetReadiness;
+  counters: PXECounters;
+  recent_errors: RecentError[];
+  /** router next-server value (host IP) */
+  option_66: string;
+  /** "ipxe.efi" */
+  option_67_uefi: string;
+  /** "undionly.kpxe" */
+  option_67_bios: string;
+}
+
+/** PXEHealthDTO is the frozen contract alias of PXEHealth. */
+export type PXEHealthDTO = PXEHealth;
+
+// ---------------------------------------------------------------------------
+// Events (SSE) — types.go Event, serialized directly (EventDTO = Event)
+// ---------------------------------------------------------------------------
+
+/** EventDTO — one Live PXE Activity Feed entry (SSE payload on GET /api/v1/events). */
+export interface EventDTO {
+  /** opaque unique ID (for client-side dedup) */
+  id: string;
+  type: EventType;
+  time: string;
+  /** node_id,omitempty */
+  node_id?: string;
+  /** mac,omitempty */
+  mac?: string;
+  /** image,omitempty — image name when relevant */
+  image?: string;
+  /** human-readable detail line */
+  message: string;
+}
+
+// ---------------------------------------------------------------------------
+// Settings — dto.go
+// ---------------------------------------------------------------------------
+
+/** SettingsDTO — GET /api/v1/settings payload. */
+export interface SettingsDTO {
+  /** "" when unset; UI shows "Not Set" */
+  ssh_pubkey: string;
+}
+
+/** UpdateSettingsRequest — PATCH /api/v1/settings body. Non-nil (possibly "") replaces the stored key. */
+export interface UpdateSettingsRequest {
+  ssh_pubkey?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Shared — dto.go
+// ---------------------------------------------------------------------------
+
+/** ErrorResponse — standard error envelope for all API failures. */
+export interface ErrorResponse {
+  error: string;
+}
