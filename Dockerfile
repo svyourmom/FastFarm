@@ -36,6 +36,10 @@ COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 
 COPY web/ ./
+# Mock fixture mode is opt-in (web/src/api/client.ts); pin it off so the
+# shipped bundle can never default to fake data (.env.production already
+# does this for `vite build` — belt and suspenders).
+ENV VITE_USE_MOCKS=false
 RUN npm run build
 
 # ---------------------------------------------------------------------------
