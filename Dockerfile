@@ -1,0 +1,161 @@
+# syntax=docker/dockerfile:1
+#
+# FastFarm runtime image (WORK_PLAN §4, Wave 3 Track 3A).
+#
+# Stages:
+#   1. web     — Vite build of the Web UI (web/dist)
+#   2. server  — static Go binary (CGO disabled) with web/dist embedded
+#   3. discovery — Discovery OS initramfs, inlining the FROZEN recipe from
+#                  discovery/Dockerfile.discovery verbatim (packaging/
+#                  check-discovery-drift.sh enforces the match in CI), plus
+#                  the netboot kernel from linux-lts
+#   4. runtime — alpine + skopeo/buildah/squashfs-tools (image builder),
+#                git (gitsync shells out), staged assets, entrypoint
+#
+# Built multi-arch (linux/amd64, linux/arm64) in CI. Everything that is
+# architecture-specific (the Go binary's deps are pure Go, the Discovery
+# kernel/initramfs from the alpine repos, and the runtime tooling) resolves
+# per target platform automatically. The vendored iPXE bootloaders cover
+# both architectures; packaging/entrypoint.sh picks the UEFI binary matching
+# the running platform at startup.
+#
+# The default starter image source (packaging/default-image/) ships in the
+# runtime image and is consumed by the builder at first launch via
+# builder.WithDefaultSource (cmd/fastfarm/main.go) — see that Containerfile
+# for its runtime contract.
+
+# ---------------------------------------------------------------------------
+# Stage 1: Web UI
+# ---------------------------------------------------------------------------
+FROM node:22-alpine AS web
+# Node 22 matches .nvmrc and satisfies vite's engines (>=22.12).
+WORKDIR /app/web
+
+# Install dependencies from the lockfile first for layer caching.
+COPY web/package.json web/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+
+COPY web/ ./
+RUN npm run build
+
+# ---------------------------------------------------------------------------
+# Stage 2: FastFarm server (static binary, embeds web/dist)
+# ---------------------------------------------------------------------------
+FROM golang:1.23-alpine AS server
+# go.mod declares go 1.23.0 — do not bump without a repo-wide decision.
+WORKDIR /src
+
+COPY go.mod go.sum ./
+RUN go mod download
+
+COPY cmd/ cmd/
+COPY internal/ internal/
+COPY web/embed.go web/embed.go
+# The real UI build replaces the committed web/dist/index.html placeholder;
+# web/embed.go's `//go:embed all:dist` picks up everything from here.
+COPY --from=web /app/web/dist web/dist
+
+ENV CGO_ENABLED=0
+RUN go build -trimpath -o /fastfarm ./cmd/fastfarm
+
+# ---------------------------------------------------------------------------
+# Stage 3: Discovery OS (initramfs + kernel)
+# ---------------------------------------------------------------------------
+# The recipe below is INLINED VERBATIM from discovery/Dockerfile.discovery,
+# which is frozen (docs/WORK_PLAN.md §4 Track 1E). The only allowed
+# difference is the COPY source prefix (this build's context is the repo
+# root, not discovery/). packaging/check-discovery-drift.sh diffs the region
+# between the markers against the frozen file on every CI run; if the frozen
+# recipe changes, reconcile this stage — never edit the frozen file.
+FROM alpine:3.20 AS discovery
+
+# BEGIN frozen discovery recipe
+RUN apk add --no-cache cpio gzip
+
+COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh /discovery/
+
+RUN set -eux; \
+    mkdir -p /initramfs/bin /initramfs/proc /initramfs/sys /initramfs/dev /initramfs/tmp; \
+    cp /bin/busybox /initramfs/bin/busybox; \
+    cd /initramfs/bin; \
+    for applet in sh mount umount hostname ifconfig ip udhcpc wget sleep sync \
+        reboot dirname basename readlink cat grep sed tr awk cut head tail \
+        uname mknod poweroff; do \
+        ln -s busybox "$applet"; \
+    done; \
+    # Scripts live at the initramfs root so init's $(dirname $0) resolves.
+    cp /discovery/init /discovery/scan.sh /discovery/fastfarm-ready.sh /initramfs/; \
+    chmod +x /initramfs/init /initramfs/scan.sh /initramfs/fastfarm-ready.sh
+
+RUN cd /initramfs && find . | cpio -o -H newc 2>/dev/null | gzip -9 > /initrd.img
+
+# Sanity: refuse to ship an oversized initramfs (gate: < 40 MB).
+RUN size=$(stat -c %s /initrd.img); \
+    echo "initrd.img: $size bytes"; \
+    test "$size" -lt $((40 * 1024 * 1024))
+# END frozen discovery recipe
+
+# The frozen recipe only produces initrd.img; its header states the kernel
+# "is supplied by the runtime image build ... from the build host or a
+# linux-lts package". linux-lts is arch-resolved per target platform.
+RUN apk add --no-cache linux-lts && cp /boot/vmlinuz-lts /vmlinuz
+
+# ---------------------------------------------------------------------------
+# Stage 4: runtime
+# ---------------------------------------------------------------------------
+FROM alpine:3.20
+
+# Runtime tools:
+#   skopeo          — OCI registry pulls for the image builder
+#   buildah         — Containerfile builds for the image builder (pulls
+#                     oci-runtime/slirp4netns/shadow-subids as dependencies)
+#   squashfs-tools  — mksquashfs -comp zstd (zstd support is built in)
+#   git             — internal/gitsync shells out to the git binary
+#   ca-certificates — TLS for registry/API calls
+RUN apk add --no-cache \
+        ca-certificates \
+        buildah \
+        git \
+        skopeo \
+        squashfs-tools
+
+# buildah storage: the FastFarm container's own rootfs is typically
+# overlayfs, and nested overlayfs mounts are not permitted, so pin the
+# storage driver to vfs (reliable everywhere; slower but correct for the
+# MVP). See https://github.com/containers/container-storage (storage.conf).
+RUN mkdir -p /etc/containers && \
+    printf '%s\n' \
+        '[storage]' \
+        'driver = "vfs"' \
+        'runroot = "/run/containers/storage"' \
+        'graphroot = "/var/lib/containers/storage"' \
+        > /etc/containers/storage.conf
+
+# Server binary + entrypoint.
+COPY --from=server /fastfarm /opt/fastfarm/fastfarm
+COPY packaging/entrypoint.sh /opt/fastfarm/entrypoint.sh
+RUN chmod +x /opt/fastfarm/fastfarm /opt/fastfarm/entrypoint.sh
+
+# Staged by packaging/entrypoint.sh into $FF_DATA_DIR (default /data) on
+# startup: bootloaders (both UEFI archs; the entrypoint selects) and the
+# Discovery OS kernel + initramfs.
+COPY packaging/bootloaders/ /opt/fastfarm/bootloaders/
+COPY --from=discovery /vmlinuz /opt/fastfarm/discovery/vmlinuz
+COPY --from=discovery /initrd.img /opt/fastfarm/discovery/initrd.img
+
+# Supply-chain hygiene: verify the vendored iPXE binaries against the
+# checksums recorded in packaging/bootloaders/PROVENANCE.md.
+RUN cd /opt/fastfarm/bootloaders && sha256sum -c SHA256SUMS
+
+# Default starter image source: consumed in place by the image builder
+# (builder.WithDefaultSource); the build context for `buildah bud` is this
+# directory, so it must stay self-contained (Containerfile + ready agent).
+COPY packaging/default-image/Containerfile /opt/fastfarm/default-image/Containerfile
+COPY discovery/fastfarm-ready.sh /opt/fastfarm/default-image/fastfarm-ready.sh
+
+# TFTP (PXE) and the HTTP API/UI.
+EXPOSE 69/udp
+EXPOSE 8080/tcp
+
+ENTRYPOINT ["/opt/fastfarm/entrypoint.sh"]
+CMD ["/opt/fastfarm/fastfarm"]
