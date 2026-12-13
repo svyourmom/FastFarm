@@ -30,7 +30,7 @@ lint: vet
 
 ## ui-build: build the embedded Web UI into web/dist
 ui-build:
-	cd web && npm ci && npm run build
+	cd web && npm ci && VITE_USE_MOCKS=false npm run build
 
 ## ui-dev: run the Vite dev server with proxy to :8080
 ui-dev:
