@@ -163,6 +163,20 @@ RUN mkdir -p /etc/containers && \
         'graphroot = "/var/lib/containers/storage"' \
         > /etc/containers/storage.conf
 
+# buildah networking: the FastFarm container typically runs unprivileged,
+# where buildah's default netavark network setup fails during `buildah bud`
+# with `could not find "netavark"` at the first STEP. Pin containers to the
+# host network namespace here; internal/builder/buildah.go passes
+# --isolation=chroot --network=host explicitly as well (defense in depth),
+# and BUILDAH_ISOLATION below covers any other buildah invocation.
+RUN printf '%s\n' \
+        '[containers]' \
+        'netns = "host"' \
+        > /etc/containers/containers.conf
+
+# Same rationale: never attempt OCI runtime isolation inside this container.
+ENV BUILDAH_ISOLATION=chroot
+
 # Server binary + entrypoint.
 COPY --from=server /fastfarm /opt/fastfarm/fastfarm
 COPY packaging/entrypoint.sh /opt/fastfarm/entrypoint.sh
