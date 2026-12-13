@@ -296,21 +296,21 @@ func (s *Server) handlePacket(ctx context.Context, data []byte, raddr *net.UDPAd
 		filename, mode, ok := parseRequest(data[2:])
 		if !ok {
 			s.errored.Add(1)
-			s.sendError(raddr, errIllegal, "illegal TFTP operation")
 			s.recordError("malformed read request from " + raddr.String())
+			s.sendError(raddr, errIllegal, "illegal TFTP operation")
 			return
 		}
 		if !strings.EqualFold(mode, "octet") {
 			s.errored.Add(1)
-			s.sendError(raddr, errIllegal, "illegal TFTP operation: only octet mode supported")
 			s.recordError("unsupported mode " + mode + " from " + raddr.String())
+			s.sendError(raddr, errIllegal, "illegal TFTP operation: only octet mode supported")
 			return
 		}
 		s.handleRRQ(ctx, raddr, filename)
 	case opWRQ:
 		s.errored.Add(1)
-		s.sendError(raddr, errIllegal, "illegal TFTP operation: server is read-only")
 		s.recordError("write request rejected (read-only server) from " + raddr.String())
+		s.sendError(raddr, errIllegal, "illegal TFTP operation: server is read-only")
 	default:
 		// Stray DATA/ACK/ERROR on the well-known port: ignore.
 	}
@@ -335,20 +335,20 @@ func (s *Server) handleRRQ(ctx context.Context, raddr *net.UDPAddr, filename str
 	p, err := s.resolve(filename)
 	if err != nil {
 		s.errored.Add(1)
-		s.sendError(raddr, errAccess, "access violation")
 		s.recordError("access violation for " + filename + " from " + raddr.String())
+		s.sendError(raddr, errAccess, "access violation")
 		return
 	}
 	f, err := os.Open(p)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			s.errored.Add(1)
-			s.sendError(raddr, errNotFound, "file not found")
 			s.recordError("file not found: " + filename + " (from " + raddr.String() + ")")
+			s.sendError(raddr, errNotFound, "file not found")
 		} else {
 			s.errored.Add(1)
-			s.sendError(raddr, errNotFound, "file not found")
 			s.recordError("open failed for " + filename + ": " + err.Error())
+			s.sendError(raddr, errNotFound, "file not found")
 		}
 		return
 	}
@@ -357,8 +357,8 @@ func (s *Server) handleRRQ(ctx context.Context, raddr *net.UDPAddr, filename str
 	if err != nil {
 		f.Close()
 		s.errored.Add(1)
-		s.sendError(raddr, errNotFound, "file not found")
 		s.recordError("tid allocate failed: " + err.Error())
+		s.sendError(raddr, errNotFound, "file not found")
 		return
 	}
 	s.mu.Lock()
@@ -492,6 +492,10 @@ func (s *Server) sendError(raddr *net.UDPAddr, code uint16, msg string) {
 }
 
 // recordError appends to the bounded recent-error ring (newest last).
+//
+// Ordering invariant: callers that also emit an ERROR packet to the client
+// MUST call recordError BEFORE sendError, so a client (or health poller)
+// that observes the ERROR packet always observes the recorded error too.
 func (s *Server) recordError(msg string) {
 	s.recordErrorAt(time.Now(), msg)
 }
