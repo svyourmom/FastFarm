@@ -181,9 +181,9 @@ RUN cd /opt/fastfarm/bootloaders && sha256sum -c SHA256SUMS
 
 # Default starter image source: consumed in place by the image builder
 # (builder.WithDefaultSource); the build context for `buildah bud` is this
-# directory, so it must stay self-contained (Containerfile + ready agent).
+# directory, so it must stay self-contained (Containerfile + ready agent
+# embedded in it).
 COPY packaging/default-image/Containerfile /opt/fastfarm/default-image/Containerfile
-COPY discovery/fastfarm-ready.sh /opt/fastfarm/default-image/fastfarm-ready.sh
 
 # TFTP (PXE) and the HTTP API/UI.
 EXPOSE 69/udp
