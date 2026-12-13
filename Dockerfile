@@ -74,7 +74,7 @@ RUN go build -trimpath -o /fastfarm ./cmd/fastfarm
 FROM alpine:3.20 AS discovery
 
 # BEGIN frozen discovery recipe
-RUN apk add --no-cache cpio gzip
+RUN apk add --no-cache cpio gzip linux-lts
 
 COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh discovery/default.script /discovery/
 
@@ -82,9 +82,9 @@ COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh discovery/defa
 # Alpine's busybox is dynamically linked (PT_INTERP
 # /lib/ld-musl-<arch>.so.1), so the musl loader must be staged next to it or
 # no applet can exec; udhcpc's event script needs the route applet, and the
-# ready agent needs mkdir/chmod/touch. The applet list must cover every
-# external command used by init, scan.sh, fastfarm-ready.sh and
-# default.script.
+# ready agent needs mkdir/chmod/touch. init's best-effort driver-loading
+# loop needs modprobe/insmod. The applet list must cover every external
+# command used by init, scan.sh, fastfarm-ready.sh and default.script.
 RUN set -eux; \
     mkdir -p /initramfs/bin /initramfs/lib /initramfs/etc /initramfs/proc \
         /initramfs/sys /initramfs/dev /initramfs/tmp \
@@ -93,7 +93,7 @@ RUN set -eux; \
     cd /initramfs/bin; \
     for applet in sh mount umount hostname ifconfig ip udhcpc wget sleep sync \
         reboot dirname basename readlink cat grep sed tr awk cut head tail \
-        uname mknod poweroff route mkdir chmod touch rm; do \
+        uname mknod modprobe insmod poweroff route mkdir chmod touch rm; do \
         ln -s busybox "$applet"; \
     done; \
     n=0; \
@@ -113,6 +113,48 @@ RUN set -eux; \
     chmod +x /initramfs/init /initramfs/scan.sh /initramfs/fastfarm-ready.sh \
         /initramfs/usr/share/udhcpc/default.script
 
+# Stage the NIC + NVMe kernel-module closure (virtio, e1000e, igb, r8169,
+# ixgbe, tg3, NVMe) so the Discovery OS can bring up DHCP on hardware whose
+# driver is a module. Best effort: the module set varies per arch (and some
+# drivers may be built into the kernel), so a seed that is absent from
+# modules.dep is skipped, never fatal. Alpine 3.20 compresses modules
+# (.ko.gz); busybox modprobe/depmod handle gzip in userspace, so they are
+# staged as-is together with the package-shipped modules.dep +
+# modules.builtin (modprobe reads both; no depmod re-run at boot).
+RUN set -e; \
+    kv=""; \
+    for d in /lib/modules/*; do \
+        [ -d "$d" ] || continue; \
+        kv="$(basename "$d")"; \
+    done; \
+    test -n "$kv"; \
+    moddir="/lib/modules/$kv"; \
+    test -f "$moddir/modules.dep"; \
+    mkdir -p "/initramfs/lib/modules/$kv"; \
+    cp "$moddir/modules.builtin" "/initramfs/lib/modules/$kv/modules.builtin" \
+        2>/dev/null || true; \
+    : > /tmp/ff-mods.lines; \
+    for m in virtio virtio_ring virtio_pci virtio_net virtio_blk e1000e igb \
+        r8169 ixgbe tg3 nvme; do \
+        line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+        [ -n "$line" ] || continue; \
+        printf '%s\n' "$line" >> /tmp/ff-mods.lines; \
+    done; \
+    while read -r line; do \
+        for f in $line; do \
+            f="${f%:}"; \
+            case "$f" in \
+            */*.ko | */*.ko.gz | */*.ko.xz | */*.ko.zst) \
+                d="${f%/*}"; \
+                mkdir -p "/initramfs/lib/modules/$kv/$d"; \
+                cp "$moddir/$f" "/initramfs/lib/modules/$kv/$f"; \
+                ;; \
+            esac; \
+        done; \
+    done < /tmp/ff-mods.lines; \
+    cp "$moddir/modules.dep" "/initramfs/lib/modules/$kv/modules.dep"; \
+    echo "staged $(find /initramfs/lib/modules -name "*.ko*" | wc -l) module files"
+
 # Sanity: chroot resolves busybox's PT_INTERP (/lib/ld-musl-<arch>.so.1)
 # inside the initramfs exactly like the kernel does at boot — if the staged
 # loader does not satisfy it, this fails the build instead of shipping a node
@@ -127,10 +169,11 @@ RUN size=$(stat -c %s /initrd.img); \
     test "$size" -lt $((40 * 1024 * 1024))
 # END frozen discovery recipe
 
-# The frozen recipe only produces initrd.img; its header states the kernel
-# "is supplied by the runtime image build ... from the build host or a
-# linux-lts package". linux-lts is arch-resolved per target platform.
-RUN apk add --no-cache linux-lts && cp /boot/vmlinuz-lts /vmlinuz
+# The frozen recipe installs linux-lts (it stages the NIC/NVMe module
+# closure into the initramfs from it); this step only extracts the netboot
+# kernel that pairs with the staged modules. linux-lts is arch-resolved per
+# target platform.
+RUN cp /boot/vmlinuz-lts /vmlinuz
 
 # ---------------------------------------------------------------------------
 # Stage 4: runtime
