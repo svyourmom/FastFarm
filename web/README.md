@@ -30,7 +30,8 @@ event feed, selection preview with changed/unchanged rows). Mutations
 - Real-backend mode: set `VITE_USE_MOCKS=false` (see `.env.example`) and run
   against the Go server on :8080 (dev proxy handles it).
 - Extra mock scenario: append `?ff_mock=conflict` to the URL to render the
-  UDP/69 port-conflict amber state on the health bar and PXE page.
+  UDP/69 port-conflict state (red pulsing badge on the health bar, amber
+  warning box on the PXE page).
 
 ## API contract
 
