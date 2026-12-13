@@ -40,8 +40,8 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 23 {
-		t.Fatalf("parsed %d server routes, want 23 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 24 {
+		t.Fatalf("parsed %d server routes, want 24 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {

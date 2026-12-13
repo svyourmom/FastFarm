@@ -322,6 +322,7 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 
 ### Boot & Discovery Endpoints (Node-Facing)
 - `GET /boot/{mac}.ipxe` — Returns dynamic iPXE boot script based on node state and image selection (transitions unknown node to `discovering`, known node to `booting`).
+- `GET /boot/ssh_pubkey` — Returns the operator SSH public key as plain text for boot-time injection (`fastfarm-ready.sh`); 404 when no key is configured.
 - `POST /api/v1/checkin` — Accepts hardware JSON from Discovery OS, updates node/tags, returns selected image info.
 - `POST /api/v1/nodes/{mac}/ready` — Called on boot completion and as a 30s heartbeat by the booted OS with its live IP and booted image name; transitions node to `online`.
 - `GET /assets/{image_id}/{file}` — Streams kernel, initrd, and `rootfs.squashfs` over HTTP.
