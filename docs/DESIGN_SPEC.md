@@ -37,6 +37,7 @@ It automates bare-metal node onboarding and stateless OS provisioning with a **z
 | **Clustering** | Placeholder **Clustering** page in Web UI marked WIP | Boot bare-metal nodes directly into a managed **Kubernetes (K8s)** cluster with Day-1 Helm & GPU operator options |
 | **Node Health** | `discovering` / `booting` / `online` / `offline` / `disabled` states; delete node to force re-discovery | `warning` flag in Node Inventory forcing dedicated **Diagnostics Image** boot |
 | **Secrets** | Optional default SSH public key injected via Web UI or `FF_SSH_PUBKEY` | Cross-image **Key Broker** (SSH, Munge, WireGuard, K8s join tokens, API tokens) |
+| **Time & Clocks** | Non-intrusive default (node BIOS/UEFI clocks and timezones left untouched) | Dedicated **Time** page showing cluster time source of truth, per-node clock skew, stateless NTP config, and opt-in hardware RTC sync (key for K8s) |
 
 ---
 
@@ -383,6 +384,7 @@ services:
 - Managed from the **Clustering** page in the Web UI: define a cluster, assign nodes (manually or via `#tags`) to `control-plane` and `worker` roles (e.g., `#nvidia` and `#amd` nodes auto-labeled as GPU workers), and select a K8s-ready netboot image (such as k3s, Talos-style, or kubeadm-based OCI image).
 - On boot, FastFarm delivers role config and join tokens via the Key Broker so bare-metal nodes automatically initialize or join the Kubernetes cluster and expose a downloadable `kubeconfig` in the UI.
 - **Day-1 Add-ons**: Clusters bootstrap ready for benchmarking and standard Helm-based installs, with opt-in Day-1 deployment of the **NVIDIA GPU Operator** and/or **AMD ROCm GPU Operator** matched to discovered cluster hardware.
+- **Clock-Skew Preflight**: Integrates with **Time Management** (§9.8) to warn operators before bootstrapping if target nodes have significant clock drift that could disrupt `etcd` quorum or TLS certificate validation.
 
 ### 9.3 Multi-User Management & Authentication
 - Optional opt-in authentication (local users + OIDC/SSO) with role-based access control (Admin, Operator, Read-Only Viewer) and API tokens, while preserving single-user/no-auth mode as an easy default for isolated lab clusters.
@@ -405,6 +407,16 @@ services:
 - Introduce a **Key Vault** table (`keys` + `key_bindings` scoped to `global`, `#tag`, or specific `node_id`) storing encrypted secrets (SSH host/authorized keys, Slurm/Munge keys, WireGuard keys, K8s join tokens, API tokens).
 - On boot, FastFarm mints a short-lived, single-use **boot token** embedded in the iPXE script / kernel cmdline (or fetched via initrd).
 - A tiny boot agent present in any compatible image calls `GET /api/v1/keys/bundle` with that one-time token (validated against source IP/MAC and TTL) to materialize keys into `/etc/` or `/run/secrets/` in RAM—keeping OS images completely stateless and free of baked-in secrets.
+
+### 9.8 Time Management & Cluster Clock Sync
+- **Motivation (Fast Path to Clustering)**: Because FastFarm rapidly boots heterogeneous bare-metal hardware out of the box, incoming nodes commonly have drifted BIOS/UEFI clocks, dead CMOS batteries, or mismatched UTC vs. local-time RTC assumptions. While unimportant for early single-node MVP bring-up, accurate and consistent time becomes critical approaching the **Kubernetes (K8s) clustering** milestone (`etcd` consensus, TLS certificate validity, auth tokens, and distributed log/metric correlation).
+- **Dedicated Web UI Page (`Time`)**:
+  - Makes the cluster's **time source of truth** immediately visible at a glance (e.g., upstream NTP servers such as `pool.ntp.org`, local router NTP, or the FastFarm host acting as a local NTP relay for isolated/air-gapped LANs) alongside FastFarm's current UTC reference clock and upstream sync status.
+  - Shows a per-node clock table displaying each node's observed time offset/skew (reported during Discovery OS check-in and heartbeats), sync status, and detected timezone/RTC discrepancies so operators can spot skewed nodes before adding them to a cluster.
+- **Non-Destructive by Default (Opt-In Controls)**:
+  - **Default Behavior**: FastFarm **does not modify** a node's hardware clock (BIOS/UEFI RTC) or override existing timezone configurations by default, keeping hardware safe for homelabs, shared labs, or dual-boot machines.
+  - **Stateless OS Time Sync (Optional)**: Operators can configure the cluster NTP source and optional default timezone on the **Time** page to be applied ephemerally in RAM when stateless OS images boot (leaving hardware RTC untouched).
+  - **Opt-In Hardware RTC Sync (Menu Option)**: An explicit, off-by-default menu setting (global or scoped per node/`#tag`, with a clear warning) enables writing synchronized UTC time back to node BIOS/UEFI RTCs during Discovery or boot (e.g., `hwclock --systohc --utc`) so bare-metal nodes maintain consistent clocks across reboots and are ready for Kubernetes bootstrapping.
 
 ---
 
