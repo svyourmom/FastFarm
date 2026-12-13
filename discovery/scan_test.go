@@ -6,6 +6,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -99,6 +100,18 @@ func itoa(i int) string {
 	return string(b)
 }
 
+// requireLinux skips the test on non-Linux hosts. scan.sh is a POSIX-sh
+// script written for Linux: it reads /proc and /sys through the FIXTURE_ROOT
+// hook and relies on GNU-ish coreutils behavior (e.g. tr -d '\000-\037').
+// Windows has no sh at all, and macOS coreutils semantics differ, so the
+// fixture and real-system scans are only meaningful on Linux.
+func requireLinux(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("scan.sh requires Linux (skipping on " + runtime.GOOS + ")")
+	}
+}
+
 // runScan executes scan.sh with the given env and returns stdout.
 func runScan(t *testing.T, env ...string) []byte {
 	t.Helper()
@@ -112,6 +125,7 @@ func runScan(t *testing.T, env ...string) []byte {
 }
 
 func TestScanShFixture(t *testing.T) {
+	requireLinux(t)
 	root := t.TempDir()
 	writeFixture(t, root)
 
@@ -179,6 +193,7 @@ func TestScanShFixture(t *testing.T) {
 }
 
 func TestScanShFixtureOverrides(t *testing.T) {
+	requireLinux(t)
 	root := t.TempDir()
 	writeFixture(t, root)
 
@@ -196,6 +211,7 @@ func TestScanShFixtureOverrides(t *testing.T) {
 func TestScanShEmptyFixtureDegrades(t *testing.T) {
 	// An empty fixture root (no NICs, no cpuinfo, no DMI) must still emit
 	// valid JSON with zero values — discovery must never hard-fail.
+	requireLinux(t)
 	root := t.TempDir()
 	out := runScan(t, "FIXTURE_ROOT="+root)
 
@@ -212,6 +228,7 @@ func TestScanShEmptyFixtureDegrades(t *testing.T) {
 // TestScanShRealSystem smoke-runs scan.sh against the host's real /proc and
 // /sys (no fixture) and requires a contract-valid report.
 func TestScanShRealSystem(t *testing.T) {
+	requireLinux(t)
 	out := runScan(t)
 	var req core.CheckinRequest
 	if err := json.Unmarshal(out, &req); err != nil {
