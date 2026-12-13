@@ -4,6 +4,16 @@ services:
     container_name: fastfarm
     network_mode: host
     restart: unless-stopped
+    # buildah (the OCI-to-squashfs image builder that prepares the default
+    # starter image and Git/OCI-defined images) creates containers inside
+    # this one, which needs mount-namespace, cgroup, and device access.
+    # privileged: true is the pragmatic MVP setting; a later revision can
+    # narrow it to an explicit cap_add list (SYS_ADMIN, MKNOD, ...) plus
+    # seccomp/apparmor profiles once the minimal set is verified on target
+    # kernels. FastFarm itself needs no more than NET_BIND_SERVICE for TFTP.
+    # NOTE: docs/GETTING_STARTED.md §2 shows a compose snippet without this
+    # line — the doc needs the same update (docs are owned by another track).
+    privileged: true
     cap_add:
       - NET_BIND_SERVICE
     environment:
