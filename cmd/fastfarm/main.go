@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -39,6 +40,17 @@ func run() error {
 	}
 	if err := cfg.ensureDirs(); err != nil {
 		return fmt.Errorf("create data dirs: %w", err)
+	}
+
+	// Autoexec boot-chain script (Wave 3.5): the chainload stubs staged in
+	// the TFTP root loop forever against a DHCP server that always hands
+	// them out; iPXE breaks the loop by executing autoexec.ipxe from the
+	// TFTP root. Regenerated on every startup so the script always points
+	// at the current HTTP port. Failure is non-fatal: TFTP and the health
+	// payload still come up, and nodes simply fall back to their normal
+	// boot path.
+	if err := writeAutoexecScript(cfg.BootloaderDir, cfg.HTTPPort); err != nil {
+		log.Printf("fastfarm: warning: write %s: %v", pxe.AutoexecName, err)
 	}
 
 	st, err := store.Open(cfg.DBPath)
@@ -197,4 +209,38 @@ TFTP:        udp://0.0.0.0:69 (next-server: %s)
 Bootfiles:   undionly.kpxe (BIOS) | ipxe.efi (UEFI)
 Default OS:  ready
 `, ip, port, iface, ip, ip)
+}
+
+// writeAutoexecScript renders the autoexec.ipxe boot-chain script
+// (pxe.RenderAutoexec) into dir atomically: a temp file in the same
+// directory is written and chmodded, then renamed over the target so a
+// concurrent TFTP read never observes a half-written script.
+func writeAutoexecScript(dir, httpPort string) error {
+	tmp, err := os.CreateTemp(dir, ".autoexec-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	renamed := false
+	defer func() {
+		if !renamed {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write([]byte(pxe.RenderAutoexec(httpPort))); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Chmod(0o644); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, filepath.Join(dir, pxe.AutoexecName)); err != nil {
+		return err
+	}
+	renamed = true
+	return nil
 }
