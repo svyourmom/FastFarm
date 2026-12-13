@@ -292,6 +292,12 @@ func (s *Store) UpdateImage(ctx context.Context, id string, patch core.ImagePatc
 	if patch.Enabled != nil {
 		add("enabled", boolInt(*patch.Enabled))
 	}
+	if patch.GitPath != nil {
+		add("git_path", nullString(*patch.GitPath))
+	}
+	if patch.GitCommit != nil {
+		add("git_commit", nullString(*patch.GitCommit))
+	}
 	if len(sets) > 0 {
 		sets = append(sets, "updated_at = ?")
 		args = append(args, nowString())

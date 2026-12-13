@@ -420,7 +420,9 @@ func (s *Service) upsertImages(ctx context.Context, repo core.GitRepo, sha strin
 
 // upsertImage creates or updates the images row for one definition. Names
 // are globally unique in the frozen schema, so a name already taken by a
-// non-git (UI) image is a hard error rather than a silent takeover.
+// non-git (UI) image is a hard error rather than a silent takeover. The
+// update path refreshes git_path/git_commit alongside the definition fields
+// so the row always reflects the commit the image was last synced from.
 func (s *Service) upsertImage(ctx context.Context, repo core.GitRepo, sha string, def imageDef) (*core.Image, error) {
 	m := def.Manifest
 	tags := m.ImageTags("")
@@ -435,7 +437,12 @@ func (s *Service) upsertImage(ctx context.Context, repo core.GitRepo, sha string
 			Arch:       &m.Arch,
 			KernelArgs: &m.KernelArgs,
 			Priority:   &m.Priority,
-			Tags:       tags,
+			// Track the synced commit and the definition's directory so the
+			// row never lags behind the repo (the create path below sets the
+			// same two fields).
+			GitCommit: &sha,
+			GitPath:   &def.RelDir,
+			Tags:      tags,
 		}
 		// Always write both source fields so switching a definition between
 		// Containerfile and OCIRef clears the stale one ("" maps to NULL).
