@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/store"
 )
 
 // TestBannerMatchesGettingStartedDoc renders the banner with the doc's own
@@ -160,21 +162,21 @@ func TestEnsureDirs(t *testing.T) {
 	}
 }
 
-// TestStubBuilder pins the stub's contract until Track 2A lands: Build fails
-// with ErrNotWired and EnsureDefault continues startup with (nil, nil).
-func TestStubBuilder(t *testing.T) {
-	var b core.ImageBuilder = &stubBuilder{}
-
-	err := b.Build(context.Background(), core.Image{Name: "x", ID: "id1"}, func(string) {})
-	if !errors.Is(err, ErrNotWired) {
-		t.Errorf("Build err = %v, want ErrNotWired", err)
-	}
-
-	img, err := b.EnsureDefault(context.Background())
+// TestBuilderWiring pins the real builder's startup contract (Track 2A
+// landed): it satisfies core.ImageBuilder, and with no default source
+// configured (the source ships with the runtime image in Wave 3A)
+// EnsureDefault reports ErrNoDefaultSource so main.go can warn and
+// continue instead of failing startup.
+func TestBuilderWiring(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "fastfarm.db"))
 	if err != nil {
-		t.Errorf("EnsureDefault err = %v, want nil (startup must continue)", err)
+		t.Fatalf("open store: %v", err)
 	}
-	if img != nil {
-		t.Errorf("EnsureDefault img = %+v, want nil", img)
+	defer func() { _ = st.Close() }()
+
+	var b core.ImageBuilder = builder.New(st, builder.WithDataDir(t.TempDir()))
+
+	if _, err := b.EnsureDefault(context.Background()); !errors.Is(err, builder.ErrNoDefaultSource) {
+		t.Errorf("EnsureDefault err = %v, want ErrNoDefaultSource", err)
 	}
 }
