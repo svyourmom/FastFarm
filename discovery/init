@@ -1,0 +1,120 @@
+#!/bin/sh
+# init — FastFarm Discovery OS PID 1.
+#
+# Boot flow (docs/DESIGN_SPEC.md §3 "Discovery OS"):
+#   1. mount the pseudo-filesystems and bring up loopback
+#   2. acquire DHCP on the first non-loopback NIC (udhcpc)
+#   3. run scan.sh and POST the JSON to /api/v1/checkin with exponential
+#      backoff until the FastFarm server answers 2xx
+#   4. reboot into the assigned image (the server's iPXE flow takes over)
+#
+# POSIX sh / BusyBox ash only. Every step degrades gracefully so a node with
+# no network still drops to a debug shell instead of panicking.
+#
+# Env overrides (also settable as kernel args, e.g. FF_SERVER=10.0.0.2:8080):
+#   FF_SERVER        FastFarm host[:port] (scheme optional)
+#   FF_SKIP_NET=1    skip DHCP acquisition (tests / static-IP nodes)
+#   FF_NO_REBOOT=1   exit after checkin instead of rebooting (tests)
+#   FF_MAX_ATTEMPTS  checkin attempts before giving up (default 6)
+#   FF_DELAY_BASE    first backoff delay in seconds (default 1; tests use 0)
+#   FIXTURE_ROOT     passed through to scan.sh (test hook)
+
+set -u
+
+SCRIPT_DIR=$(dirname "$0")
+
+# Resolve FF_SERVER from the environment, else from a kernel command-line arg.
+server="${FF_SERVER:-}"
+if [ -z "$server" ]; then
+    server=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null |
+        grep '^FF_SERVER=' | tail -n 1 | cut -d= -f2-)
+fi
+case "$server" in
+    http://* | https://*) base="$server" ;;
+    "") base="" ;;
+    *) base="http://$server" ;;
+esac
+
+# ------------------------------------------------- 1. pseudo-filesystems
+
+mount -t proc proc /proc 2>/dev/null || true
+mount -t sysfs sys /sys 2>/dev/null || true
+# Only populate /dev and /tmp when they are not already usable — stacking a
+# devtmpfs or tmpfs over live ones would hide existing nodes/files.
+if [ ! -e /dev/null ]; then
+    mount -t devtmpfs dev /dev 2>/dev/null || true
+    [ -e /dev/null ] || mknod -m 666 /dev/null c 1 3 2>/dev/null || true
+    [ -e /dev/console ] || mknod -m 666 /dev/console c 5 1 2>/dev/null || true
+fi
+if ! : >/tmp/.ff-tmpfs-probe 2>/dev/null; then
+    mount -t tmpfs -o size=32m tmpfs /tmp 2>/dev/null || true
+fi
+rm -f /tmp/.ff-tmpfs-probe 2>/dev/null || true
+hostname fastfarm-discovery 2>/dev/null || true
+
+# ------------------------------------------------------------ 2. networking
+
+ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null || true
+
+if [ "${FF_SKIP_NET:-0}" != "1" ]; then
+    for path in /sys/class/net/*; do
+        [ -d "$path" ] || continue
+        name=${path##*/}
+        [ "$name" = "lo" ] && continue
+        # Try each NIC briefly; the first one to get a lease wins.
+        udhcpc -i "$name" -n -q -t 5 2>/dev/null && break || true
+    done
+fi
+
+# ------------------------------------------------- 3. scan + checkin POST
+
+json=$("$SCRIPT_DIR/scan.sh" 2>/dev/null) || json=""
+
+attempt=0
+delay="${FF_DELAY_BASE:-1}"
+is_num_delay() {
+    case "$delay" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac
+}
+is_num_delay || delay=1
+
+checkin_ok=0
+while :; do
+    if [ -n "$base" ] && [ -n "$json" ]; then
+        # busybox wget and GNU wget both support --post-data; -T bounds each
+        # attempt so a black-holed server cannot stall the boot forever.
+        if wget -q -T 10 -O /dev/null \
+            --header 'Content-Type: application/json' \
+            --post-data "$json" \
+            "$base/api/v1/checkin" 2>/dev/null; then
+            checkin_ok=1
+            break
+        fi
+    fi
+    attempt=$((attempt + 1))
+    [ "$attempt" -ge "${FF_MAX_ATTEMPTS:-6}" ] && break
+    sleep "$delay"
+    delay=$((delay * 2))
+done
+
+if [ "$checkin_ok" = "1" ]; then
+    echo "fastfarm: checkin accepted" >&2
+else
+    echo "fastfarm: checkin FAILED after $attempt attempt(s) — dropping to shell" >&2
+fi
+
+# ------------------------------------------------------------- 4. reboot
+
+if [ "${FF_NO_REBOOT:-0}" = "1" ]; then
+    exit 0
+fi
+
+if [ "$checkin_ok" = "1" ]; then
+    sync 2>/dev/null || true
+    # FastFarm's iPXE flow re-boots the node into the assigned image; the
+    # firmware PXE path re-runs this same initramfs, which now sees a known
+    # MAC and receives the image kernel over HTTP.
+    echo b >/proc/sysrq-trigger 2>/dev/null || reboot -f 2>/dev/null || true
+fi
+
+# Last resort: interactive debug shell on the console.
+exec sh </dev/console >/dev/console 2>/dev/null || exec sh
