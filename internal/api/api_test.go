@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -789,6 +790,58 @@ func TestSPAFallbackAndAPI404s(t *testing.T) {
 	w = request(t, ts, http.MethodGet, "/boot/readme.txt", nil)
 	if w.Code != http.StatusNotFound {
 		t.Errorf("boot non-ipxe: %d, want 404", w.Code)
+	}
+}
+
+// TestSPAAssetsPrefixServesUIBundle is the regression pin for the black-page
+// bug: the Vite build emits the SPA's own JS/CSS under /assets/
+// (single-segment paths like /assets/index-<hash>.js). Those must be served
+// from the embedded bundle — the dedicated GET /assets/{image_id}/{file}
+// route only matches two-segment image-asset paths, so single-segment UI
+// asset requests land in the SPA fallback, which must not blanket-404 the
+// whole /assets/ prefix. Only assets/* paths absent from the bundle keep
+// answering the JSON error envelope.
+func TestSPAAssetsPrefixServesUIBundle(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	uiFS := fstest.MapFS{
+		"index.html":              &fstest.MapFile{Data: []byte("<html><title>FastFarm</title></html>")},
+		"assets/index-abc123.js":  &fstest.MapFile{Data: []byte("console.log(1)")},
+		"assets/index-abc123.css": &fstest.MapFile{Data: []byte("body{margin:0}")},
+	}
+	srv := newTestServer(t, st, bus, WithWebFS(uiFS))
+	ts := newTestAPIServer(t, srv)
+
+	for _, tc := range []struct{ path, wantCT string }{
+		{"/assets/index-abc123.js", "javascript"},
+		{"/assets/index-abc123.css", "text/css"},
+	} {
+		w := request(t, ts, http.MethodGet, tc.path, nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s: %d, want 200", tc.path, w.Code)
+		}
+		if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, tc.wantCT) {
+			t.Errorf("%s content-type = %q, want %q", tc.path, ct, tc.wantCT)
+		}
+		if w.Body.Len() == 0 {
+			t.Errorf("%s: empty body", tc.path)
+		}
+	}
+
+	// An assets/* path that is not in the bundle still answers the JSON
+	// error envelope, never the SPA shell.
+	w := request(t, ts, http.MethodGet, "/assets/nope.js", nil)
+	if w.Code != http.StatusNotFound {
+		t.Fatalf("unknown asset: %d, want 404", w.Code)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Errorf("unknown asset content-type = %q, want JSON", ct)
+	}
+
+	// Unknown client-side routes still fall back to the SPA shell.
+	w = request(t, ts, http.MethodGet, "/nodes/some-id", nil)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "<title>FastFarm</title>") {
+		t.Errorf("spa fallback: %d body=%.80q", w.Code, w.Body.String())
 	}
 }
 
