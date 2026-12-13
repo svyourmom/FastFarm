@@ -1,7 +1,9 @@
 # FastFarm
 
+[![CI](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml/badge.svg)](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml)
+
 > **🚧 Work in Progress — Not Ready for Testing**
-> FastFarm is in the pre-implementation phase: this repo currently contains design docs and repository scaffolding only. No functional software exists yet, and the published container image referenced below has not been built. Do not attempt to test or deploy it. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for the execution plan and current status.
+> FastFarm is under active implementation: the Wave 1 foundation is merged (domain engine, SQLite store, event bus, PXE/TFTP services, Discovery OS scripts, embedded Web UI) and CI is green — but the API wiring and container packaging (Wave 2C / Wave 3) are still in progress, so there is no runnable server yet and the published container image referenced below has not been built. Do not attempt to test or deploy it. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for the execution plan and current status.
 
 **FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single container image via Docker Compose (`network_mode: host`).
 
