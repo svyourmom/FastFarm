@@ -235,10 +235,16 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	base := s.baseURLFor(r)
+	// FF_* boot params (Wave 3.5 boot-chain): the Discovery OS and the
+	// target-image agents read these off the kernel command line (both
+	// accept the http:// scheme optionally). FF_SERVER tells the booted OS
+	// where to call back; the image script additionally names the image
+	// and the node (FF_IMAGE/FF_MAC) so the ready agent needs no probing.
 	disc := pxe.DiscoveryParams{
 		BaseURL:    base,
 		KernelPath: "/assets/discovery/" + discoveryAssetKernel,
 		InitrdPath: "/assets/discovery/" + discoveryAssetInitrd,
+		KernelArgs: "FF_SERVER=" + base,
 	}
 
 	node, err := s.st.GetNodeByMAC(ctx, mac)
@@ -275,7 +281,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 			KernelURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/vmlinuz"),
 			InitrdURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/initrd.img"),
 			RootfsURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/rootfs.squashfs"),
-			KernelArgs: sel.KernelArgs,
+			KernelArgs: joinKernelArgs(sel.KernelArgs, "FF_SERVER="+base, "FF_IMAGE="+sel.Name, "FF_MAC="+mac),
 		}
 		// offline/discovering → booting on PXE (lifecycle-legal moves only).
 		if node.Status != core.StatusBooting && core.CanTransition(node.Status, core.StatusBooting) {
@@ -302,6 +308,38 @@ func (s *Server) serveIPXEScript(w http.ResponseWriter, script string) {
 	s.ipxeServed.Add(1)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprint(w, script)
+}
+
+// joinKernelArgs joins non-empty kernel-argument fragments into one
+// space-separated list (iPXE kernel lines are space-separated; empty
+// fragments are dropped so callers can pass optional pieces).
+func joinKernelArgs(parts ...string) string {
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if strings.TrimSpace(p) != "" {
+			out = append(out, p)
+		}
+	}
+	return strings.Join(out, " ")
+}
+
+// handleSSHPubkey answers GET /boot/ssh_pubkey with the operator's SSH
+// public key (the ssh_pubkey setting) as plain text. fastfarm-ready.sh
+// fetches it at boot when no key was passed via kernel args or staged in
+// the initramfs. 404 when no key is configured, so the fetcher can treat
+// the absence as "nothing to inject" (wget fails silently on 404).
+func (s *Server) handleSSHPubkey(w http.ResponseWriter, r *http.Request) {
+	key, err := s.st.GetSetting(r.Context(), core.SettingSSHPubkey)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	if strings.TrimSpace(key) == "" {
+		writeError(w, http.StatusNotFound, "no ssh public key configured")
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprint(w, key)
 }
 
 // handleAsset streams image build artifacts (vmlinuz, initrd.img,

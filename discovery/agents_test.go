@@ -21,10 +21,14 @@ type recordedPost struct {
 }
 
 // postServer captures POST bodies and replies with the scripted status codes.
+// GETs of /boot/ssh_pubkey (the Wave 3.5 key fetch) are recorded separately
+// and answered from pubkey, so the scripted statuses keep indexing POSTs only.
 type postServer struct {
 	mu       sync.Mutex
 	posts    []recordedPost
-	statuses []int // per-request response codes; last value repeats
+	gets     []recordedPost
+	pubkey   string // served at GET /boot/ssh_pubkey; empty → 404
+	statuses []int  // per-POST response codes; last value repeats
 	srv      *httptest.Server
 }
 
@@ -34,6 +38,17 @@ func newPostServer(t *testing.T, statuses ...int) *postServer {
 	ps.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
 		ps.mu.Lock()
+		if r.Method == http.MethodGet && r.URL.Path == "/boot/ssh_pubkey" {
+			ps.gets = append(ps.gets, recordedPost{Path: r.URL.Path, Body: body})
+			key := ps.pubkey
+			ps.mu.Unlock()
+			if key == "" {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			_, _ = w.Write([]byte(key))
+			return
+		}
 		ps.posts = append(ps.posts, recordedPost{Path: r.URL.Path, Body: body})
 		code := ps.statuses[len(ps.statuses)-1]
 		if len(ps.posts) <= len(ps.statuses) {
@@ -47,10 +62,24 @@ func newPostServer(t *testing.T, statuses ...int) *postServer {
 	return ps
 }
 
+// setPubkey scripts the key served at GET /boot/ssh_pubkey ("" = 404).
+func (ps *postServer) setPubkey(key string) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.pubkey = key
+}
+
 func (ps *postServer) count() int {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	return len(ps.posts)
+}
+
+// pubkeyFetches returns the GET /boot/ssh_pubkey requests captured so far.
+func (ps *postServer) pubkeyFetches() []recordedPost {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return append([]recordedPost(nil), ps.gets...)
 }
 
 func runScript(t *testing.T, script string, env ...string) (*exec.Cmd, []byte) {
@@ -196,5 +225,39 @@ func TestReadyShInjectsSSHKey(t *testing.T) {
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
 		t.Errorf("authorized_keys perm = %o, want 600", perm)
+	}
+}
+
+func TestReadyShFetchesSSHPubkeyFromServer(t *testing.T) {
+	ps := newPostServer(t, http.StatusOK)
+	const key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAAFETCH operator@fastfarm"
+	ps.setPubkey(key)
+	sshDir := filepath.Join(t.TempDir(), ".ssh")
+
+	// No FF_SSH_PUBKEY and no initramfs key: the agent must pull the key
+	// from the server's /boot/ssh_pubkey endpoint (Wave 3.5).
+	runScript(t, "fastfarm-ready.sh",
+		"FF_SERVER="+ps.srv.URL,
+		"FF_IP=10.0.0.7",
+		"FF_MAC=52:54:00:aa:bb:03",
+		"FF_IMAGE=default",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_SSH_DIR="+sshDir,
+	)
+
+	data, err := os.ReadFile(filepath.Join(sshDir, "authorized_keys"))
+	if err != nil {
+		t.Fatalf("authorized_keys not written: %v", err)
+	}
+	if string(data) != key+"\n" {
+		t.Errorf("authorized_keys = %q, want %q", data, key+"\n")
+	}
+	gets := ps.pubkeyFetches()
+	if len(gets) != 1 {
+		t.Fatalf("ssh_pubkey fetches = %d, want 1", len(gets))
+	}
+	if gets[0].Path != "/boot/ssh_pubkey" {
+		t.Errorf("fetch path = %q, want /boot/ssh_pubkey", gets[0].Path)
 	}
 }

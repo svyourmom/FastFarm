@@ -103,7 +103,7 @@ func TestNodeLifecycleSevenSteps(t *testing.T) {
 			t.Fatalf("status = %d, want 200", status)
 		}
 		want := "#!ipxe\n" +
-			"kernel " + h.baseURL + "/assets/discovery/vmlinuz\n" +
+			"kernel " + h.baseURL + "/assets/discovery/vmlinuz FF_SERVER=" + h.baseURL + "\n" +
 			"initrd " + h.baseURL + "/assets/discovery/initrd.img\n" +
 			"boot"
 		if body != want {
@@ -231,8 +231,15 @@ func TestNodeLifecycleSevenSteps(t *testing.T) {
 		if status != http.StatusOK {
 			t.Fatalf("status = %d, want 200", status)
 		}
+		// Wave 3.5: the image script carries FF_SERVER/FF_IMAGE/FF_MAC
+		// boot params (after the image's own kernel args, before rootfs=)
+		// so the ready agent knows where to call back and what it booted.
 		want := "#!ipxe\n" +
-			"kernel " + h.baseURL + "/assets/" + imgID + "/vmlinuz console=ttyS0 rootfs=" + h.baseURL + "/assets/" + imgID + "/rootfs.squashfs\n" +
+			"kernel " + h.baseURL + "/assets/" + imgID + "/vmlinuz console=ttyS0" +
+			" FF_SERVER=" + h.baseURL +
+			" FF_IMAGE=" + fixture.Name +
+			" FF_MAC=" + mac +
+			" rootfs=" + h.baseURL + "/assets/" + imgID + "/rootfs.squashfs\n" +
 			"initrd " + h.baseURL + "/assets/" + imgID + "/initrd.img\n" +
 			"boot"
 		if body != want {
