@@ -38,11 +38,65 @@ func TestExtractTags(t *testing.T) {
 			want: []string{TagNVIDIA},
 		},
 		{
-			name: "amd gpu vendor tag",
+			name: "amd gpu vendor tag (display class)",
 			report: HardwareReport{
 				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x0380"}},
 			},
 			want: []string{TagAMD},
+		},
+		{
+			name: "amd 3D controller class tagged",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x0302"}},
+			},
+			want: []string{TagAMD},
+		},
+		{
+			name: "amd processing accelerator class tagged",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x1200"}},
+			},
+			want: []string{TagAMD},
+		},
+		{
+			name: "amd full sysfs class form tolerated",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x030200"}},
+			},
+			want: []string{TagAMD},
+		},
+		{
+			name: "amd audio class not tagged",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x0403"}},
+			},
+			want: []string{},
+		},
+		{
+			name: "amd bridge class not tagged",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x0604"}},
+			},
+			want: []string{},
+		},
+		{
+			name: "amd smbus class not tagged",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "0x0c05"}},
+			},
+			want: []string{},
+		},
+		{
+			name:   "amd vendor without class not tagged",
+			report: HardwareReport{PCIDevices: []PCIDevice{{VendorID: "0x1002"}}},
+			want:   []string{},
+		},
+		{
+			name: "amd vendor with malformed class not tagged",
+			report: HardwareReport{
+				PCIDevices: []PCIDevice{{VendorID: "0x1002", Class: "garbage"}},
+			},
+			want: []string{},
 		},
 		{
 			name: "infiniband via class 0x0207",
@@ -166,7 +220,7 @@ func TestExtractTags(t *testing.T) {
 				PCIDevices: []PCIDevice{
 					{VendorID: "0x15b3"},
 					{VendorID: "0x10de"},
-					{VendorID: "0x1002"},
+					{VendorID: "0x1002", Class: "0x0300"},
 				},
 				BlockDevices: []BlockDevice{{Name: "nvme0n1", Transport: "nvme"}},
 			},

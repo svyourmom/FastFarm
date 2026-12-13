@@ -46,7 +46,8 @@ import (
 
 	"github.com/svyourmom/fastfarm/internal/core"
 
-	_ "modernc.org/sqlite"
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Compile-time proof that *Store satisfies the frozen persistence port.
@@ -61,6 +62,20 @@ const (
 
 	// busyTimeoutMS is the PRAGMA busy_timeout applied to every connection.
 	busyTimeoutMS = 5000
+
+	// openPingAttempts bounds how many times Open retries the initial ping
+	// while it fails with SQLITE_BUSY. On a fresh database several
+	// concurrent openers race to convert the journal to WAL, and that
+	// conversion can fail immediately with SQLITE_BUSY even though
+	// busy_timeout is already set on the same connection (the busy handler
+	// does not absorb the mode-conversion conflict). A short bounded
+	// retry settles it; any other error fails fast.
+	openPingAttempts = 12
+
+	// openPingBaseDelay/openPingMaxDelay bound the exponential backoff
+	// between open-ping retries (10ms, doubling, capped at 100ms).
+	openPingBaseDelay = 10 * time.Millisecond
+	openPingMaxDelay  = 100 * time.Millisecond
 
 	// maxBuildLogBytes caps images.build_log; longer logs keep only the tail.
 	maxBuildLogBytes = 64 * 1024
@@ -85,7 +100,9 @@ type Store struct {
 // directory or ends with a path separator, <path>/fastfarm.db is used;
 // otherwise path is treated as a file path and its parent directories are
 // created. The connection pool is configured with WAL journaling, foreign
-// keys enabled, and a 5s busy timeout.
+// keys enabled, and a 5s busy timeout. The initial ping retries briefly on
+// SQLITE_BUSY to absorb the fresh-database WAL-conversion race between
+// concurrent openers (see pingBusyRetry).
 func Open(path string) (*Store, error) {
 	file, err := resolveDBPath(path)
 	if err != nil {
@@ -99,7 +116,7 @@ func Open(path string) (*Store, error) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := s.db.PingContext(ctx); err != nil {
+	if err := pingBusyRetry(ctx, s.db); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("store: ping %s: %w", file, err)
 	}
@@ -112,6 +129,44 @@ func Open(path string) (*Store, error) {
 
 // Close closes the underlying database connection pool.
 func (s *Store) Close() error { return s.db.Close() }
+
+// pingBusyRetry pings the pool, retrying while the failure is SQLITE_BUSY.
+//
+// Opening a fresh database concurrently is a known SQLITE_BUSY race: the
+// driver applies PRAGMA journal_mode(WAL) during connection setup, and the
+// journal-mode conversion returns SQLITE_BUSY immediately when another
+// connection is mid-conversion — the busy handler (and the busy_timeout
+// pragma, applied first on the same connection) does not absorb that
+// conflict. Once one opener succeeds the database is in WAL and the race is
+// gone, so a bounded retry with exponential backoff is the correct fix;
+// duplicating the pragmas in the DSN would not help. Non-busy errors (and
+// context expiry) fail immediately.
+func pingBusyRetry(ctx context.Context, db *sql.DB) error {
+	delay := openPingBaseDelay
+	var err error
+	for attempt := 1; attempt <= openPingAttempts; attempt++ {
+		err = db.PingContext(ctx)
+		if err == nil {
+			return nil
+		}
+		var serr *sqlite.Error
+		if !errors.As(err, &serr) || serr.Code() != sqlite3.SQLITE_BUSY {
+			return err
+		}
+		if attempt == openPingAttempts {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(delay):
+		}
+		if delay *= 2; delay > openPingMaxDelay {
+			delay = openPingMaxDelay
+		}
+	}
+	return err
+}
 
 // resolveDBPath maps the Open argument to a concrete database file path,
 // creating parent directories for file paths.

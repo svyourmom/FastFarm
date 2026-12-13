@@ -194,8 +194,17 @@ func TestSyncCommitChangeUpdatesAndTriggers(t *testing.T) {
 	if img.Priority != 99 {
 		t.Errorf("priority = %d after update, want 99", img.Priority)
 	}
-	if img.GitCommit != sha1 {
-		t.Errorf("frozen-contract: ImagePatch has no Git* fields, GitCommit stayed %q (want %q at create time)", img.GitCommit, sha1)
+	// Regression (Wave 3.5 item 7): the update path must carry the new
+	// commit and definition directory, so git_commit tracks the repo instead
+	// of staying frozen at the create-time value.
+	if img.GitCommit == sha1 {
+		t.Errorf("GitCommit still frozen at the create-time commit %q", sha1)
+	}
+	if img.GitCommit != sha2 {
+		t.Errorf("GitCommit = %q after update, want %q", img.GitCommit, sha2)
+	}
+	if img.GitPath != "gpu" {
+		t.Errorf("GitPath = %q after update, want %q", img.GitPath, "gpu")
 	}
 	updated, err := st.GetGitRepoByID(ctx, gr.ID)
 	if err != nil {
