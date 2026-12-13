@@ -2,7 +2,10 @@ module github.com/svyourmom/fastfarm
 
 go 1.23.0
 
-require modernc.org/sqlite v1.38.2
+require (
+	gopkg.in/yaml.v3 v3.0.1
+	modernc.org/sqlite v1.38.2
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect
