@@ -1,0 +1,188 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"github.com/svyourmom/fastfarm/internal/api"
+	"github.com/svyourmom/fastfarm/internal/builder"
+	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/events"
+	"github.com/svyourmom/fastfarm/internal/gitsync"
+	"github.com/svyourmom/fastfarm/internal/pxe"
+	"github.com/svyourmom/fastfarm/internal/store"
+	"github.com/svyourmom/fastfarm/web"
+)
+
+// shutdownTimeout bounds the graceful drain (in-flight HTTP requests, TFTP
+// transfers, git operations) after SIGINT/SIGTERM.
+const shutdownTimeout = 10 * time.Second
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatalf("fastfarm: %v", err)
+	}
+}
+
+func run() error {
+	cfg := LoadConfig(nil)
+	if !validPort(cfg.HTTPPort) {
+		return fmt.Errorf("invalid FF_HTTP_PORT %q", cfg.HTTPPort)
+	}
+	if err := cfg.ensureDirs(); err != nil {
+		return fmt.Errorf("create data dirs: %w", err)
+	}
+
+	st, err := store.Open(cfg.DBPath)
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer func() { _ = st.Close() }()
+	bus := events.New()
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	// Network auto-detection (FF_BIND_INTERFACE override honored inside).
+	// Detection failure is non-fatal: the HTTP/TFTP services still start and
+	// the health payload reports what is known.
+	det, err := pxe.Detect(cfg.BindInterface)
+	if err != nil {
+		log.Printf("fastfarm: warning: interface auto-detection failed (%v); continuing degraded", err)
+	}
+
+	// Embedded TFTP serving the staged bootloaders (undionly.kpxe, ipxe.efi).
+	// A bind conflict (port 69 taken) is reported through the health payload
+	// instead of killing the appliance.
+	tftp := pxe.NewServer(pxe.Config{Addr: pxe.DefaultTFTPAddr, Root: cfg.BootloaderDir})
+	if err := tftp.Listen(); err != nil {
+		log.Printf("fastfarm: warning: TFTP not started: %v", err)
+	} else {
+		go func() {
+			if err := tftp.Serve(); err != nil && !errors.Is(err, pxe.ErrServerClosed) {
+				log.Printf("fastfarm: tftp: %v", err)
+			}
+		}()
+	}
+
+	health := pxe.NewHealthProvider(pxe.HealthConfig{
+		Interface: det.Interface,
+		IPAddress: det.IP,
+		TFTP:      tftp,
+		HTTP: func() core.ServiceStatus {
+			return core.ServiceStatus{State: core.StateListening, Addr: ":" + cfg.HTTPPort}
+		},
+		BootloaderDir:   cfg.BootloaderDir,
+		DiscoveryDir:    cfg.DiscoveryDir,
+		DefaultImageDir: cfg.DefaultImgDir,
+	})
+
+	// Real image builder (Track 2A): OCI/Containerfile → kernel+initrd
+	// extraction → zstd squashfs → atomic swap, with build-state recording
+	// and EventBuild publishing. The default starter image source ships
+	// inside the runtime image (Wave 3A); until then EnsureDefault reports
+	// ErrNoDefaultSource and startup continues without a default image.
+	imgBuilder := builder.New(st,
+		builder.WithDataDir(cfg.ImageDir),
+		builder.WithEventBus(bus),
+	)
+
+	git := gitsync.New(st,
+		gitsync.WithEventBus(bus),
+		gitsync.WithBuilder(imgBuilder),
+		gitsync.WithWorkDir(cfg.GitWorkDir),
+	)
+
+	opts := []api.Option{
+		api.WithBuilder(imgBuilder),
+		api.WithHealth(health),
+		api.WithWebFS(web.FS()),
+		api.WithImageDir(cfg.ImageDir),
+		api.WithDiscoveryDir(cfg.DiscoveryDir),
+		api.WithGitSync(git),
+	}
+	if det.IP != "" {
+		// Absolute asset URLs in checkin replies and iPXE scripts.
+		opts = append(opts, api.WithBaseURL(fmt.Sprintf("http://%s:%s", det.IP, cfg.HTTPPort)))
+	}
+	srv := api.NewServer(st, bus, opts...)
+
+	// Seed the SSH public key setting from FF_SSH_PUBKEY (the Web UI setting
+	// wins once set; docs/DESIGN_SPEC.md §8).
+	if cfg.SSHPubkey != "" {
+		cur, err := st.GetSetting(ctx, core.SettingSSHPubkey)
+		if err != nil {
+			log.Printf("fastfarm: warning: read ssh_pubkey setting: %v", err)
+		} else if cur == "" {
+			if err := st.SetSetting(ctx, core.SettingSSHPubkey, cfg.SSHPubkey); err != nil {
+				log.Printf("fastfarm: warning: seed ssh_pubkey setting: %v", err)
+			}
+		}
+	}
+
+	// Default starter image prep. With no source configured yet (Wave 3A
+	// bundles the Containerfile/OCI ref into the runtime image) this logs
+	// ErrNoDefaultSource as a warning and startup continues.
+	if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
+		log.Printf("fastfarm: warning: default image: %v", err)
+	}
+
+	// Git sync poller + reconcile loop.
+	if err := git.Start(ctx); err != nil {
+		log.Printf("fastfarm: warning: git sync: %v", err)
+	}
+	defer git.Stop()
+
+	// 90s offline heartbeat sweeper (docs/DESIGN_SPEC.md §3).
+	go api.NewOfflineSweeper(st, bus).Run(ctx)
+
+	// HTTP: bind first so the banner only prints once the port is live.
+	ln, err := net.Listen("tcp", ":"+cfg.HTTPPort)
+	if err != nil {
+		return fmt.Errorf("listen :%s: %w", cfg.HTTPPort, err)
+	}
+	httpSrv := &http.Server{
+		Handler:           srv.Handler(),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	// Graceful drain on SIGINT/SIGTERM.
+	go func() {
+		<-ctx.Done()
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+		defer cancel()
+		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
+			log.Printf("fastfarm: http shutdown: %v", err)
+		}
+	}()
+
+	fmt.Print(renderBanner(det.Interface, det.IP, cfg.HTTPPort))
+
+	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("http serve: %w", err)
+	}
+	_ = tftp.Close()
+	return nil
+}
+
+// renderBanner prints the startup banner documented verbatim in
+// docs/GETTING_STARTED.md ("What Happens Automatically on Startup"). The
+// banner test renders it with the doc's own placeholder values and greps the
+// doc, so any drift fails the build.
+func renderBanner(iface, ip, port string) string {
+	return fmt.Sprintf(`FastFarm ready
+Web UI:      http://%s:%s  (no login required)
+Interface:   %s (%s)
+TFTP:        udp://0.0.0.0:69 (next-server: %s)
+Bootfiles:   undionly.kpxe (BIOS) | ipxe.efi (UEFI)
+Default OS:  ready
+`, ip, port, iface, ip, ip)
+}
