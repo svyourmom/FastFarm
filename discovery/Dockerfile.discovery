@@ -1,0 +1,41 @@
+# syntax=docker/dockerfile:1
+# Dockerfile.discovery — builds the FastFarm Discovery OS initramfs.
+#
+# Produces a minimal BusyBox initramfs (target < 40 MB, WORK_PLAN §4 Track 1E)
+# containing init, scan.sh and fastfarm-ready.sh. The kernel (vmlinuz) is
+# supplied by the runtime image build (WORK_PLAN §5 Stage 3) from the build
+# host or a linux-lts package; this stage only produces initrd.img.
+#
+# NOTE: Wave 1 land without a container build — the dev sandbox has no
+# Docker. The image is built in CI / the Wave 3 runtime image stage; this
+# file is the frozen recipe. Smoke-test it with:
+#   docker build -f discovery/Dockerfile.discovery discovery/
+
+FROM alpine:3.20 AS builder
+
+RUN apk add --no-cache cpio gzip
+
+COPY init scan.sh fastfarm-ready.sh /discovery/
+
+RUN set -eux; \
+    mkdir -p /initramfs/bin /initramfs/proc /initramfs/sys /initramfs/dev /initramfs/tmp; \
+    cp /bin/busybox /initramfs/bin/busybox; \
+    cd /initramfs/bin; \
+    for applet in sh mount umount hostname ifconfig ip udhcpc wget sleep sync \
+        reboot dirname basename readlink cat grep sed tr awk cut head tail \
+        uname mknod poweroff; do \
+        ln -s busybox "$applet"; \
+    done; \
+    # Scripts live at the initramfs root so init's $(dirname $0) resolves.
+    cp /discovery/init /discovery/scan.sh /discovery/fastfarm-ready.sh /initramfs/; \
+    chmod +x /initramfs/init /initramfs/scan.sh /initramfs/fastfarm-ready.sh
+
+RUN cd /initramfs && find . | cpio -o -H newc 2>/dev/null | gzip -9 > /initrd.img
+
+# Sanity: refuse to ship an oversized initramfs (gate: < 40 MB).
+RUN size=$(stat -c %s /initrd.img); \
+    echo "initrd.img: $size bytes"; \
+    test "$size" -lt $((40 * 1024 * 1024))
+
+FROM scratch
+COPY --from=builder /initrd.img /initrd.img
