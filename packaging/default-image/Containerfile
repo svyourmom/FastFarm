@@ -1,60 +1,175 @@
 # packaging/default-image/Containerfile — FastFarm default starter image.
 #
-# This file is the source for the built-in `default` image
-# (docs/DESIGN_SPEC.md §4 "Default Starter Image", docs/GETTING_STARTED.md
-# §2). It is consumed at runtime by the image builder:
-# builder.EnsureDefault runs `buildah bud -f <this file> <this file's
-# directory>` (internal/builder/buildah.go), so the build context is exactly
-# the directory holding this Containerfile — the only other file allowed in
-# that context is fastfarm-ready.sh, which the runtime image ships at
-# /opt/fastfarm/default-image/ (COPYed from discovery/fastfarm-ready.sh by
-# the root Dockerfile) and cmd/fastfarm/main.go points the builder at via
-# builder.WithDefaultSource.
+# Source for the built-in `default` image (docs/DESIGN_SPEC.md §4 "Default
+# Starter Image"). builder.EnsureDefault runs `buildah bud -f <this file>
+# <this directory>` (internal/builder/buildah.go), so the build context is
+# exactly this directory. The runtime image stages only this Containerfile
+# into /opt/fastfarm/default-image/ (root Dockerfile), so every helper
+# script this image needs is EMBEDDED below as single-quoted printf lines —
+# a COPY of any other file would not exist in that context.
 #
-# What it produces (minimal Alpine live rootfs):
-#   - /boot/vmlinuz-lts + /boot/initramfs-<kver>: the kernel + initramfs the
-#     builder extracts into the netboot artifacts vmlinuz / initrd.img
-#     (internal/builder/pack.go globs /boot/vmlinuz* and /boot/initrd*/
-#     initramfs*; both names below match).
-#   - openssh-server with host keys generated at build time (the netboot
-#     rootfs is read-only squashfs, so keys cannot be created on first boot).
-#   - the fastfarm-ready agent at /usr/local/bin/fastfarm-ready: it reads
-#     FF_SERVER/FF_MAC/FF_IMAGE/... from the environment or kernel cmdline
-#     and POSTs /api/v1/nodes/<mac>/ready once the node is up.
+# What it produces:
+#   - /boot/vmlinuz-lts + /boot/initramfs-<kver>, which the builder extracts
+#     into the vmlinuz / initrd.img artifacts (internal/builder/pack.go
+#     globs /boot/vmlinuz* and /boot/initrd*/initramfs*; both names match).
+#   - A self-contained netboot initramfs: busybox + musl loader (alpine
+#     busybox is dynamically linked), udhcpc + its event script, the
+#     loop/squashfs/overlay + NIC drivers (full depmod closure), and an
+#     /init that takes a DHCP lease, fetches rootfs=<url> from the kernel
+#     command line (set by the iPXE script, internal/pxe/ipxe.go), mounts
+#     it read-only (loop + squashfs) under a tmpfs-backed overlayfs, and
+#     switch_root's into the image /sbin/init. Any hard failure prints a
+#     loud banner and drops to a console shell or halts. FF_SKIP_NET=1 on
+#     the kernel command line skips DHCP (static-IP nodes / test harnesses).
+#   - Image rootfs: openssh-server with build-time host keys, /sbin/init
+#     (PID 1: DHCP, sshd, ready agent), and the fastfarm-ready boot
+#     callback + heartbeat agent at /usr/local/bin/fastfarm-ready.
 #
-# SCOPE NOTE (MVP): the iPXE script passes `rootfs=<url>` to the image's
-# initramfs boot hook (internal/pxe/ipxe.go) so a netbooted node can fetch
-# and mount rootfs.squashfs over HTTP. That standard boot hook does not
-# exist yet; until it lands, this image's initramfs is a stock mkinitfs one
-# (usable for local/disk boots, not for rootfs=-based netboot). Wiring the
-# hook is tracked beyond Wave 3A.
+# fastfarm-ready is embedded from packaging/default-image/fastfarm-ready.sh
+# (this directory), NOT copied from discovery/: the discovery copy is a
+# read-only contract reference. When that script changes, regenerate the
+# four printf chunks below (lines 1-50, 51-100, 101-140, 141-180) with:
+#   sed -n 'A,Bp' fastfarm-ready.sh | sed "s/.*/'&'/" | tr '\n' ' '
+# prefixed by "RUN printf '%s\n' " (first chunk ">", the rest ">>").
+#
+# Embedding rules (buildah passes RUN bodies raw to /bin/sh -c; the build
+# context may contain nothing but this file):
+#   - scripts are embedded as printf '%s\n' 'line' 'line' ... > file, so
+#     embedded scripts must contain ZERO single-quote characters
+#   - no heredocs; no comments inside RUN continuations
+#   - shell variables in RUN bodies use a single $ (buildah does not
+#     re-quote the body before /bin/sh sees it; no $$ escaping)
 
 FROM alpine:3.20
 
-RUN apk add --no-cache \
-        ca-certificates \
-        linux-lts \
-        mkinitfs \
-        openssh-server
+# Runtime packages for the target image plus the build-time tools needed to
+# assemble the netboot initramfs:
+#   linux-lts       kernel + modules (/boot/vmlinuz-lts, /lib/modules/<kver>)
+#   ca-certificates CA bundle for busybox wget over https in /init
+#   cpio, gzip      initramfs packing
+#   iproute2        `ip` used by fastfarm-ready (detect_ip) and /sbin/init
+#   openssh-server  sshd; host keys are generated below at build time
+# mkinitfs is deliberately NOT installed: the initramfs is custom-built.
+RUN apk add --no-cache ca-certificates cpio gzip iproute2 linux-lts openssh-server
 
-# Generate SSH host keys at build time: ssh-keygen -A populates
-# /etc/ssh/ssh_host_*_key so the first boot needs no writable /etc.
-RUN ssh-keygen -A
+# Detect the installed kernel version once (linux-lts installs exactly one
+# /lib/modules/<kver> directory), persist it for the later steps, and
+# generate the sshd host keys at build time: the netboot rootfs is read-only
+# squashfs, so keys cannot be created on first boot.
+RUN set -e; \
+	kv=""; \
+	for d in /lib/modules/*; do \
+		[ -d "$d" ] || continue; \
+		kv="$(basename "$d")"; \
+	done; \
+	test -n "$kv"; \
+	printf '%s\n' "$kv" > /tmp/kver; \
+	ssh-keygen -A
 
-# Build the initramfs the builder will extract. virtio is included for the
-# QEMU/KVM smoke-test VMs documented in the repo; broadening the driver set
-# for arbitrary physical hardware is a later concern (the initramfs feature
-# list is the knob). mkinitfs writes /boot/initramfs-<kver>, matching the
-# builder's initrd globs.
-RUN set -eux; \
-    echo 'features="base virtio"' > /etc/mkinitfs/mkinitfs.conf; \
-    kv=""; \
-    for d in /lib/modules/*; do kv="$(basename "$d")"; done; \
-    test -n "$kv"; \
-    mkinitfs -o "/boot/initramfs-$kv" "$kv"; \
-    ls -l /boot
+# Stage the initramfs root. Alpine's busybox is dynamically linked against
+# musl (CONFIG_STATIC is not set), so the musl loader must be bundled or
+# every applet fails to exec. Applet symlinks are relative, so they resolve
+# inside the initramfs wherever it is unpacked. /etc/resolv.conf is created
+# empty: the udhcpc event script rewrites it once a lease lands.
+RUN set -e; \
+	mkdir -p /stage/bin /stage/lib /stage/etc/ssl/certs \
+		/stage/proc /stage/sys /stage/dev/pts /stage/tmp \
+		/stage/newroot /stage/usr/share/udhcpc; \
+	cp /bin/busybox /stage/bin/busybox; \
+	cd /stage/bin; \
+	for applet in sh mount umount mknod modprobe insmod losetup switch_root \
+		udhcpc wget dmesg tail cat grep cut tr hostname halt ifconfig route \
+		mkdir rm cp ln sleep echo ls chmod uname dirname basename readlink \
+		sync poweroff reboot; do \
+		ln -s busybox "$applet"; \
+	done; \
+	cp /lib/ld-musl-*.so.1 /stage/lib/; \
+	cp /etc/ssl/certs/ca-certificates.crt /stage/etc/ssl/certs/; \
+	: > /stage/etc/resolv.conf; \
+	cd /
 
-# The ready agent (same script the Discovery OS runs; see its header for the
-# env/kernel-args contract). Staged into this directory by the runtime image.
-COPY fastfarm-ready.sh /usr/local/bin/fastfarm-ready
-RUN chmod +x /usr/local/bin/fastfarm-ready
+# /init — netboot PID 1. This Containerfile is the only copy; edit here.
+RUN printf '%s\n' '#!/bin/sh' '# /init — FastFarm netboot initramfs PID 1.' '#' '# Boot flow:' '#   1. mount the pseudo-filesystems and load the storage + NIC kernel modules' '#   2. take a DHCP lease on the first NIC that answers (udhcpc)' '#   3. fetch rootfs=<url> (kernel arg set by the iPXE script, see' '#      internal/pxe/ipxe.go) into tmpfs with busybox wget' '#   4. mount it read-only (loop + squashfs) and stack a tmpfs-backed' '#      overlayfs on top so the image stays writable for this boot' '#   5. switch_root into the image /sbin/init' '#' '# Any hard failure prints a loud banner plus diagnostics and drops to a' '# console shell (or halts), so a broken node is never silent.' '# POSIX sh / BusyBox ash only. No single-quote characters in this file: the' '# Containerfile embeds it via single-quoted printf arguments.' '' 'export PATH=/bin:/sbin' '' 'fail_boot() {' '	echo ""' '	echo "============================================================"' '	echo "  FASTFARM NETBOOT FAILED"' '	echo "  reason: $1"' '	echo "============================================================"' '	dmesg 2>/dev/null | tail -n 20' '	echo "--- network interfaces ---"' '	cat /proc/net/dev 2>/dev/null' '	echo ""' '	if [ -e /dev/console ]; then' '		echo "dropping to debug shell on /dev/console"' '		exec sh </dev/console' '	fi' '	halt -f' '}' '' 'cmdline_arg() {' '	tr " " "\n" < /proc/cmdline 2>/dev/null |' '		grep "^$1=" | tail -n 1 | cut -d= -f2-' '}' '' 'hostname fastfarm-netboot 2>/dev/null || true' '' '# Pseudo-filesystems. devtmpfs may already be mounted by the kernel' '# (CONFIG_DEVTMPFS_MOUNT), so every mount is guarded.' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' '# Storage stack: hard requirements for the rootfs mount.' 'modprobe loop || fail_boot "cannot load loop module"' 'modprobe squashfs || fail_boot "cannot load squashfs module"' 'modprobe overlay || fail_boot "cannot load overlay module"' '' '# NIC drivers: best effort (the driver may be built in or already bound).' 'for drv in e1000e r8169 ixgbe virtio_net virtio_pci virtio_blk virtio; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'rootfs_url=$(cmdline_arg rootfs)' '[ -n "$rootfs_url" ] || fail_boot "no rootfs=<url> kernel argument"' '' '# DHCP: first NIC that gets a lease wins. FF_SKIP_NET=1 keeps a manually' '# configured interface (static-IP nodes, test harnesses).' 'if [ "$(cmdline_arg FF_SKIP_NET)" = "1" ]; then' '	echo "FF_SKIP_NET=1: skipping DHCP"' 'else' '	lease=0' '	for nicdir in /sys/class/net/*; do' '		[ -d "$nicdir" ] || continue' '		nic=${nicdir##*/}' '		[ "$nic" = "lo" ] && continue' '		echo "trying DHCP on $nic"' '		if udhcpc -i "$nic" -n -q -t 5 -s /usr/share/udhcpc/default.script; then' '			lease=1' '			break' '		fi' '	done' '	[ "$lease" = "1" ] || fail_boot "no DHCP lease on any NIC"' 'fi' '' 'echo "fetching $rootfs_url"' 'wget -T 120 -O /tmp/rootfs.squashfs "$rootfs_url" ||' '	fail_boot "wget failed for $rootfs_url"' '[ -s /tmp/rootfs.squashfs ] || fail_boot "downloaded rootfs is empty"' '' '[ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0' 'losetup /dev/loop0 /tmp/rootfs.squashfs || fail_boot "losetup failed"' 'mkdir -p /tmp/ro /tmp/work/upper /tmp/work/work /newroot' 'mount -t squashfs -o ro /dev/loop0 /tmp/ro ||' '	fail_boot "squashfs mount failed"' 'mount -t overlay overlay \' '	-o lowerdir=/tmp/ro,upperdir=/tmp/work/upper,workdir=/tmp/work/work \' '	/newroot || fail_boot "overlay mount failed"' '[ -x /newroot/sbin/init ] || fail_boot "image has no executable /sbin/init"' '' 'echo "switching root into the FastFarm image"' 'switch_root /newroot /sbin/init' 'fail_boot "switch_root failed"' > /stage/init
+RUN chmod 755 /stage/init
+
+# udhcpc event script for the initramfs copy of udhcpc (the -s flag in
+# /init points here). Configures the interface, default route and
+# resolv.conf from the lease.
+RUN printf '%s\n' '#!/bin/sh' '# udhcpc event script — FastFarm (bundled in the netboot initramfs and in' '# the default image at /usr/share/udhcpc/default.script; it overwrites the' '# copy shipped by the busybox package).' '#' '# Configures the interface from the lease: address, default route, and' '# resolv.conf nameservers. busybox udhcpc exports interface, ip, subnet' '# (dotted netmask), router, dns, broadcast, mask before invoking this' '# script with the event name as $1.' '# POSIX sh / BusyBox applets only (ifconfig, route). No single-quote' '# characters in this file: the Containerfile embeds it via single-quoted' '# printf arguments.' '#' '# udhcpc exports interface/ip/subnet/router/dns/broadcast/mask before' '# invoking this script, so shellcheck cannot see where they come from.' '# shellcheck disable=SC2154' '' 'PATH=/bin:/sbin:/usr/bin:/usr/sbin' 'export PATH' '' 'case "$1" in' 'bound | renew)' '	[ -n "$ip" ] || exit 0' '	[ -n "$subnet" ] || subnet=255.255.255.0' '	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||' '		ifconfig "$interface" "$ip" up 2>/dev/null ||' '		true' '	if [ -n "$router" ]; then' '		for r in $router; do' '			route add default gw "$r" 2>/dev/null && break' '		done' '	fi' '	: > /etc/resolv.conf' '	for ns in $dns; do' '		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf' '	done' '	;;' 'deconfig)' '	:' '	;;' 'esac' 'exit 0' > /stage/usr/share/udhcpc/default.script
+RUN chmod 755 /stage/usr/share/udhcpc/default.script
+
+# Kernel module closure for the netboot storage + NIC stack. busybox
+# depmod -b / <kver> regenerates /lib/modules/<kver>/modules.dep (it scans
+# the whole tree; names in it are paths relative to that directory, each
+# line the module key plus its full transitive dependency closure). We
+# collect the lines for every seed module, copy the referenced .ko files
+# preserving their layout (busybox modprobe resolves dependencies relative
+# to /lib/modules/$(uname -r)), and install modules.dep verbatim — no
+# depmod re-run in the initramfs. A seed missing from modules.dep fails
+# the build loudly: a bricked netboot is worse than a failed build.
+RUN set -e; \
+	kv="$(cat /tmp/kver)"; \
+	depmod -b / "$kv"; \
+	moddir="/lib/modules/$kv"; \
+	test -f "$moddir/modules.dep"; \
+	: > /tmp/seeds.lines; \
+	for m in loop squashfs overlay virtio_ring virtio virtio_pci virtio_net e1000e r8169 ixgbe; do \
+		line="$(grep "/$m\.ko:" "$moddir/modules.dep" || true)"; \
+		if [ -z "$line" ]; then \
+			echo "seed module $m not found in modules.dep" >&2; \
+			exit 1; \
+		fi; \
+		printf '%s\n' "$line" >> /tmp/seeds.lines; \
+	done; \
+	while read -r line; do \
+		for f in $line; do \
+			f="${f%:}"; \
+			case "$f" in \
+			*/*.ko) \
+				d="${f%/*}"; \
+				mkdir -p "/stage/lib/modules/$kv/$d"; \
+				cp "$moddir/$f" "/stage/lib/modules/$kv/$f"; \
+				;; \
+			esac; \
+		done; \
+	done < /tmp/seeds.lines; \
+	cp "$moddir/modules.dep" "/stage/lib/modules/$kv/modules.dep"
+
+# Pack the initramfs (same cpio|gzip idiom as discovery/Dockerfile.discovery)
+# and refuse to ship an oversized one. The builder extracts /boot/vmlinuz*
+# and /boot/initramfs* into the vmlinuz / initrd.img artifacts.
+RUN set -e; \
+	kv="$(cat /tmp/kver)"; \
+	cd /stage; \
+	find . | cpio -o -H newc 2>/dev/null | gzip -9 > "/boot/initramfs-$kv"; \
+	cd /; \
+	size="$(stat -c %s "/boot/initramfs-$kv")"; \
+	echo "initramfs-$kv: $size bytes"; \
+	test -s "/boot/initramfs-$kv"; \
+	test "$size" -lt $((20 * 1024 * 1024))
+
+# /sbin/init — target image PID 1. Alpine's busybox package symlinks
+# /sbin/init -> busybox (CONFIG_INIT=y); remove the symlink first or the
+# printf below would overwrite busybox through it.
+RUN rm -f /sbin/init
+RUN printf '%s\n' '#!/bin/sh' '# /sbin/init — FastFarm default image PID 1 (netbooted target).' '#' '# Responsibilities:' '#   1. mount the runtime pseudo-filesystems' '#   2. bring up loopback and start DHCP on every NIC (udhcpc retries' '#      forever, so a late-arriving link still converges)' '#   3. start sshd (host keys were generated at image build time)' '#   4. launch the fastfarm-ready boot callback + heartbeat agent' '#   5. never exit (PID 1)' '#' '# FF_* kernel command-line arguments (FF_SERVER, FF_MAC, FF_IMAGE,' '# FF_SSH_PUBKEY, ...) arrive as environment variables of PID 1; they are' '# re-exported here so every child sees them. fastfarm-ready also parses' '# /proc/cmdline itself for FF_SERVER/FF_MAC/FF_IMAGE.' '# POSIX sh / BusyBox ash only. No single-quote characters in this file: the' '# Containerfile embeds it via single-quoted printf arguments.' '' 'export PATH=/sbin:/bin:/usr/sbin:/usr/bin' '' '# Kernel command-line overrides: already in the environment, but export by' '# name so children inherit them even when unset-but-declared.' 'export FF_SERVER FF_MAC FF_IMAGE FF_IP FF_SSH_PUBKEY FF_SSH_DIR' 'export FF_WAIT_NET_SEC FF_HEARTBEAT_SEC FF_RUNS' '' '# Runtime pseudo-filesystems (guarded; devtmpfs may already be mounted).' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' 'mount -t tmpfs tmpfs /run 2>/dev/null || true' 'mount -t tmpfs tmpfs /tmp 2>/dev/null || true' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' '# Loopback up (iproute2 preferred, busybox fallback).' 'ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null || true' '' '# DHCP on every non-loopback NIC. No -n/-q: udhcpc keeps retrying until a' '# lease lands. One udhcpc per NIC so multi-NIC nodes get addresses on all.' 'for nicdir in /sys/class/net/*; do' '	[ -d "$nicdir" ] || continue' '	nic=${nicdir##*/}' '	[ "$nic" = "lo" ] && continue' '	echo "starting DHCP on $nic"' '	udhcpc -i "$nic" -s /usr/share/udhcpc/default.script &' 'done' '' '# sshd: host keys are baked into the image; privilege-separation dirs must' '# exist before the daemon starts.' 'mkdir -p /run/sshd /var/empty' 'addgroup sshd 2>/dev/null || true' 'adduser -D -H -s /sbin/nologin -G sshd sshd 2>/dev/null || true' '/usr/sbin/sshd -e || echo "sshd failed to start" >&2' '' '# Boot-ready callback + heartbeat agent (see /usr/local/bin/fastfarm-ready).' '/usr/local/bin/fastfarm-ready &' '' '# PID 1 must never exit. Long-lived children (udhcpc, sshd, fastfarm-ready)' '# make zombie accumulation a non-issue for the MVP.' 'while :; do' '	sleep 3600' 'done' > /sbin/init
+RUN chmod 755 /sbin/init
+
+# fastfarm-ready — boot callback + heartbeat agent (canonical source:
+# packaging/default-image/fastfarm-ready.sh; embedded in 4 chunks, first
+# with > and the rest with >>; see the regeneration note in the header).
+RUN printf '%s\n' '#!/bin/sh' '# fastfarm-ready.sh — boot-ready callback + heartbeat agent for FastFarm' '# target OS images (the default starter image bakes this in at' '# /usr/local/bin/fastfarm-ready; custom images can copy it into their init' '# hook).' '#' '# This file is the CANONICAL source for the default-image ready agent.' '# packaging/default-image/Containerfile embeds a byte-for-byte copy of this' '# file because the runtime image stages only the Containerfile into the' '# buildah context, so a COPY of this file is not possible there. Keep the' '# two copies in sync when editing.' '#' '# The boot contract (env vars, kernel args, POST shape) is IDENTICAL to' '# discovery/fastfarm-ready.sh, which the Discovery OS runs; that file is a' '# read-only reference and must not be imported or copied from here.' '#' '# Embedding constraint: the Containerfile writes embedded scripts with' '# RUN printf lines whose arguments are single-quoted, and buildah hands the' '# RUN body to the build container shell verbatim (RUN bodies get no variable' '# expansion). Single quotes therefore protect every $ and backslash, but a' '# single quote inside the script text would terminate its argument. This' '# file is therefore written without any single quote characters.' '#' '# Behaviour (docs/DESIGN_SPEC.md §3 "Boot Confirmation & Heartbeat"):' '#   1. wait for a usable IPv4 address (bounded)' '#   2. inject the operator SSH public key if one was passed at boot' '#   3. POST /api/v1/nodes/{mac}/ready with {ip, image, uptime_sec} — FastFarm' '#      flips the node to `online`' '#   4. repeat the same POST every 30 s as a heartbeat (missed > 90 s ⇒ the' '#      server-side sweeper marks the node `offline`)' '#' '# POSIX sh / BusyBox ash only.' '#' '# Env overrides (also settable as kernel args):' '#   FF_SERVER          FastFarm host[:port] (scheme optional)' '#   FF_MAC             node MAC (default: BOOTIF kernel arg, else first NIC)' '#   FF_IMAGE           booted image name (default: "default")' '#   FF_IP              skip IPv4 auto-detection' '#   FF_SSH_PUBKEY      public key to inject into /root/.ssh/authorized_keys' '#   FF_SSH_DIR         authorized_keys directory (default /root/.ssh; tests)' '#   FF_WAIT_NET_SEC    max seconds to wait for an IP (default 60)' '#   FF_HEARTBEAT_SEC   heartbeat interval (default 30)' '#   FF_RUNS            stop after N successful posts (test hook; 0 = forever)' '' 'set -u' '' 'cmdline_arg() {' '    tr " " "\n" < /proc/cmdline 2>/dev/null |' '        grep "^$1=" | tail -n 1 | cut -d= -f2-' '}' > /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '' 'read_first_line() {' '    line=""' '    if [ -r "$1" ]; then' '        IFS= read -r line <"$1" 2>/dev/null || line=""' '    fi' '    printf "%s" "$line"' '}' '' 'normalize_mac() {' '    m=$(printf "%s" "$1" | tr A-F a-f | tr -d " ")' '    case "$m" in' '        *-*) m=$(printf "%s" "$m" | tr "-" ":") ;;' '    esac' '    case "$m" in' '        *:*) printf "%s" "$m" ;;' '        ????????????) printf "%s" "$m" | sed "s/../&:/g; s/:$//" ;;' '        *) printf "%s" "$m" ;;' '    esac' '}' '' 'json_escape() {' '    printf "%s" "$1" | tr -d "\000-\037" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/\"/\\\\\"/g"' '}' '' '# ------------------------------------------------------------- parameters' '' 'server="${FF_SERVER:-$(cmdline_arg FF_SERVER)}"' 'case "$server" in' '    http://* | https://*) base="$server" ;;' '    "") base="" ;;' '    *) base="http://$server" ;;' 'esac' '' 'mac="${FF_MAC:-}"' '[ -n "$mac" ] && mac=$(normalize_mac "$mac")' 'if [ -z "$mac" ]; then' '    bootif=$(cmdline_arg BOOTIF)' '    case "$bootif" in' '        01-*) bootif=${bootif#01-} ;;' '    esac' '    mac=$(normalize_mac "$bootif")' 'fi' 'if [ -z "$mac" ]; then' '    for path in /sys/class/net/*; do' '        [ -d "$path" ] || continue' '        name=${path##*/}' '        [ "$name" = "lo" ] && continue' '        candidate=$(normalize_mac "$(read_first_line "$path/address")")' '        [ -n "$candidate" ] && { mac="$candidate"; break; }' >> /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '    done' 'fi' '' 'image="${FF_IMAGE:-$(cmdline_arg FF_IMAGE)}"' '[ -n "$image" ] || image="default"' '' 'heartbeat_sec="${FF_HEARTBEAT_SEC:-30}"' 'case "$heartbeat_sec" in "" | *[!0-9]*) heartbeat_sec=30 ;; esac' 'runs="${FF_RUNS:-0}"' 'case "$runs" in "" | *[!0-9]*) runs=0 ;; esac' '' '# ------------------------------------------------------- wait for IPv4' '' 'detect_ip() {' '    ip -4 -o addr show scope global 2>/dev/null |' '        awk "{print \$4}" | cut -d/ -f1 | head -n 1' '}' '' 'ip_addr="${FF_IP:-}"' 'if [ -z "$ip_addr" ]; then' '    waited=0' '    max_wait="${FF_WAIT_NET_SEC:-60}"' '    while [ "$waited" -lt "$max_wait" ]; do' '        ip_addr=$(detect_ip)' '        [ -n "$ip_addr" ] && break' '        waited=$((waited + 1))' '        sleep 1' '    done' 'fi' '' '# ------------------------------------------------- SSH pubkey injection' '' 'inject_ssh_key() {' '    key="${FF_SSH_PUBKEY:-}"' '    if [ -z "$key" ] && [ -r /run/fastfarm/ssh_pubkey ]; then' '        key=$(read_first_line /run/fastfarm/ssh_pubkey)' '    fi' '    [ -n "$key" ] || return 0' '    ssh_dir="${FF_SSH_DIR:-/root/.ssh}"' '    mkdir -p "$ssh_dir" 2>/dev/null || return 0' >> /usr/local/bin/fastfarm-ready
+RUN printf '%s\n' '    chmod 700 "$ssh_dir" 2>/dev/null || true' '    auth="$ssh_dir/authorized_keys"' '    touch "$auth" 2>/dev/null || return 0' '    chmod 600 "$auth" 2>/dev/null || true' '    grep -qxF "$key" "$auth" 2>/dev/null || printf "%s\n" "$key" >>"$auth"' '}' 'inject_ssh_key' '' '# ------------------------------------------------------------ ready loop' '' 'uptime_sec() {' '    up=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null)' '    case "$up" in "" | *[!0-9]*) up=0 ;; esac' '    printf "%s" "$up"' '}' '' 'post_ready() {' '    [ -n "$base" ] || return 1' '    body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec)}"' '    wget -q -T 10 -O /dev/null \' '        --header "Content-Type: application/json" \' '        --post-data "$body" \' '        "$base/api/v1/nodes/$mac/ready" 2>/dev/null' '}' '' 'if [ -z "$base" ] || [ -z "$mac" ]; then' '    echo "fastfarm-ready: FF_SERVER/MAC unresolved — agent idle" >&2' '    exit 1' 'fi' '' 'posted=0' 'while :; do' '    if post_ready; then' '        posted=$((posted + 1))' '        if [ "$runs" -gt 0 ] && [ "$posted" -ge "$runs" ]; then' '            exit 0' '        fi' '    fi' '    sleep "$heartbeat_sec"' 'done' >> /usr/local/bin/fastfarm-ready
+RUN chmod 755 /usr/local/bin/fastfarm-ready
+
+# udhcpc event script for the target image (overrides the busybox package
+# copy; used by the per-NIC udhcpc daemons in /sbin/init).
+RUN printf '%s\n' '#!/bin/sh' '# udhcpc event script — FastFarm (bundled in the netboot initramfs and in' '# the default image at /usr/share/udhcpc/default.script; it overwrites the' '# copy shipped by the busybox package).' '#' '# Configures the interface from the lease: address, default route, and' '# resolv.conf nameservers. busybox udhcpc exports interface, ip, subnet' '# (dotted netmask), router, dns, broadcast, mask before invoking this' '# script with the event name as $1.' '# POSIX sh / BusyBox applets only (ifconfig, route). No single-quote' '# characters in this file: the Containerfile embeds it via single-quoted' '# printf arguments.' '#' '# udhcpc exports interface/ip/subnet/router/dns/broadcast/mask before' '# invoking this script, so shellcheck cannot see where they come from.' '# shellcheck disable=SC2154' '' 'PATH=/bin:/sbin:/usr/bin:/usr/sbin' 'export PATH' '' 'case "$1" in' 'bound | renew)' '	[ -n "$ip" ] || exit 0' '	[ -n "$subnet" ] || subnet=255.255.255.0' '	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||' '		ifconfig "$interface" "$ip" up 2>/dev/null ||' '		true' '	if [ -n "$router" ]; then' '		for r in $router; do' '			route add default gw "$r" 2>/dev/null && break' '		done' '	fi' '	: > /etc/resolv.conf' '	for ns in $dns; do' '		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf' '	done' '	;;' 'deconfig)' '	:' '	;;' 'esac' 'exit 0' > /usr/share/udhcpc/default.script
+RUN chmod 755 /usr/share/udhcpc/default.script
+
+# Drop the staging area and intermediates from the final rootfs; keep
+# /boot/vmlinuz-lts + /boot/initramfs-<kver> for the builder to extract.
+RUN rm -rf /stage /tmp/kver /tmp/seeds.lines
+RUN ls -l /boot
