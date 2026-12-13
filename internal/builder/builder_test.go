@@ -444,3 +444,34 @@ done:
 		t.Errorf("event = %q, want build failed", found)
 	}
 }
+
+// TestBuildTeesFailureToServerLog covers docs/PLANS/logs-page.md Track B:
+// user builds tee command lines to the server logger always and full
+// subprocess output on failure, so a failed build is diagnosable from
+// docker logs / the Logs page (the Web UI build monitor keeps using onLog).
+func TestBuildTeesFailureToServerLog(t *testing.T) {
+	logBuf := captureLog(t)
+	store := &fakeStore{}
+	runner := &fakeRunner{fn: func(ctx context.Context, name string, args []string) ([]byte, error) {
+		if name == "skopeo" && len(args) > 0 && args[0] == "copy" {
+			return []byte("Error: unauthorized\n"), errors.New("exit status 1")
+		}
+		return scriptOCIPull(t)(ctx, name, args)
+	}}
+	b := newTestBuilder(t, store, runner)
+
+	err := b.Build(context.Background(), testImage(), nil)
+	if err == nil || !strings.Contains(err.Error(), "pull docker://alpine:latest") {
+		t.Fatalf("err = %v, want the skopeo copy failure", err)
+	}
+
+	got := logBuf.String()
+	for _, want := range []string{
+		"build img1: $ skopeo copy",
+		"build img1:   Error: unauthorized",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("server log missing %q:\n%s", want, got)
+		}
+	}
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"sync"
@@ -121,6 +122,12 @@ func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line str
 		return errors.New("builder: image ID is required")
 	}
 	lg := newBuildLog(onLog)
+	// Server-log tee (docs/PLANS/logs-page.md Track B): command lines
+	// always, full subprocess output only on failure — a successful
+	// multi-minute build must not flood the server log, but a failed one
+	// has to be diagnosable from the Logs page / docker logs. The Web UI
+	// build monitor keeps using onLog unchanged.
+	lg.tee = func(line string) { log.Printf("build %s: %s", img.ID, line) }
 
 	// Mark the build as running before touching the filesystem so the UI
 	// reflects the transition immediately.

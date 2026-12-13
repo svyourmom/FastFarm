@@ -34,14 +34,14 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	if len(clientRoutes) != 17 {
-		t.Fatalf("parsed %d client request() routes, want 17 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	if len(clientRoutes) != 18 {
+		t.Fatalf("parsed %d client request() routes, want 18 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 24 {
-		t.Fatalf("parsed %d server routes, want 24 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 25 {
+		t.Fatalf("parsed %d server routes, want 25 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -215,8 +215,13 @@ func routeExists(routes []serverRoute, method, clientPath string) bool {
 }
 
 // normalizeServerPath collapses every whole-segment {wildcard} to {} so
-// {id}, {mac}, {file...} all compare equal.
+// {id}, {mac}, {file...} all compare equal, and strips any query string:
+// the client may carry one (GET /api/v1/logs?after=&limit= is the first
+// query-param route) while server route patterns never do.
 func normalizeServerPath(p string) string {
+	if i := strings.IndexByte(p, '?'); i >= 0 {
+		p = p[:i]
+	}
 	seg := strings.Split(p, "/")
 	for i, s := range seg {
 		if len(s) > 1 && s[0] == '{' && s[len(s)-1] == '}' {

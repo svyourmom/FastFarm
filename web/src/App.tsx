@@ -16,6 +16,7 @@ import { ClusteringPage } from './pages/ClusteringPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { ImagesPage } from './pages/ImagesPage';
 import { InventoryPage } from './pages/InventoryPage';
+import { LogsPage } from './pages/LogsPage';
 import { PxePage } from './pages/PxePage';
 
 export default function App() {
@@ -36,6 +37,7 @@ export default function App() {
             <Route path="/inventory" element={<InventoryPage />} />
             <Route path="/pxe" element={<PxePage />} />
             <Route path="/clustering" element={<ClusteringPage />} />
+            <Route path="/logs" element={<LogsPage />} />
             <Route path="*" element={<DashboardPage />} />
           </Routes>
         </main>

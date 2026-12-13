@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -462,4 +463,24 @@ func dataDirEntries(t *testing.T, dir string) []string {
 		out = append(out, e.Name())
 	}
 	return out
+}
+
+// --- Logger capture ---------------------------------------------------------------
+
+// captureLog redirects the stdlib logger into a buffer and returns it
+// (restored on cleanup), so tests can assert on teed server-log lines. The
+// production tee target is the logring ring via cmd/fastfarm's
+// log.SetOutput(io.MultiWriter(os.Stderr, ring)); these tests assert on the
+// lines the builder tees before that fan-out. Package tests run sequentially,
+// so the global redirect is safe.
+func captureLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	log.SetFlags(0) // captured lines stay exact (no date/time prefix)
+	log.SetOutput(&buf)
+	t.Cleanup(func() {
+		log.SetOutput(os.Stderr)
+		log.SetFlags(log.LstdFlags)
+	})
+	return &buf
 }

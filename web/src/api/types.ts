@@ -445,6 +445,32 @@ export interface UpdateSettingsRequest {
 }
 
 // ---------------------------------------------------------------------------
+// Server logs — dto.go (docs/PLANS/logs-page.md)
+// ---------------------------------------------------------------------------
+
+/**
+ * LogLine — one captured server log line (GET /api/v1/logs). Seq is the
+ * monotonic insert-order counter used as the poll-tail cursor; Time is when
+ * the line entered the ring (ISO-8601).
+ */
+export interface LogLine {
+  seq: number;
+  time: string;
+  text: string;
+}
+
+/**
+ * LogsResponse — GET /api/v1/logs payload: the requested window of lines,
+ * the cursor for the next poll (pass it back as ?after=), and the number of
+ * lines evicted from the ring since process start.
+ */
+export interface LogsResponse {
+  lines: LogLine[];
+  next_seq: number;
+  evicted: number;
+}
+
+// ---------------------------------------------------------------------------
 // Shared — dto.go
 // ---------------------------------------------------------------------------
 

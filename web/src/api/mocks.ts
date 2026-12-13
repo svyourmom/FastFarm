@@ -9,7 +9,9 @@
  *   - selection-preview rows with Changed true AND false (plus every Reason
  *     string from the contract: Pinned / Score / Fallback default / No eligible image),
  *   - 210 seeded feed events (> the 200-event ring, exercising replay capping)
- *     plus a timer-driven live feed simulating GET /api/v1/events.
+ *     plus a timer-driven live feed simulating GET /api/v1/events,
+ *   - a seeded server log ring + live ambient tail simulating
+ *     GET /api/v1/logs (docs/PLANS/logs-page.md).
  *
  * Mutations (PATCH/POST/DELETE) mutate module state for the session so every
  * control in the UI is exercisable end-to-end without a backend.
@@ -24,6 +26,8 @@ import type {
   HardwareReport,
   ImageDTO,
   ImageLogsDTO,
+  LogLine,
+  LogsResponse,
   NodeListResponse,
   NodeDTO,
   PatchNodeRequest,
@@ -823,6 +827,94 @@ function scheduleBuild(img: ImageDTO) {
   }, 1600);
 }
 
+// ---------------------------------------------------------------------------
+// Mock server log ring (simulates internal/logring + GET /api/v1/logs)
+// ---------------------------------------------------------------------------
+
+/** Mirrors internal/logring Capacity — the mock ring evicts past this. */
+const LOG_RING_CAP = 2000;
+
+let logSeq = 0;
+/** Fixture: pretend 137 lines were evicted since startup so the Logs page's
+ * eviction notice renders in mock mode (a real ring starts at 0). */
+let logEvicted = 137;
+const logRing: LogLine[] = [];
+
+function pushLogLine(text: string, at?: string) {
+  logRing.push({ seq: ++logSeq, time: at ?? nowISO(), text });
+  if (logRing.length > LOG_RING_CAP) {
+    logRing.shift();
+    logEvicted++;
+  }
+}
+
+/**
+ * Seed a plausible recent history in the shapes the real server tees
+ * (docs/PLANS/logs-page.md Track B): the startup default-image build output,
+ * then a few warning/error lines matching real call sites. Oldest first.
+ */
+function seedLogRing() {
+  const story: Array<[number, string]> = [
+    [
+      12 * MIN,
+      'default-image: $ buildah bud -t fastfarm/default-image:latest -f /opt/fastfarm/default-image/Containerfile /opt/fastfarm/default-image',
+    ],
+    [11.5 * MIN, 'default-image: STEP 2/8: RUN apk add --no-cache linux-hardened dracut busybox-initscripts'],
+    [11 * MIN, 'default-image: STEP 6/8: COPY fastfarm-agent /usr/local/bin/'],
+    [10.5 * MIN, 'default-image: COMMIT fastfarm/default-image:latest'],
+    [
+      10 * MIN,
+      'default-image: $ mksquashfs /var/lib/containers/storage/vfs/dir/x2/rootfs /data/images/default/rootfs.squashfs -comp zstd -Xcompression-level 19',
+    ],
+    [9.5 * MIN, 'default-image: parallel mksquashfs: 218 MiB / 218 MiB'],
+    [9.4 * MIN, 'default-image: build complete → /data/images/default/ (vmlinuz + initrd + rootfs.squashfs)'],
+    [8 * MIN, 'fastfarm: warning: git sync: get "https://github.com/fastfarm/node-defs": context deadline exceeded'],
+    [6 * MIN, 'api: sse marshal: write tcp 192.168.1.253:9090->192.168.1.40:51234: broken pipe'],
+    [3 * MIN, 'fastfarm: tftp: read udp 192.168.1.253:69->192.168.1.41:59312: i/o timeout'],
+    [90_000, 'fastfarm: warning: git sync: get "https://github.com/fastfarm/node-defs": dial tcp: lookup timed out'],
+    [30_000, 'api: sse marshal: write tcp 192.168.1.253:9090->192.168.1.42:51870: broken pipe'],
+  ];
+  for (const [ms, text] of story) pushLogLine(text, ago(ms));
+}
+seedLogRing();
+
+let logFeedTimer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * Ambient log generator (mock mode only), started on the first listLogs
+ * call. Emits one line every 3–5.5s from the same shapes the real server
+ * tees — build progress while an image builds, plus the occasional TFTP
+ * timeout / SSE write error / git sync warning — so the Logs page tail stays
+ * alive. Runs for the module lifetime (like the event feed timer).
+ */
+function startLogFeed() {
+  if (logFeedTimer !== null) return;
+  const rand = mulberry32((Date.now() & 0xffff) ^ 0x5eed);
+  const steps = [
+    'STEP 2/6: RUN apk add --no-cache linux-hardened dracut',
+    'STEP 4/6: COPY rootfs-overlay/ /',
+    'extracting /boot/vmlinuz + initrd from rootfs',
+    'packing rootfs → rootfs.squashfs (zstd, level 19)',
+  ];
+  const port = () => 50_000 + Math.floor(rand() * 15_000);
+  const tick = () => {
+    const building = state.images.find((i) => i.build_status === 'building');
+    const roll = rand();
+    if (building && roll < 0.55) {
+      pushLogLine(`build ${building.id}: ${steps[Math.floor(rand() * steps.length)]}`);
+    } else if (roll < 0.7) {
+      const mac = UNKNOWN_MACS[Math.floor(rand() * UNKNOWN_MACS.length)];
+      pushLogLine(`fastfarm: tftp: read udp 192.168.1.253:69->${mac}:${port()}: i/o timeout`);
+    } else if (roll < 0.85) {
+      pushLogLine(`api: sse marshal: write tcp 192.168.1.253:9090->192.168.1.${20 + Math.floor(rand() * 60)}:${port()}: broken pipe`);
+    } else {
+      pushLogLine('fastfarm: warning: git sync: get "https://github.com/fastfarm/node-defs": context deadline exceeded');
+    }
+    logFeedTimer = setTimeout(tick, 3000 + rand() * 2500);
+  };
+  logFeedTimer = setTimeout(tick, 1500);
+}
+
 export const mockApi = {
   // --- Nodes -------------------------------------------------------------
   async listNodes(): Promise<NodeListResponse> {
@@ -1031,5 +1123,29 @@ export const mockApi = {
     await delay();
     if (req.ssh_pubkey !== undefined) state.settings.ssh_pubkey = req.ssh_pubkey;
     return clone(state.settings);
+  },
+
+  // --- Server logs -------------------------------------------------------------
+
+  /**
+   * GET /api/v1/logs — mirrors internal/logring After() semantics exactly:
+   * after=0 → newest limit lines; after>0 → lines with Seq > after oldest-
+   * first, capped at the oldest limit (gapless poll continuation); limit<=0 →
+   * empty window. next_seq is the cursor for the next poll (unchanged when
+   * the window is empty).
+   */
+  async listLogs(after: number, limit: number): Promise<LogsResponse> {
+    await delay(60);
+    startLogFeed();
+    if (limit <= 0) return clone({ lines: [], next_seq: after, evicted: logEvicted });
+    let window: LogLine[];
+    if (after === 0) {
+      window = logRing.slice(Math.max(0, logRing.length - limit));
+    } else {
+      window = logRing.filter((l) => l.seq > after);
+      if (window.length > limit) window = window.slice(0, limit);
+    }
+    const nextSeq = window.length > 0 ? window[window.length - 1].seq : after;
+    return clone({ lines: window, next_seq: nextSeq, evicted: logEvicted });
   },
 };
