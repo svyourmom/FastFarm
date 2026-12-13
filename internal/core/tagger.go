@@ -13,7 +13,8 @@ import (
 // MVP rules:
 //
 //	PCI vendor 0x10de                    → #nvidia
-//	PCI vendor 0x1002                    → #amd
+//	PCI vendor 0x1002 (display 0x03xx or
+//	processing accelerator 0x12xx class) → #amd
 //	PCI class 0x0207 or vendor 0x15b3    → #infiniband (Mellanox/ConnectX HCA)
 //	arch                                 → #x86_64 / #arm64 (any other arch is
 //	                                      tagged generically, e.g. #riscv64)
@@ -46,6 +47,13 @@ const (
 	pciVendorAMD       = 0x1002
 	pciVendorMellanox  = 0x15b3
 	pciClassInfiniBand = 0x0207 // InfiniBand controller
+
+	// Base class bytes that mark a device as GPU-like. Vendor 0x1002 also
+	// covers non-GPU devices (audio controllers, SMBus, bridges), so #amd is
+	// only tagged for these classes (docs/DESIGN_SPEC.md §4: "display/accel
+	// class").
+	pciClassDisplay   = 0x03 // display controllers (VGA, 3D, ...)
+	pciClassProcAccel = 0x12 // processing accelerators
 )
 
 // Memory thresholds in MiB (docs/DESIGN_SPEC.md §4).
@@ -70,7 +78,13 @@ func ExtractTags(report HardwareReport) []string {
 			case pciVendorNVIDIA:
 				add(TagNVIDIA)
 			case pciVendorAMD:
-				add(TagAMD)
+				// Vendor 0x1002 alone is not enough: it also covers audio
+				// controllers, SMBus and bridge devices, so #amd is only
+				// tagged when the class identifies a display controller or a
+				// processing accelerator (docs/DESIGN_SPEC.md §4).
+				if classOK && isGPUClass(class) {
+					add(TagAMD)
+				}
 			case pciVendorMellanox:
 				add(TagInfiniBand)
 			}
@@ -110,6 +124,24 @@ func ExtractTags(report HardwareReport) []string {
 	}
 	sort.Strings(tags)
 	return tags
+}
+
+// isGPUClass reports whether a PCI class code identifies a GPU-like device:
+// a display controller (base class 0x03) or a processing accelerator (0x12).
+func isGPUClass(class int64) bool {
+	base := pciClassBase(class)
+	return base == pciClassDisplay || base == pciClassProcAccel
+}
+
+// pciClassBase extracts the base class byte from a PCI class code, tolerating
+// both the short "0x0302" form (the PCIDevice contract example in types.go)
+// and the full 24-bit sysfs form ("0x030200", the raw value
+// discovery/scan.sh reads from /sys/bus/pci/devices/*/class).
+func pciClassBase(class int64) int64 {
+	if class > 0xFFFF {
+		return (class >> 16) & 0xFF
+	}
+	return (class >> 8) & 0xFF
 }
 
 // parseHexID parses a PCI vendor/class/device ID such as "0x10de", "0X10DE",
