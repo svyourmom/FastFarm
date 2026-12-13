@@ -1,0 +1,388 @@
+package api
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+
+	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/pxe"
+)
+
+// Discovery asset paths served under /assets/discovery/ (the Discovery OS
+// vmlinuz + initrd staged in /data/discovery; pxe.HealthConfig uses the same
+// names).
+const (
+	discoveryAssetKernel = "vmlinuz"
+	discoveryAssetInitrd = "initrd.img"
+)
+
+// assetFiles is the whitelist of streamable image asset file names. Anything
+// else under /assets/{image_id}/ is rejected (path-traversal guard on top of
+// the mux's segment matching and path cleaning).
+var assetFiles = map[string]bool{
+	"vmlinuz":         true,
+	"initrd.img":      true,
+	"rootfs.squashfs": true,
+}
+
+// handleCheckin answers POST /api/v1/checkin (docs/DESIGN_SPEC.md §3):
+// register/refresh the node from the Discovery OS hardware report, persist
+// the report, extract + store auto tags, run deterministic image selection,
+// transition the node to booting when legal, and reply with the assigned
+// image's absolute artifact URLs.
+func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
+	var req core.CheckinRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	mac, ok := normalizeMAC(req.MAC)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid mac address %q", req.MAC)
+		return
+	}
+	if strings.TrimSpace(req.Arch) == "" {
+		writeError(w, http.StatusBadRequest, "arch is required")
+		return
+	}
+	ctx := r.Context()
+
+	// Register unknown MACs / refresh last_seen for known ones. Status is
+	// never downgraded by the store; disabled nodes leave the boot flow.
+	node, err := s.st.UpsertDiscoveredNode(ctx, mac, req.SystemUUID, req.Arch)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	if node.Status == core.StatusDisabled {
+		writeError(w, http.StatusConflict, "node %s is disabled", node.MAC)
+		return
+	}
+
+	// Persist the hardware snapshot and refresh auto tags.
+	if err := s.st.SaveHardwareReport(ctx, node.ID, req.HardwareReport); err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	autoTags := core.ExtractTags(req.HardwareReport)
+	if err := s.st.ReplaceAutoTags(ctx, node.ID, autoTags); err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	effectiveTags := s.mergeTags(r.Context(), node.ID, autoTags)
+
+	// Deterministic selection against the ready image set. The report's arch
+	// is authoritative for this boot (the node row may predate a corrected
+	// report; the store's upsert does not rewrite arch on conflict).
+	images, err := s.st.ListReadyImages(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	sel, _, reason, selected := core.SelectImage(effectiveTags, req.Arch, images, node.PinnedImageID)
+
+	// discovering → booting after assignment (lifecycle-legal moves only).
+	status := node.Status
+	if selected && node.Status != core.StatusBooting && core.CanTransition(node.Status, core.StatusBooting) {
+		booting := core.StatusBooting
+		updated, err := s.st.UpdateNode(ctx, node.ID, core.NodePatch{Status: &booting})
+		if err != nil && !notFound(w, err) {
+			return
+		}
+		if err == nil {
+			node = updated
+			status = node.Status
+		}
+	}
+
+	// Only nodes that ended up booting get an image assignment; a node that
+	// could not legally move to booting (or found no eligible image) is told
+	// nothing to boot with.
+	var assignment *core.ImageAssignmentDTO
+	if selected && status == core.StatusBooting {
+		base := s.baseURLFor(r)
+		asset := func(file string) string {
+			return pxe.JoinURL(base, "/assets/"+sel.ID+"/"+file)
+		}
+		assignment = &core.ImageAssignmentDTO{
+			ID:         sel.ID,
+			Name:       sel.Name,
+			KernelURL:  asset("vmlinuz"),
+			InitrdURL:  asset("initrd.img"),
+			RootfsURL:  asset("rootfs.squashfs"),
+			KernelArgs: sel.KernelArgs,
+		}
+	}
+
+	s.checkins.Add(1)
+	msg := fmt.Sprintf("checkin from %s (%s), %d tags", node.MAC, req.Arch, len(effectiveTags))
+	if selected {
+		msg += fmt.Sprintf(": selected %s (%s)", sel.Name, reason)
+	} else {
+		msg += ": " + reason
+	}
+	s.publish(core.Event{
+		Type:    core.EventCheckin,
+		Time:    s.now(),
+		NodeID:  node.ID,
+		MAC:     node.MAC,
+		Image:   selectedImageName(sel, selected),
+		Message: msg,
+	})
+
+	writeJSON(w, http.StatusOK, core.CheckinResponse{
+		NodeID: node.ID,
+		MAC:    node.MAC,
+		Status: status,
+		Tags:   effectiveTags,
+		Image:  assignment,
+	})
+}
+
+// handleReady answers POST /api/v1/nodes/{mac}/ready (boot-completion
+// callback + 30s heartbeat): records the live IP, flips the node online when
+// the lifecycle allows it, records the booted image, and publishes an online
+// event on the first transition.
+func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
+	mac, ok := normalizeMAC(r.PathValue("mac"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid mac address %q", r.PathValue("mac"))
+		return
+	}
+	var req core.ReadyRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if strings.TrimSpace(req.IP) == "" {
+		writeError(w, http.StatusBadRequest, "ip is required")
+		return
+	}
+	ctx := r.Context()
+
+	prev, err := s.st.GetNodeByMAC(ctx, mac)
+	if notFound(w, err) {
+		return
+	}
+
+	// Lifecycle gate: online → online is a no-op refresh (re-arming
+	// last_seen_at); anything else must be a legal move to online.
+	if prev.Status != core.StatusOnline {
+		if err := core.ValidateTransition(prev.Status, core.StatusOnline); err != nil {
+			writeError(w, http.StatusConflict, "%v", err)
+			return
+		}
+	}
+
+	node, err := s.st.MarkHeartbeat(ctx, mac, req.IP)
+	if notFound(w, err) {
+		return
+	}
+
+	// Record the booted image (best effort: an unknown image name never
+	// fails the heartbeat).
+	if imgName := strings.TrimSpace(req.Image); imgName != "" {
+		if img, err := s.st.GetImageByName(ctx, imgName); err == nil && img.ID != prev.LastBootedImageID {
+			updated, err := s.st.UpdateNode(ctx, node.ID, core.NodePatch{LastBootedID: &img.ID})
+			if err == nil {
+				node = updated
+			}
+		}
+	}
+
+	s.readyCallbacks.Add(1)
+	if prev.Status != core.StatusOnline {
+		s.publish(core.Event{
+			Type:    core.EventOnline,
+			Time:    s.now(),
+			NodeID:  node.ID,
+			MAC:     node.MAC,
+			Image:   req.Image,
+			Message: fmt.Sprintf("node %s online at %s", node.MAC, req.IP),
+		})
+	}
+
+	writeJSON(w, http.StatusOK, node)
+}
+
+// handleIPXEScript answers GET /boot/{mac}.ipxe with the dynamic iPXE boot
+// script for the node (docs/DESIGN_SPEC.md §7). The mux cannot express the
+// literal ".ipxe" suffix after a wildcard segment, so the catch-all
+// GET /boot/{file...} is registered and the suffix stripped here.
+//
+//   - unknown MAC   → Discovery OS script (node registration happens at
+//     checkin, where the full hardware report — including arch — is known);
+//   - disabled node → exit script (fall through to local disk);
+//   - selected image → image script with absolute artifact URLs, node moves
+//     to booting when the lifecycle allows;
+//   - no image       → Discovery OS script.
+func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
+	file := r.PathValue("file")
+	if !strings.HasSuffix(file, ".ipxe") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+	macRaw := strings.TrimSuffix(file, ".ipxe")
+	mac, ok := normalizeMAC(macRaw)
+	if !ok {
+		writeError(w, http.StatusBadRequest, "invalid mac address %q", macRaw)
+		return
+	}
+	ctx := r.Context()
+	base := s.baseURLFor(r)
+	disc := pxe.DiscoveryParams{
+		BaseURL:    base,
+		KernelPath: "/assets/discovery/" + discoveryAssetKernel,
+		InitrdPath: "/assets/discovery/" + discoveryAssetInitrd,
+	}
+
+	node, err := s.st.GetNodeByMAC(ctx, mac)
+	if errors.Is(err, sql.ErrNoRows) {
+		// Unknown MAC: serve the Discovery OS. The node row is created at
+		// checkin (the store's upsert does not rewrite arch/system_uuid on
+		// conflict, and the hardware report is the only source for them).
+		s.publish(core.Event{
+			Type:    core.EventDiscovery,
+			Time:    s.now(),
+			MAC:     mac,
+			Message: fmt.Sprintf("unknown MAC %s booted into Discovery OS", mac),
+		})
+		s.serveIPXEScript(w, pxe.RenderScript(pxe.ScriptDiscovery, disc, pxe.ImageParams{}))
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+
+	// Known node: select against the ready image set.
+	images, err := s.st.ListReadyImages(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	sel, _, reason, selected := core.SelectImage(s.nodeTagsOf(ctx, node.ID), node.Arch, images, node.PinnedImageID)
+
+	kind := pxe.ResolveKind(node.Status, selected)
+	var imgParams pxe.ImageParams
+	if selected {
+		imgParams = pxe.ImageParams{
+			KernelURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/vmlinuz"),
+			InitrdURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/initrd.img"),
+			RootfsURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/rootfs.squashfs"),
+			KernelArgs: sel.KernelArgs,
+		}
+		// offline/discovering → booting on PXE (lifecycle-legal moves only).
+		if node.Status != core.StatusBooting && core.CanTransition(node.Status, core.StatusBooting) {
+			booting := core.StatusBooting
+			if updated, err := s.st.UpdateNode(ctx, node.ID, core.NodePatch{Status: &booting}); err == nil {
+				node = updated
+			}
+		}
+	}
+
+	s.publish(core.Event{
+		Type:    core.EventBoot,
+		Time:    s.now(),
+		NodeID:  node.ID,
+		MAC:     node.MAC,
+		Image:   selectedImageName(sel, selected),
+		Message: fmt.Sprintf("serving %s script to %s (%s)", kind, node.MAC, reason),
+	})
+	s.serveIPXEScript(w, pxe.RenderScript(kind, disc, imgParams))
+}
+
+// serveIPXEScript writes a rendered iPXE script.
+func (s *Server) serveIPXEScript(w http.ResponseWriter, script string) {
+	s.ipxeServed.Add(1)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprint(w, script)
+}
+
+// handleAsset streams image build artifacts (vmlinuz, initrd.img,
+// rootfs.squashfs) and the Discovery OS bundle over HTTP with full Range
+// support (http.ServeContent answers 206 Partial Content for Range requests
+// and plain 200 otherwise).
+func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
+	imageID := r.PathValue("image_id")
+	file := r.PathValue("file")
+	if !assetFiles[file] {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	var filePath string
+	if imageID == "discovery" {
+		filePath = filepath.Join(s.discoveryDir, file)
+	} else {
+		img, err := s.st.GetImageByID(r.Context(), imageID)
+		if notFound(w, err) {
+			return
+		}
+		filePath = s.imagePath(img, file)
+	}
+
+	// Traversal guard: the cleaned target must stay under its expected root.
+	root := s.discoveryDir
+	if imageID != "discovery" {
+		root = s.imageDir
+	}
+	clean := filepath.Clean(filePath)
+	if !strings.HasPrefix(clean, filepath.Clean(root)+string(os.PathSeparator)) {
+		writeError(w, http.StatusNotFound, "not found")
+		return
+	}
+
+	f, err := os.Open(clean)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			writeError(w, http.StatusNotFound, "asset %s/%s not found", imageID, file)
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	defer func() { _ = f.Close() }()
+	st, err := f.Stat()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	http.ServeContent(w, r, path.Base(clean), st.ModTime(), f)
+}
+
+// mergeTags combines freshly extracted auto tags with the node's manual tags
+// (deduplicated, auto first).
+func (s *Server) mergeTags(ctx context.Context, nodeID string, autoTags []string) []string {
+	seen := make(map[string]struct{}, len(autoTags))
+	out := make([]string, 0, len(autoTags))
+	for _, t := range autoTags {
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	for _, t := range s.nodeTagsOf(ctx, nodeID) {
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		out = append(out, t)
+	}
+	return out
+}
+
+// selectedImageName extracts the selected image's name for event payloads
+// ("").
+func selectedImageName(sel core.Image, selected bool) string {
+	if !selected {
+		return ""
+	}
+	return sel.Name
+}
