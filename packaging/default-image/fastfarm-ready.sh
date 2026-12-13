@@ -23,7 +23,8 @@
 #
 # Behaviour (docs/DESIGN_SPEC.md §3 "Boot Confirmation & Heartbeat"):
 #   1. wait for a usable IPv4 address (bounded)
-#   2. inject the operator SSH public key if one was passed at boot
+#   2. inject the operator SSH public key (kernel arg, initramfs file, or
+#      fetched from the /boot/ssh_pubkey endpoint on the server)
 #   3. POST /api/v1/nodes/{mac}/ready with {ip, image, uptime_sec} — FastFarm
 #      flips the node to `online`
 #   4. repeat the same POST every 30 s as a heartbeat (missed > 90 s ⇒ the
@@ -134,6 +135,12 @@ inject_ssh_key() {
     key="${FF_SSH_PUBKEY:-}"
     if [ -z "$key" ] && [ -r /run/fastfarm/ssh_pubkey ]; then
         key=$(read_first_line /run/fastfarm/ssh_pubkey)
+    fi
+    if [ -z "$key" ] && [ -n "$base" ]; then
+        # Wave 3.5: no key via kernel args or initramfs — pull the
+        # operator key from the server. A 404 (no key configured) or any
+        # fetch failure leaves $key empty: nothing to inject, boot goes on.
+        key=$(wget -q -T 5 -O - "$base/boot/ssh_pubkey" 2>/dev/null | head -n 1)
     fi
     [ -n "$key" ] || return 0
     ssh_dir="${FF_SSH_DIR:-/root/.ssh}"
