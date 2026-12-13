@@ -1,0 +1,49 @@
+#!/bin/sh
+# Canonical source: discovery/default.script — COPY'd into the Discovery OS
+# initramfs by discovery/Dockerfile.discovery. A twin copy is embedded in
+# packaging/default-image/Containerfile (the RUN printf line writing
+# /usr/share/udhcpc/default.script) because that build context may contain
+# nothing but the Containerfile. Keep the two in sync: apart from this note
+# the script is byte-identical to the embedded twin (down to its tab
+# indentation and the shellcheck disable directive).
+# udhcpc event script — FastFarm (bundled in the netboot initramfs and in
+# the default image at /usr/share/udhcpc/default.script; it overwrites the
+# copy shipped by the busybox package).
+#
+# Configures the interface from the lease: address, default route, and
+# resolv.conf nameservers. busybox udhcpc exports interface, ip, subnet
+# (dotted netmask), router, dns, broadcast, mask before invoking this
+# script with the event name as $1.
+# POSIX sh / BusyBox applets only (ifconfig, route). No single-quote
+# characters in this file: the Containerfile embeds it via single-quoted
+# printf arguments.
+#
+# udhcpc exports interface/ip/subnet/router/dns/broadcast/mask before
+# invoking this script, so shellcheck cannot see where they come from.
+# shellcheck disable=SC2154
+
+PATH=/bin:/sbin:/usr/bin:/usr/sbin
+export PATH
+
+case "$1" in
+bound | renew)
+	[ -n "$ip" ] || exit 0
+	[ -n "$subnet" ] || subnet=255.255.255.0
+	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||
+		ifconfig "$interface" "$ip" up 2>/dev/null ||
+		true
+	if [ -n "$router" ]; then
+		for r in $router; do
+			route add default gw "$r" 2>/dev/null && break
+		done
+	fi
+	: > /etc/resolv.conf
+	for ns in $dns; do
+		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf
+	done
+	;;
+deconfig)
+	:
+	;;
+esac
+exit 0

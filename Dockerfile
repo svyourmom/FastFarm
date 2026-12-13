@@ -76,20 +76,48 @@ FROM alpine:3.20 AS discovery
 # BEGIN frozen discovery recipe
 RUN apk add --no-cache cpio gzip
 
-COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh /discovery/
+COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh discovery/default.script /discovery/
 
+# Scripts live at the initramfs root so init's $(dirname $0) resolves.
+# Alpine's busybox is dynamically linked (PT_INTERP
+# /lib/ld-musl-<arch>.so.1), so the musl loader must be staged next to it or
+# no applet can exec; udhcpc's event script needs the route applet, and the
+# ready agent needs mkdir/chmod/touch. The applet list must cover every
+# external command used by init, scan.sh, fastfarm-ready.sh and
+# default.script.
 RUN set -eux; \
-    mkdir -p /initramfs/bin /initramfs/proc /initramfs/sys /initramfs/dev /initramfs/tmp; \
+    mkdir -p /initramfs/bin /initramfs/lib /initramfs/etc /initramfs/proc \
+        /initramfs/sys /initramfs/dev /initramfs/tmp \
+        /initramfs/usr/share/udhcpc; \
     cp /bin/busybox /initramfs/bin/busybox; \
     cd /initramfs/bin; \
     for applet in sh mount umount hostname ifconfig ip udhcpc wget sleep sync \
         reboot dirname basename readlink cat grep sed tr awk cut head tail \
-        uname mknod poweroff; do \
+        uname mknod poweroff route mkdir chmod touch rm; do \
         ln -s busybox "$applet"; \
     done; \
-    # Scripts live at the initramfs root so init's $(dirname $0) resolves.
-    cp /discovery/init /discovery/scan.sh /discovery/fastfarm-ready.sh /initramfs/; \
-    chmod +x /initramfs/init /initramfs/scan.sh /initramfs/fastfarm-ready.sh
+    n=0; \
+    for loader in /lib/ld-musl-*.so.1; do \
+        [ -f "$loader" ] || continue; \
+        n=$((n + 1)); \
+        cp "$loader" /initramfs/lib/; \
+    done; \
+    [ "$n" -eq 1 ] || { \
+        echo "expected exactly one /lib/ld-musl-*.so.1, found $n" >&2; \
+        exit 1; \
+    }; \
+    : > /initramfs/etc/resolv.conf; \
+    cp /discovery/default.script /initramfs/usr/share/udhcpc/default.script; \
+    cp /discovery/init /discovery/scan.sh /discovery/fastfarm-ready.sh \
+        /initramfs/; \
+    chmod +x /initramfs/init /initramfs/scan.sh /initramfs/fastfarm-ready.sh \
+        /initramfs/usr/share/udhcpc/default.script
+
+# Sanity: chroot resolves busybox's PT_INTERP (/lib/ld-musl-<arch>.so.1)
+# inside the initramfs exactly like the kernel does at boot — if the staged
+# loader does not satisfy it, this fails the build instead of shipping a node
+# that cannot exec a single applet.
+RUN chroot /initramfs /bin/busybox echo INITRAMFS_SANITY_OK
 
 RUN cd /initramfs && find . | cpio -o -H newc 2>/dev/null | gzip -9 > /initrd.img
 
@@ -153,9 +181,9 @@ RUN cd /opt/fastfarm/bootloaders && sha256sum -c SHA256SUMS
 
 # Default starter image source: consumed in place by the image builder
 # (builder.WithDefaultSource); the build context for `buildah bud` is this
-# directory, so it must stay self-contained (Containerfile + ready agent).
+# directory, so it must stay self-contained (Containerfile + ready agent
+# embedded in it).
 COPY packaging/default-image/Containerfile /opt/fastfarm/default-image/Containerfile
-COPY discovery/fastfarm-ready.sh /opt/fastfarm/default-image/fastfarm-ready.sh
 
 # TFTP (PXE) and the HTTP API/UI.
 EXPOSE 69/udp

@@ -192,7 +192,11 @@ func TestTFTPFileNotFound(t *testing.T) {
 	if srv.RequestsErrored() != 1 {
 		t.Fatalf("RequestsErrored = %d, want 1", srv.RequestsErrored())
 	}
-	if len(srv.RecentErrors()) == 0 {
+	// The server records the error before emitting the ERROR packet, so
+	// this already holds by the time the client observes the failure;
+	// waitFor keeps the assert robust regardless (same convention as the
+	// RequestsServed checks above).
+	if !waitFor(t, 2*time.Second, func() bool { return len(srv.RecentErrors()) > 0 }) {
 		t.Fatal("recent errors empty after file-not-found")
 	}
 }
