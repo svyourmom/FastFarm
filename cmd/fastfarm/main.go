@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/svyourmom/fastfarm/internal/api"
+	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/events"
 	"github.com/svyourmom/fastfarm/internal/gitsync"
@@ -84,17 +85,24 @@ func run() error {
 		DefaultImageDir: cfg.DefaultImgDir,
 	})
 
-	// TODO(wave2c→2a swap): replace with internal/builder once Track 2A merges.
-	builder := &stubBuilder{}
+	// Real image builder (Track 2A): OCI/Containerfile → kernel+initrd
+	// extraction → zstd squashfs → atomic swap, with build-state recording
+	// and EventBuild publishing. The default starter image source ships
+	// inside the runtime image (Wave 3A); until then EnsureDefault reports
+	// ErrNoDefaultSource and startup continues without a default image.
+	imgBuilder := builder.New(st,
+		builder.WithDataDir(cfg.ImageDir),
+		builder.WithEventBus(bus),
+	)
 
 	git := gitsync.New(st,
 		gitsync.WithEventBus(bus),
-		gitsync.WithBuilder(builder),
+		gitsync.WithBuilder(imgBuilder),
 		gitsync.WithWorkDir(cfg.GitWorkDir),
 	)
 
 	opts := []api.Option{
-		api.WithBuilder(builder),
+		api.WithBuilder(imgBuilder),
 		api.WithHealth(health),
 		api.WithWebFS(web.FS()),
 		api.WithImageDir(cfg.ImageDir),
@@ -120,8 +128,10 @@ func run() error {
 		}
 	}
 
-	// Default starter image prep (stub: warns and continues — Wave 2A).
-	if _, err := builder.EnsureDefault(ctx); err != nil {
+	// Default starter image prep. With no source configured yet (Wave 3A
+	// bundles the Containerfile/OCI ref into the runtime image) this logs
+	// ErrNoDefaultSource as a warning and startup continues.
+	if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
 		log.Printf("fastfarm: warning: default image: %v", err)
 	}
 
