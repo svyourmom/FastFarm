@@ -59,6 +59,8 @@ Fixed `220px` width on desktop. Items in exact order:
 3. **Inventory** (`/inventory`) — Detailed hardware inventory & node actions.
 4. **PXE** (`/pxe`) — PXE health, counters, and Router DHCP Settings card.
 5. **Clustering** (`/clustering`) — Displays muted `WIP` pill.
+6. **Logs** (`/logs`) — Live server-log tail for lightweight troubleshooting & tuning: bounded in-memory ring buffer served via `GET /api/v1/logs`, polled auto-tail with pause/resume, substring filter, and copy/download of the visible lines.
+- *(v2 Roadmap)*: **Log Export Setup** (on the Logs page) — export the server-log buffer as filtered downloads (NDJSON / CSV / plain text) and configure continuous shipping to an external destination (e.g. syslog or HTTP webhook endpoint).
 - *(v2 Roadmap)*: **Time** (`/time`) — Dedicated cluster time management view showing the cluster time source of truth, per-node clock skew, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (see [DESIGN_SPEC.md §9.8](./DESIGN_SPEC.md#98-time-management--cluster-clock-sync)).
 - **Footer Indicator**: Live SSE stream status (`SSE: Live` green dot, or `Reconnecting...` amber dot with auto-backoff).
 
