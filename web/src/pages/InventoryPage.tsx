@@ -1,0 +1,575 @@
+/**
+ * Inventory (/inventory) — hardware inventory table + Node Inspector drawer
+ * (docs/UI_LAYOUT.md §4.3). Deep-linkable via ?node=<id> (dashboard rows link
+ * here); closing the drawer clears the search param.
+ */
+
+import { useMemo, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { deleteNode, getNode, listImages, listNodes, patchNode } from '../api/client';
+import type { NodeDTO } from '../api/types';
+import { useQuery } from '../hooks/useQuery';
+import { bytes, linkSpeed, mibToGiB, relTime } from '../lib/format';
+import { ConfirmDialog } from '../components/ConfirmDialog';
+import { CopyButton } from '../components/CopyButton';
+import { IconTrash, IconX } from '../components/Icons';
+import { NodeStatusBadge } from '../components/StatusBadge';
+import { TagList, TagPill } from '../components/TagPill';
+import { toast } from '../components/Toast';
+
+/** Accelerator summary from PCI devices (class 0x03xx = 3D/display controllers). */
+function gpus(n: NodeDTO): string {
+  const gpus = n.hardware?.pci_devices.filter((p) => p.class === '0x0302' || p.class === '0x0300') ?? [];
+  if (gpus.length === 0) return '—';
+  const counts = new Map<string, number>();
+  for (const g of gpus) counts.set(g.summary, (counts.get(g.summary) ?? 0) + 1);
+  return [...counts.entries()].map(([s, c]) => `${c}× ${s.replace(/^NVIDIA |^AMD /, '')}`).join(', ');
+}
+
+function storage(n: NodeDTO): string {
+  const devs = n.hardware?.block_devices ?? [];
+  if (devs.length === 0) return '—';
+  const total = devs.reduce((s, d) => s + d.size_bytes, 0);
+  const nvme = devs.filter((d) => d.transport === 'nvme').length;
+  return `${bytes(total)}${nvme ? ` (${nvme}× nvme)` : ''}`;
+}
+
+// --- Node Inspector Drawer ------------------------------------------------------
+
+function NodeDrawer({ nodeId, onClose }: { nodeId: string; onClose: () => void }) {
+  const { data: node, loading, refresh } = useQuery(() => getNode(nodeId), [nodeId], { pollMs: 15_000 });
+  const { data: imgData } = useQuery(listImages, [], { pollMs: 30_000 });
+  const [hostname, setHostname] = useState<string | null>(null);
+  const [tagInput, setTagInput] = useState('');
+  const [deleting, setDeleting] = useState(false);
+  const [confirmOpen, setConfirmOpen] = useState(false);
+
+  const readyImages = (imgData?.images ?? []).filter((i) => i.build_status === 'ready' && i.enabled);
+
+  const apply = async (patch: Parameters<typeof patchNode>[1], msg: string) => {
+    try {
+      await patchNode(nodeId, patch);
+      toast(msg, 'success');
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Update failed', 'error');
+    }
+  };
+
+  const addTag = () => {
+    if (!node) return;
+    const raw = tagInput.trim().toLowerCase();
+    if (!raw) return;
+    const tag = raw.startsWith('#') ? raw : `#${raw}`;
+    if (node.manual_tags.includes(tag) || node.auto_tags.includes(tag)) {
+      setTagInput('');
+      return;
+    }
+    void apply({ manual_tags: [...node.manual_tags, tag] }, `Tag ${tag} added`);
+    setTagInput('');
+  };
+
+  const removeTag = (tag: string) => {
+    if (!node) return;
+    void apply({ manual_tags: node.manual_tags.filter((t) => t !== tag) }, `Tag ${tag} removed`);
+  };
+
+  const doDelete = async () => {
+    setDeleting(true);
+    try {
+      await deleteNode(nodeId);
+      toast(`Node ${nodeId} deleted — will re-discover on next PXE boot`, 'success');
+      setConfirmOpen(false);
+      onClose();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to delete node', 'error');
+    } finally {
+      setDeleting(false);
+    }
+  };
+
+  const section = 'border-t border-slate-800 px-4 py-3';
+  const sectionTitle = 'mb-2 text-[11px] font-semibold tracking-wide text-slate-500 uppercase';
+  const input =
+    'rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-200 focus:border-cyan-500 focus:outline-none';
+  const miniTable = 'w-full text-left text-xs';
+  const th = 'py-1 pr-3 font-medium text-slate-500';
+  const td = 'py-1 pr-3 text-slate-300';
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/60" onClick={onClose}>
+      <aside
+        className="flex h-full w-full flex-col border-l border-slate-700 bg-slate-900 shadow-2xl sm:w-[520px]"
+        onClick={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Node inspector ${nodeId}`}
+      >
+        <header className="flex items-center gap-2 px-4 py-3">
+          <div className="min-w-0">
+            <h2 className="truncate text-sm font-semibold text-slate-100">
+              NODE INSPECTOR: {node?.hostname ?? nodeId}
+            </h2>
+            <p className="font-mono text-[10px] text-slate-500">{node?.mac ?? nodeId}</p>
+          </div>
+          <button
+            type="button"
+            onClick={onClose}
+            aria-label="Close inspector"
+            className="ml-auto rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+          >
+            <IconX />
+          </button>
+        </header>
+
+        <div className="min-h-0 flex-1 overflow-y-auto">
+          {loading || !node ? (
+            <p className="p-4 text-sm text-slate-500">Loading node…</p>
+          ) : (
+            <>
+              <div className="px-4 py-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs text-slate-500">Status:</span>
+                  <NodeStatusBadge status={node.status} />
+                </div>
+                <div className="mt-2 flex items-center gap-1 text-xs">
+                  <span className="w-8 text-slate-500">IP:</span>
+                  <span className="font-mono text-slate-300">{node.ip_address ?? '—'}</span>
+                  {node.ip_address && <CopyButton text={node.ip_address} title={`Copy ssh ${node.ip_address}`} />}
+                </div>
+                <div className="mt-1 flex items-center gap-1 text-xs">
+                  <span className="w-8 text-slate-500">MAC:</span>
+                  <span className="font-mono text-slate-300">{node.mac}</span>
+                  <CopyButton text={node.mac} title="Copy MAC" />
+                </div>
+                <div className="mt-1 text-xs text-slate-500">
+                  last seen {relTime(node.last_seen_at)} · created {relTime(node.created_at)}
+                </div>
+              </div>
+
+              {/* Controls */}
+              <div className={section}>
+                <h3 className={sectionTitle}>Controls</h3>
+                <div className="flex flex-col gap-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="w-24 shrink-0 text-xs text-slate-500">Hostname</span>
+                    <input
+                      className={`${input} min-w-0 flex-1`}
+                      value={hostname ?? node.hostname ?? ''}
+                      onChange={(e) => setHostname(e.target.value)}
+                      placeholder="(unset)"
+                    />
+                    <button
+                      type="button"
+                      className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+                      onClick={() => {
+                        void apply({ hostname: hostname ?? '' }, 'Hostname saved');
+                        setHostname(null);
+                      }}
+                    >
+                      Save
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-24 shrink-0 text-xs text-slate-500">Pin Image</span>
+                    <select
+                      className={`${input} min-w-0 flex-1`}
+                      value={node.pinned_image_id ?? ''}
+                      onChange={(e) =>
+                        void apply(
+                          { pinned_image_id: e.target.value },
+                          e.target.value ? `Pinned to ${e.target.value}` : 'Unpinned — back to tag scoring',
+                        )
+                      }
+                    >
+                      <option value="">Auto (Tag Scoring)</option>
+                      {readyImages.map((i) => (
+                        <option key={i.id} value={i.id}>
+                          {i.name}
+                          {i.is_default ? ' (default)' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span className="w-24 shrink-0 text-xs text-slate-500">Boot State</span>
+                    <select
+                      className={`${input} min-w-0 flex-1`}
+                      value={node.status === 'disabled' ? 'disabled' : 'enabled'}
+                      onChange={(e) => {
+                        if (e.target.value === 'disabled') {
+                          void apply({ status: 'disabled' }, 'PXE boot disabled — node exits iPXE to local disk');
+                        } else {
+                          // Re-enabling a disabled node returns it to 'offline' until
+                          // its next PXE boot re-registers it (no "enabled" NodeStatus exists).
+                          void apply(
+                            { status: 'offline' },
+                            'PXE boot re-enabled — node shows offline until its next boot',
+                          );
+                        }
+                      }}
+                    >
+                      <option value="enabled">Enabled</option>
+                      <option value="disabled">Disabled</option>
+                    </select>
+                  </div>
+                  {node.status === 'disabled' && (
+                    <p className="text-[11px] text-slate-500">
+                      Disabled nodes skip PXE provisioning; re-enabling marks them offline until the
+                      next boot.
+                    </p>
+                  )}
+                </div>
+              </div>
+
+              {/* Tags */}
+              <div className={section}>
+                <h3 className={sectionTitle}>Tags</h3>
+                <div className="flex items-start gap-2">
+                  <span className="w-16 shrink-0 pt-0.5 text-xs text-slate-500">Auto:</span>
+                  <span className="flex flex-wrap gap-1">
+                    {node.auto_tags.length === 0 ? (
+                      <span className="text-xs text-slate-600">none yet (discovery pending)</span>
+                    ) : (
+                      node.auto_tags.map((t) => <TagPill key={t} tag={t} />)
+                    )}
+                  </span>
+                </div>
+                <div className="mt-2 flex items-start gap-2">
+                  <span className="w-16 shrink-0 pt-0.5 text-xs text-slate-500">Manual:</span>
+                  <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+                    {node.manual_tags.map((t) => (
+                      <span key={t} className="inline-flex items-center gap-0.5">
+                        <TagPill tag={t} manual />
+                        <button
+                          type="button"
+                          onClick={() => removeTag(t)}
+                          aria-label={`Remove ${t}`}
+                          className="text-slate-500 hover:text-red-400"
+                        >
+                          <IconX className="!size-3" />
+                        </button>
+                      </span>
+                    ))}
+                    <input
+                      className="w-28 rounded-md border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                      value={tagInput}
+                      onChange={(e) => setTagInput(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          addTag();
+                        }
+                      }}
+                      placeholder="+ Add tag"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Hardware report */}
+              <div className={section}>
+                <h3 className={sectionTitle}>Hardware Report</h3>
+                {!node.hardware ? (
+                  <p className="text-xs text-slate-500">
+                    No hardware report yet — discovery scan still running (node appears after the
+                    Discovery OS checkin).
+                  </p>
+                ) : (
+                  <div className="flex flex-col gap-3 text-xs">
+                    <div className="grid grid-cols-[90px_minmax(0,1fr)] gap-y-1">
+                      <span className="text-slate-500">System</span>
+                      <span className="text-slate-300">
+                        {node.hardware.manufacturer ?? '—'} {node.hardware.product_name ?? ''}
+                      </span>
+                      <span className="text-slate-500">CPU</span>
+                      <span className="text-slate-300">
+                        {node.hardware.cpu_model} ({node.hardware.cpu_cores}c/{node.hardware.cpu_threads}t)
+                      </span>
+                      <span className="text-slate-500">Memory</span>
+                      <span className="text-slate-300">
+                        {node.hardware.memory_mib.toLocaleString()} MiB ({mibToGiB(node.hardware.memory_mib)})
+                      </span>
+                      <span className="text-slate-500">Arch</span>
+                      <span className="font-mono text-slate-300">{node.hardware.arch}</span>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 font-medium text-slate-400">PCI / Accelerators</div>
+                      {node.hardware.pci_devices.length === 0 ? (
+                        <p className="text-slate-600">none</p>
+                      ) : (
+                        <table className={miniTable}>
+                          <thead>
+                            <tr>
+                              <th className={th}>Device</th>
+                              <th className={th}>Vendor:Device</th>
+                              <th className={th}>Class</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {node.hardware.pci_devices.map((p, i) => (
+                              <tr key={`${p.vendor_id}:${p.device_id}:${i}`}>
+                                <td className={td}>{p.summary}</td>
+                                <td className={`${td} font-mono`}>
+                                  {p.vendor_id}:{p.device_id}
+                                </td>
+                                <td className={`${td} font-mono`}>{p.class}</td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      )}
+                    </div>
+
+                    <div>
+                      <div className="mb-1 font-medium text-slate-400">NICs &amp; Link Speeds</div>
+                      <table className={miniTable}>
+                        <thead>
+                          <tr>
+                            <th className={th}>Name</th>
+                            <th className={th}>MAC</th>
+                            <th className={th}>Speed</th>
+                            <th className={th}>Link</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {node.hardware.nics.map((nic) => (
+                            <tr key={nic.mac}>
+                              <td className={td}>{nic.name}</td>
+                              <td className={`${td} font-mono`}>{nic.mac}</td>
+                              <td className={td}>{linkSpeed(nic.speed_mbps)}</td>
+                              <td className={nic.link_up ? 'py-1 pr-3 text-green-400' : 'py-1 pr-3 text-slate-500'}>
+                                {nic.link_up ? 'up' : 'down'}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+
+                    <div>
+                      <div className="mb-1 font-medium text-slate-400">Block Devices</div>
+                      <table className={miniTable}>
+                        <thead>
+                          <tr>
+                            <th className={th}>Name</th>
+                            <th className={th}>Size</th>
+                            <th className={th}>Transport</th>
+                            <th className={th}>Model</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {node.hardware.block_devices.map((d) => (
+                            <tr key={d.name}>
+                              <td className={`${td} font-mono`}>{d.name}</td>
+                              <td className={td}>{bytes(d.size_bytes)}</td>
+                              <td className={td}>{d.transport}</td>
+                              <td className={td}>{d.model ?? '—'}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Danger zone */}
+              <div className={`${section} border-t-red-900/40`}>
+                <h3 className={`${sectionTitle} text-red-400/80`}>Danger Zone</h3>
+                <button
+                  type="button"
+                  onClick={() => setConfirmOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-red-600/50 px-3 py-1.5 text-xs font-medium text-red-400 hover:bg-red-600/10"
+                >
+                  <IconTrash className="!size-3.5" /> Delete Node (Re-discover)
+                </button>
+                <p className="mt-2 text-[11px] text-slate-600">
+                  v2: Diagnostics Boot Flag (warning-mode image) — planned, not in MVP.
+                </p>
+              </div>
+            </>
+          )}
+        </div>
+      </aside>
+
+      <ConfirmDialog
+        open={confirmOpen}
+        title="Delete node?"
+        body="Deleting this node removes its record and forces Discovery OS auto-re-scan on its next PXE boot."
+        busy={deleting}
+        onConfirm={doDelete}
+        onCancel={() => setConfirmOpen(false)}
+      />
+    </div>
+  );
+}
+
+// --- Page ------------------------------------------------------------------------
+
+export function InventoryPage() {
+  const [params, setParams] = useSearchParams();
+  const selected = params.get('node');
+  const { data, loading } = useQuery(listNodes, [], { pollMs: 15_000 });
+  const [search, setSearch] = useState('');
+  const [tagFilter, setTagFilter] = useState('');
+
+  const nodes = useMemo(() => data?.nodes ?? [], [data]);
+  const allTags = useMemo(
+    () => [...new Set(nodes.flatMap((n) => n.tags))].sort(),
+    [nodes],
+  );
+
+  const filtered = nodes.filter((n) => {
+    const q = search.trim().toLowerCase();
+    const matchesQ =
+      !q ||
+      [n.id, n.mac, n.hostname ?? '', n.ip_address ?? '', n.product_name ?? '']
+        .join(' ')
+        .toLowerCase()
+        .includes(q) ||
+      n.tags.some((t) => t.includes(q));
+    const matchesTag = !tagFilter || n.tags.includes(tagFilter);
+    return matchesQ && matchesTag;
+  });
+
+  const closeDrawer = () => {
+    params.delete('node');
+    setParams(params, { replace: true });
+  };
+
+  return (
+    <div className="flex flex-col gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h1 className="text-lg font-bold text-slate-100">Node Inventory</h1>
+          <p className="text-xs text-slate-500">
+            Hardware reports collected by the Discovery OS on first PXE boot.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <input
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search hostname / MAC / IP…"
+            className="w-56 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+          />
+          <select
+            value={tagFilter}
+            onChange={(e) => setTagFilter(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-300 focus:border-cyan-500 focus:outline-none"
+            aria-label="Tag filter"
+          >
+            <option value="">All tags</option>
+            {allTags.map((t) => (
+              <option key={t} value={t}>
+                {t}
+              </option>
+            ))}
+          </select>
+        </div>
+      </div>
+
+      <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
+        {loading && nodes.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500">Loading inventory…</div>
+        ) : filtered.length === 0 ? (
+          <div className="p-8 text-center text-sm text-slate-500">
+            {nodes.length === 0
+              ? 'No nodes discovered yet — power on a PXE machine to populate the inventory.'
+              : 'No nodes match the current search/filter.'}
+          </div>
+        ) : (
+          <>
+            {/* md+: table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full min-w-[900px] text-left text-sm">
+                <thead>
+                  <tr className="border-b border-slate-800 text-[11px] tracking-wide text-slate-500 uppercase">
+                    <th className="px-4 py-2 font-medium">Node</th>
+                    <th className="px-4 py-2 font-medium">Status</th>
+                    <th className="px-4 py-2 font-medium">Arch</th>
+                    <th className="px-4 py-2 font-medium">CPU</th>
+                    <th className="px-4 py-2 font-medium">RAM</th>
+                    <th className="px-4 py-2 font-medium">GPUs</th>
+                    <th className="px-4 py-2 font-medium">Storage</th>
+                    <th className="px-4 py-2 font-medium">#tags</th>
+                    <th className="px-4 py-2 font-medium">Pinned</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {filtered.map((n) => (
+                    <tr
+                      key={n.id}
+                      onClick={() => setParams({ node: n.id })}
+                      className={`cursor-pointer border-b border-slate-800/60 last:border-0 hover:bg-slate-800/40 ${
+                        selected === n.id ? 'bg-cyan-500/5' : ''
+                      }`}
+                    >
+                      <td className="px-4 py-2.5">
+                        <div className="font-medium text-slate-200">{n.hostname ?? n.id}</div>
+                        <div className="font-mono text-[10px] text-slate-500">{n.mac}</div>
+                      </td>
+                      <td className="px-4 py-2.5">
+                        <NodeStatusBadge status={n.status} />
+                      </td>
+                      <td className="px-4 py-2.5 font-mono text-xs text-slate-400">{n.arch}</td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">
+                        {n.hardware ? `${n.hardware.cpu_cores}c/${n.hardware.cpu_threads}t` : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">
+                        {n.hardware ? mibToGiB(n.hardware.memory_mib) : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">{gpus(n)}</td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">{storage(n)}</td>
+                      <td className="px-4 py-2.5">
+                        <TagList tags={n.tags} manualTags={n.manual_tags} max={3} />
+                      </td>
+                      <td className="px-4 py-2.5 text-xs">
+                        {n.pinned_image_name ? (
+                          <span className="font-mono text-cyan-300">{n.pinned_image_name}</span>
+                        ) : (
+                          <span className="text-slate-600">auto</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+
+            {/* <md: cards */}
+            <ul className="flex flex-col gap-2 p-3 md:hidden">
+              {filtered.map((n) => (
+                <li key={n.id}>
+                  <button
+                    type="button"
+                    onClick={() => setParams({ node: n.id })}
+                    className="block w-full rounded-lg border border-slate-800 bg-slate-900 p-3 text-left hover:border-slate-600"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="truncate text-sm font-medium text-slate-200">
+                        {n.hostname ?? n.id}
+                      </span>
+                      <NodeStatusBadge status={n.status} />
+                    </div>
+                    <div className="mt-1 font-mono text-[10px] text-slate-500">
+                      {n.mac} · {n.arch}
+                      {n.hardware ? ` · ${n.hardware.cpu_cores}c/${n.hardware.cpu_threads}t · ${mibToGiB(n.hardware.memory_mib)}` : ''}
+                    </div>
+                    <div className="mt-2">
+                      <TagList tags={n.tags} manualTags={n.manual_tags} max={4} />
+                    </div>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </>
+        )}
+      </div>
+
+      {selected && <NodeDrawer nodeId={selected} onClose={closeDrawer} />}
+    </div>
+  );
+}

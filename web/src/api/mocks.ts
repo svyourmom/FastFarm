@@ -1,0 +1,1035 @@
+/**
+ * Mock fixture mode (Wave 1): in-memory stand-in for internal/api (Wave 2C).
+ *
+ * Enabled by default (VITE_USE_MOCKS unset or "true"). Fixtures exercise every
+ * UI state from docs/UI_LAYOUT.md:
+ *   - all 5 MVP node statuses (discovering/booting/online/offline/disabled),
+ *   - all 4 build statuses (pending/building/ready/failed),
+ *   - a PXE UDP/69 port-conflict case (URL: ?ff_mock=conflict),
+ *   - selection-preview rows with Changed true AND false (plus every Reason
+ *     string from the contract: Pinned / Score / Fallback default / No eligible image),
+ *   - 210 seeded feed events (> the 200-event ring, exercising replay capping)
+ *     plus a timer-driven live feed simulating GET /api/v1/events.
+ *
+ * Mutations (PATCH/POST/DELETE) mutate module state for the session so every
+ * control in the UI is exercisable end-to-end without a backend.
+ */
+
+import type {
+  CreateGitRepoRequest,
+  CreateImageRequest,
+  EventDTO,
+  GitRepo,
+  GitRepoListResponse,
+  HardwareReport,
+  ImageDTO,
+  ImageLogsDTO,
+  NodeListResponse,
+  NodeDTO,
+  PatchNodeRequest,
+  PXEHealth,
+  PreviewRowDTO,
+  SelectionPreviewDTO,
+  SettingsDTO,
+  UpdateImageRequest,
+  UpdateSettingsRequest,
+} from './types';
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+const T0 = Date.now();
+const ago = (ms: number) => new Date(T0 - ms).toISOString();
+const MIN = 60_000;
+const HOUR = 60 * MIN;
+const DAY = 24 * HOUR;
+
+/** Simulated network latency for mock API calls. */
+const delay = (ms = 90 + Math.random() * 90) => new Promise((r) => setTimeout(r, ms));
+const clone = <T>(v: T): T => structuredClone(v);
+
+/** Deterministic PRNG (mulberry32) so seeded feed events are stable per load. */
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures — hardware reports
+// ---------------------------------------------------------------------------
+
+const hwNode01: HardwareReport = {
+  mac: 'aa:bb:cc:dd:ee:01',
+  hostname: 'node-01',
+  system_uuid: '3f9a2b1c-77d4-4a1e-9c2b-0d1e88f4a901',
+  manufacturer: 'Supermicro',
+  product_name: 'SYS-421GE-TNHR',
+  arch: 'x86_64',
+  cpu_model: 'AMD EPYC 9354',
+  cpu_cores: 32,
+  cpu_threads: 64,
+  memory_mib: 262144,
+  nics: [
+    { name: 'enp1s0f0', mac: 'aa:bb:cc:dd:ee:01', speed_mbps: 10000, link_up: true },
+    { name: 'enp1s0f1', mac: 'aa:bb:cc:dd:ee:12', speed_mbps: 1000, link_up: false },
+  ],
+  pci_devices: [
+    { vendor_id: '0x10de', device_id: '0x2330', class: '0x0302', summary: 'NVIDIA H100 80GB HBM3' },
+    { vendor_id: '0x10de', device_id: '0x2330', class: '0x0302', summary: 'NVIDIA H100 80GB HBM3' },
+    { vendor_id: '0x15b3', device_id: '0x1017', class: '0x0207', summary: 'Mellanox ConnectX-6 InfiniBand HDR' },
+  ],
+  block_devices: [
+    { name: 'nvme0n1', size_bytes: 3840755980288, transport: 'nvme', model: 'Solidigm D5-P5336' },
+    { name: 'nvme1n1', size_bytes: 3840755980288, transport: 'nvme', model: 'Solidigm D5-P5336' },
+    { name: 'sda', size_bytes: 960197124096, transport: 'sata', model: 'Samsung 870 EVO' },
+  ],
+};
+
+const hwNode02: HardwareReport = {
+  mac: 'aa:bb:cc:dd:ee:02',
+  hostname: 'node-02',
+  system_uuid: 'b21c88aa-11f0-4c9d-8a77-55aa1c02ee02',
+  manufacturer: 'Gigabyte',
+  product_name: 'MZ73-HB0',
+  arch: 'x86_64',
+  cpu_model: 'AMD EPYC 7313P',
+  cpu_cores: 16,
+  cpu_threads: 32,
+  memory_mib: 131072,
+  nics: [{ name: 'enp65s0', mac: 'aa:bb:cc:dd:ee:02', speed_mbps: 1000, link_up: true }],
+  pci_devices: [
+    { vendor_id: '0x10de', device_id: '0x20f1', class: '0x0302', summary: 'NVIDIA A100-SXM4-40GB' },
+  ],
+  block_devices: [
+    { name: 'nvme0n1', size_bytes: 1920383410176, transport: 'nvme', model: 'WD PC SN810' },
+  ],
+};
+
+const hwNode04: HardwareReport = {
+  mac: 'aa:bb:cc:dd:ee:04',
+  hostname: 'node-04',
+  system_uuid: '90ee1234-5678-4abc-def0-123456789abc',
+  manufacturer: 'Dell Inc.',
+  product_name: 'PowerEdge R650',
+  arch: 'x86_64',
+  cpu_model: 'Intel Xeon Silver 4310',
+  cpu_cores: 12,
+  cpu_threads: 24,
+  memory_mib: 65536,
+  nics: [
+    { name: 'enp2s0', mac: 'aa:bb:cc:dd:ee:04', speed_mbps: 1000, link_up: true },
+    { name: 'enp3s0', mac: 'aa:bb:cc:dd:ee:44', speed_mbps: 0, link_up: false },
+  ],
+  pci_devices: [],
+  block_devices: [
+    { name: 'sda', size_bytes: 480103981056, transport: 'sata', model: 'INTEL SSDSC2KB48' },
+    { name: 'sdb', size_bytes: 480103981056, transport: 'sata', model: 'INTEL SSDSC2KB48' },
+  ],
+};
+
+const hwNode05: HardwareReport = {
+  mac: 'aa:bb:cc:dd:ee:05',
+  hostname: 'workstation-05',
+  system_uuid: 'deadbeef-05aa-bb00-cc11-dd22ee33ff44',
+  manufacturer: 'LENOVO',
+  product_name: 'ThinkStation P360',
+  arch: 'x86_64',
+  cpu_model: 'Intel Core i5-12500',
+  cpu_cores: 6,
+  cpu_threads: 12,
+  memory_mib: 32768,
+  nics: [{ name: 'enp0s31f6', mac: 'aa:bb:cc:dd:ee:05', speed_mbps: 1000, link_up: true }],
+  pci_devices: [],
+  block_devices: [
+    { name: 'nvme0n1', size_bytes: 500107862016, transport: 'nvme', model: 'Samsung 970 EVO Plus' },
+  ],
+};
+
+const hwNode06: HardwareReport = {
+  mac: 'aa:bb:cc:dd:ee:06',
+  hostname: 'compute-06',
+  system_uuid: '6c0ffee0-1234-4def-89ab-ccddee0006ff',
+  manufacturer: 'ASRock Rack',
+  product_name: 'ROMED8-2T',
+  arch: 'x86_64',
+  cpu_model: 'AMD EPYC 9124',
+  cpu_cores: 16,
+  cpu_threads: 32,
+  memory_mib: 131072,
+  nics: [
+    { name: 'enp4s0', mac: 'aa:bb:cc:dd:ee:06', speed_mbps: 25000, link_up: true },
+    { name: 'enp5s0', mac: 'aa:bb:cc:dd:ee:65', speed_mbps: 25000, link_up: true },
+  ],
+  pci_devices: [
+    { vendor_id: '0x1002', device_id: '0x740c', class: '0x0302', summary: 'AMD Instinct MI210' },
+    { vendor_id: '0x15b3', device_id: '0x101b', class: '0x0207', summary: 'Mellanox ConnectX-6 Dx 25GbE' },
+  ],
+  block_devices: [
+    { name: 'nvme0n1', size_bytes: 1920383410176, transport: 'nvme', model: 'Micron 7450 MAX' },
+  ],
+};
+
+const hwNode07: HardwareReport = {
+  mac: 'aa:bb:cc:dd:ee:07',
+  hostname: 'edge-07',
+  system_uuid: 'ra9b1ry-0007-4aaa-b0b0-707070707007',
+  manufacturer: 'Raspberry Pi',
+  product_name: 'Raspberry Pi 5 Model B',
+  arch: 'arm64',
+  cpu_model: 'Broadcom BCM2712',
+  cpu_cores: 4,
+  cpu_threads: 4,
+  memory_mib: 8192,
+  nics: [
+    { name: 'eth0', mac: 'aa:bb:cc:dd:ee:07', speed_mbps: 1000, link_up: true },
+    { name: 'wlan0', mac: 'aa:bb:cc:dd:ee:77', speed_mbps: 0, link_up: false },
+  ],
+  pci_devices: [],
+  block_devices: [
+    { name: 'mmcblk0', size_bytes: 63106314240, transport: 'unknown', model: 'SD64G' },
+  ],
+};
+
+// ---------------------------------------------------------------------------
+// Fixtures — nodes (all 5 MVP statuses; 7 nodes total)
+// ---------------------------------------------------------------------------
+
+function mkNode(n: Partial<NodeDTO> & Pick<NodeDTO, 'id' | 'mac' | 'status' | 'arch'>): NodeDTO {
+  return {
+    tags: [],
+    auto_tags: [],
+    manual_tags: [],
+    created_at: ago(6 * DAY),
+    ...n,
+  };
+}
+
+const seedNodes: NodeDTO[] = [
+  mkNode({
+    id: 'node-01',
+    mac: 'aa:bb:cc:dd:ee:01',
+    hostname: 'node-01',
+    status: 'online',
+    arch: 'x86_64',
+    ip_address: '192.168.1.41',
+    system_uuid: hwNode01.system_uuid,
+    manufacturer: 'Supermicro',
+    product_name: 'SYS-421GE-TNHR',
+    tags: ['#x86_64', '#nvidia', '#nvme'],
+    auto_tags: ['#x86_64', '#nvidia', '#nvme'],
+    manual_tags: [],
+    last_booted_image_id: 'img-gpu-ubuntu24',
+    last_booted_image_name: 'gpu-ubuntu24',
+    last_seen_at: ago(5_000),
+    hardware: hwNode01,
+  }),
+  mkNode({
+    id: 'node-02',
+    mac: 'aa:bb:cc:dd:ee:02',
+    hostname: 'node-02',
+    status: 'booting',
+    arch: 'x86_64',
+    system_uuid: hwNode02.system_uuid,
+    manufacturer: 'Gigabyte',
+    product_name: 'MZ73-HB0',
+    tags: ['#x86_64', '#nvidia'],
+    auto_tags: ['#x86_64', '#nvidia'],
+    manual_tags: [],
+    last_booted_image_id: 'img-default',
+    last_booted_image_name: 'default',
+    last_seen_at: ago(12_000),
+    hardware: hwNode02,
+  }),
+  mkNode({
+    id: 'node-03',
+    mac: 'aa:bb:cc:dd:ee:03',
+    status: 'discovering',
+    // arch unknown until the Discovery OS scan completes; fixture assumes x86_64.
+    arch: 'x86_64',
+    last_seen_at: ago(3_000),
+    // hardware omitted: discovery scan still running.
+  }),
+  mkNode({
+    id: 'node-04',
+    mac: 'aa:bb:cc:dd:ee:04',
+    hostname: 'node-04',
+    status: 'offline',
+    arch: 'x86_64',
+    ip_address: '192.168.1.44',
+    system_uuid: hwNode04.system_uuid,
+    manufacturer: 'Dell Inc.',
+    product_name: 'PowerEdge R650',
+    tags: ['#x86_64'],
+    auto_tags: ['#x86_64'],
+    manual_tags: [],
+    last_booted_image_id: 'img-default',
+    last_booted_image_name: 'default',
+    last_seen_at: ago(14 * MIN),
+    hardware: hwNode04,
+  }),
+  mkNode({
+    id: 'node-05',
+    mac: 'aa:bb:cc:dd:ee:05',
+    hostname: 'workstation-05',
+    status: 'disabled',
+    arch: 'x86_64',
+    system_uuid: hwNode05.system_uuid,
+    manufacturer: 'LENOVO',
+    product_name: 'ThinkStation P360',
+    tags: ['#x86_64', '#rack-2'],
+    auto_tags: ['#x86_64'],
+    manual_tags: ['#rack-2'],
+    last_booted_image_id: 'img-default',
+    last_booted_image_name: 'default',
+    last_seen_at: ago(2 * HOUR),
+    hardware: hwNode05,
+  }),
+  mkNode({
+    id: 'node-06',
+    mac: 'aa:bb:cc:dd:ee:06',
+    hostname: 'compute-06',
+    status: 'online',
+    arch: 'x86_64',
+    ip_address: '192.168.1.46',
+    system_uuid: hwNode06.system_uuid,
+    manufacturer: 'ASRock Rack',
+    product_name: 'ROMED8-2T',
+    tags: ['#x86_64', '#amd', '#infiniband'],
+    auto_tags: ['#x86_64', '#amd', '#infiniband'],
+    manual_tags: [],
+    pinned_image_id: 'img-gpu-ubuntu24',
+    pinned_image_name: 'gpu-ubuntu24',
+    last_booted_image_id: 'img-default',
+    last_booted_image_name: 'default',
+    last_seen_at: ago(12_000),
+    hardware: hwNode06,
+  }),
+  mkNode({
+    id: 'node-07',
+    mac: 'aa:bb:cc:dd:ee:07',
+    hostname: 'edge-07',
+    status: 'offline',
+    arch: 'arm64',
+    system_uuid: hwNode07.system_uuid,
+    manufacturer: 'Raspberry Pi',
+    product_name: 'Raspberry Pi 5 Model B',
+    tags: ['#arm64'],
+    auto_tags: ['#arm64'],
+    manual_tags: [],
+    last_seen_at: ago(3 * HOUR),
+    hardware: hwNode07,
+  }),
+];
+
+// ---------------------------------------------------------------------------
+// Fixtures — images (all 4 build statuses)
+// ---------------------------------------------------------------------------
+
+const seedImages: ImageDTO[] = [
+  {
+    id: 'img-default',
+    name: 'default',
+    arch: 'x86_64',
+    source: 'ui',
+    build_status: 'ready',
+    tags: [{ tag: '#x86_64', required: false }],
+    priority: 0,
+    is_default: true,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(3 * DAY),
+  },
+  {
+    id: 'img-gpu-ubuntu24',
+    name: 'gpu-ubuntu24',
+    arch: 'x86_64',
+    source: 'git',
+    git_commit: 'a1b2c3d9e8f706152433445566778899aabbccdd',
+    oci_ref: 'ghcr.io/fastfarm/gpu-ubuntu24:24.04-cuda12',
+    build_status: 'ready',
+    tags: [
+      { tag: '#nvidia', required: true },
+      { tag: '#cuda', required: false },
+    ],
+    priority: 20,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(4 * HOUR),
+  },
+  {
+    id: 'img-cpu-compute',
+    name: 'cpu-compute',
+    arch: 'x86_64',
+    source: 'ui',
+    containerfile_path: 'images/cpu-compute/Containerfile',
+    build_status: 'building',
+    tags: [{ tag: '#x86_64', required: false }],
+    priority: 10,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(2 * MIN),
+  },
+  {
+    id: 'img-rocky9-min',
+    name: 'rocky9-min',
+    arch: 'x86_64',
+    source: 'ui',
+    oci_ref: 'quay.io/rockylinux/rockylinux:9',
+    build_status: 'pending',
+    tags: [
+      { tag: '#rocky', required: false },
+      { tag: '#x86_64', required: false },
+    ],
+    priority: 5,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(30 * MIN),
+  },
+  {
+    id: 'img-debug-live',
+    name: 'debug-live',
+    arch: 'x86_64',
+    source: 'ui',
+    containerfile_path: 'images/debug-live/Containerfile',
+    build_status: 'failed',
+    tags: [],
+    priority: 0,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(26 * HOUR),
+  },
+];
+
+const seedBuildLogs = new Map<string, string>([
+  [
+    'img-cpu-compute',
+    [
+      '[builder] queueing build cpu-compute (source=ui)',
+      '[buildah] STEP 1/6: FROM docker.io/library/alpine:3.20',
+      '[buildah] STEP 2/6: RUN apk add --no-cache linux-hardened dracut',
+      '[buildah] STEP 3/6: COPY rootfs-overlay/ /',
+      '[builder] packing rootfs → rootfs.squashfs (zstd, level 19)',
+    ].join('\n'),
+  ],
+  [
+    'img-debug-live',
+    [
+      '[builder] queueing build debug-live (source=ui)',
+      '[buildah] STEP 1/4: FROM docker.io/library/ubuntu:24.04',
+      '[buildah] ERROR: containerfile line 3: instruction not supported',
+      '[builder] build failed: exit status 125',
+    ].join('\n'),
+  ],
+]);
+
+// ---------------------------------------------------------------------------
+// Fixtures — git repos, settings, PXE health
+// ---------------------------------------------------------------------------
+
+const seedRepos: GitRepo[] = [
+  {
+    id: 'repo-1',
+    url: 'https://github.com/fastfarm/images',
+    branch: 'main',
+    poll_interval_sec: 300,
+    last_commit: 'a1b2c3d9e8f7',
+    last_synced_at: ago(4 * MIN),
+    created_at: ago(10 * DAY),
+  },
+];
+
+const seedSettings: SettingsDTO = {
+  // "" = unset → HealthBar shows the "+ Set Default SSH Key" popover CTA.
+  ssh_pubkey: '',
+};
+
+function mkHealth(): PXEHealth {
+  const h: PXEHealth = {
+    interface: 'enp3s0',
+    ip_address: '192.168.1.50',
+    tftp: { state: 'listening', addr: '0.0.0.0:69' },
+    http: { state: 'reachable', addr: '0.0.0.0:8080' },
+    bootloaders_bios: 'ready',
+    bootloaders_uefi: 'ready',
+    discovery_os: 'ready',
+    default_image: 'ready',
+    counters: { tftp_requests: 14, ipxe_scripts_served: 14, checkins: 6, ready_callbacks: 42 },
+    recent_errors: [],
+    option_66: '192.168.1.50',
+    option_67_uefi: 'ipxe.efi',
+    option_67_bios: 'undionly.kpxe',
+  };
+  // Optional conflict scenario: open the app with ?ff_mock=conflict to render
+  // the amber UDP/69 conflict state (health bar pill + PXE page warning box).
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('ff_mock') === 'conflict') {
+    h.tftp = {
+      state: 'conflict',
+      addr: '0.0.0.0:69',
+      error: 'bind 0.0.0.0:69: address already in use — another listener (dnsmasq, pid 512) holds UDP/69',
+    };
+    h.recent_errors = [
+      { time: ago(2 * MIN), message: 'TFTP: failed to bind UDP/69 — port conflict (see service health)' },
+    ];
+  }
+  return h;
+}
+
+// ---------------------------------------------------------------------------
+// Fixtures — selection preview (Changed true/false + every contract Reason)
+// ---------------------------------------------------------------------------
+
+interface PreviewTemplate {
+  node_tags: string[];
+  current_image?: string;
+  next_image?: string;
+  next_image_id?: string;
+  score: number;
+  reason: string;
+  changed: boolean;
+}
+
+const previewTemplates: Record<string, PreviewTemplate> = {
+  'node-01': {
+    node_tags: ['#x86_64', '#nvidia', '#nvme'],
+    current_image: 'gpu-ubuntu24',
+    next_image: 'gpu-ubuntu24',
+    next_image_id: 'img-gpu-ubuntu24',
+    score: 30,
+    reason: 'Score 30 (1 required tag + pri 20)',
+    changed: false,
+  },
+  'node-02': {
+    node_tags: ['#x86_64', '#nvidia'],
+    current_image: 'default',
+    next_image: 'gpu-ubuntu24',
+    next_image_id: 'img-gpu-ubuntu24',
+    score: 30,
+    reason: 'Score 30 (1 required tag + pri 20)',
+    changed: true,
+  },
+  'node-03': {
+    node_tags: [],
+    next_image: 'default',
+    next_image_id: 'img-default',
+    score: 0,
+    reason: 'Fallback default',
+    changed: false,
+  },
+  'node-04': {
+    node_tags: ['#x86_64'],
+    current_image: 'default',
+    next_image: 'default',
+    next_image_id: 'img-default',
+    score: 0,
+    reason: 'Fallback default',
+    changed: false,
+  },
+  'node-05': {
+    node_tags: ['#x86_64'],
+    current_image: 'default',
+    next_image: 'default',
+    next_image_id: 'img-default',
+    score: 0,
+    reason: 'Fallback default',
+    changed: false,
+  },
+  'node-06': {
+    node_tags: ['#x86_64', '#amd', '#infiniband'],
+    current_image: 'default',
+    next_image: 'gpu-ubuntu24',
+    next_image_id: 'img-gpu-ubuntu24',
+    score: 0,
+    reason: 'Pinned',
+    changed: true,
+  },
+  'node-07': {
+    node_tags: ['#arm64'],
+    score: 0,
+    reason: 'No eligible image',
+    changed: false,
+  },
+};
+
+// ---------------------------------------------------------------------------
+// Mock event feed (simulates GET /api/v1/events SSE)
+// ---------------------------------------------------------------------------
+
+const UNKNOWN_MACS = ['aa:bb:cc:dd:ee:f0', 'aa:bb:cc:dd:ee:f1', 'de:ad:00:be:ef:01'];
+
+let eventSeq = 0;
+const mkEvent = (partial: Omit<EventDTO, 'id'>): EventDTO => ({
+  id: `evt-${++eventSeq}`,
+  ...partial,
+});
+
+/** 210 seeded events (> the 200-event ring window) spread over ~45 minutes. */
+export function mockEventSeed(): EventDTO[] {
+  const rand = mulberry32(0xfa57f4);
+  const macs = [...seedNodes.map((n) => n.mac), ...UNKNOWN_MACS];
+  const events: EventDTO[] = [];
+  const kinds: Array<[EventDTO['type'], number]> = [
+    ['tftp', 24],
+    ['discovery', 15],
+    ['checkin', 11],
+    ['boot', 16],
+    ['online', 10],
+    ['offline', 8],
+    ['build', 7],
+    ['error', 5],
+  ];
+  const total = kinds.reduce((s, [, w]) => s + w, 0); // 96 per round
+  for (let round = 0; round < Math.ceil(210 / total); round++) {
+    for (const [type, weight] of kinds) {
+      for (let i = 0; i < weight; i++) {
+        if (events.length >= 210) break;
+        const mac = macs[Math.floor(rand() * macs.length)];
+        const node = seedNodes.find((n) => n.mac === mac);
+        const host = node?.hostname ?? mac;
+        const img = ['gpu-ubuntu24', 'default', 'cpu-compute'][Math.floor(rand() * 3)];
+        const at = ago(Math.floor(rand() * 45 * MIN) + round * 1000);
+        let message = '';
+        switch (type) {
+          case 'tftp':
+            message = rand() < 0.5
+              ? `PXE request from ${mac} — serving iPXE script`
+              : `TFTP: sent undionly.kpxe to ${mac}`;
+            break;
+          case 'discovery':
+            message = rand() < 0.5
+              ? `Discovery OS booting for ${mac} — hardware scan starting`
+              : `Serving Discovery OS to ${mac}`;
+            break;
+          case 'checkin':
+            message = rand() < 0.5
+              ? `Hardware report received from ${host} — extracting #tags`
+              : `Assigned image: ${img} → ${host}`;
+            break;
+          case 'boot':
+            message = rand() < 0.5
+              ? `${host} fetching kernel/initrd (${img})`
+              : `${host} fetching rootfs.squashfs (${img})`;
+            break;
+          case 'online':
+            message = rand() < 0.5
+              ? `${host} ready on 192.168.1.${40 + Math.floor(rand() * 20)} — image ${img}`
+              : `Heartbeat OK from ${host}`;
+            break;
+          case 'offline':
+            message = `${host} missed heartbeats (>90s) — marked offline`;
+            break;
+          case 'build':
+            message = `Image ${img}: ${['pulling base layer', 'running build steps', 'packing rootfs.squashfs', 'build complete'][Math.floor(rand() * 4)]}`;
+            break;
+          case 'error':
+            message = rand() < 0.5
+              ? `TFTP timeout from ${mac} — no response to RRQ`
+              : `HTTP fetch failed for ${mac}: connection reset by peer`;
+            break;
+        }
+        events.push(
+          mkEvent({
+            type,
+            time: at,
+            node_id: node?.id,
+            mac: node ? undefined : mac,
+            image: type === 'build' ? img : type === 'boot' || type === 'online' || type === 'checkin' ? img : undefined,
+            message,
+          }),
+        );
+      }
+    }
+  }
+  return events.sort((a, b) => a.time.localeCompare(b.time));
+}
+
+type MockListener = (e: EventDTO) => void;
+const listeners = new Set<MockListener>();
+/** Events queued by mock mutations (e.g. build progress), drained by the feed. */
+const pendingEvents: EventDTO[] = [];
+let feedTimer: ReturnType<typeof setTimeout> | null = null;
+
+function emit(e: EventDTO) {
+  for (const cb of listeners) cb(e);
+}
+
+/**
+ * Subscribe to the simulated live feed. Starts a random-interval generator
+ * (2.5–6s) producing realistic PXE/boot/build/error events, and drains the
+ * mutation queue. Returns an unsubscribe function.
+ */
+export function subscribeMockEvents(cb: MockListener): () => void {
+  listeners.add(cb);
+  if (listeners.size === 1 && feedTimer === null) startFeed();
+  return () => {
+    listeners.delete(cb);
+    if (listeners.size === 0 && feedTimer !== null) {
+      clearTimeout(feedTimer);
+      feedTimer = null;
+    }
+  };
+}
+
+function startFeed() {
+  const rand = mulberry32(Date.now() & 0xffff);
+  const tick = () => {
+    // Drain queued mutation events first (build progress, sync results...).
+    while (pendingEvents.length > 0) emit(pendingEvents.shift()!);
+    // Otherwise emit one random ambient event.
+    const macs = [...state.nodes.map((n) => n.mac), ...UNKNOWN_MACS];
+    const mac = macs[Math.floor(rand() * macs.length)];
+    const node = state.nodes.find((n) => n.mac === mac);
+    const host = node?.hostname ?? mac;
+    const building = state.images.find((i) => i.build_status === 'building');
+    const roll = rand();
+    let e: EventDTO;
+    if (building && roll < 0.25) {
+      e = mkEvent({
+        type: 'build',
+        time: new Date().toISOString(),
+        image: building.name,
+        message: `Image ${building.name}: ${['pushing layer', 'extracting /boot/vmlinuz', 'packing rootfs.squashfs', 'running initramfs hooks'][Math.floor(rand() * 4)]}`,
+      });
+    } else if (roll < 0.35) {
+      e = mkEvent({
+        type: 'error',
+        time: new Date().toISOString(),
+        mac: node ? undefined : mac,
+        node_id: node?.id,
+        message: rand() < 0.5
+          ? `TFTP timeout from ${mac}`
+          : `HTTP fetch failed for ${mac}: connection reset`,
+      });
+    } else if (roll < 0.6) {
+      e = mkEvent({
+        type: 'tftp',
+        time: new Date().toISOString(),
+        mac: node ? undefined : mac,
+        node_id: node?.id,
+        message: `PXE request from ${mac} — serving iPXE script`,
+      });
+    } else if (roll < 0.75) {
+      e = mkEvent({
+        type: 'discovery',
+        time: new Date().toISOString(),
+        mac: node ? undefined : mac,
+        node_id: node?.id,
+        message: `Discovery OS booting for ${mac} — hardware scan starting`,
+      });
+    } else if (roll < 0.88) {
+      e = mkEvent({
+        type: 'boot',
+        time: new Date().toISOString(),
+        node_id: node?.id,
+        mac: node ? undefined : mac,
+        image: building?.name ?? 'default',
+        message: `${host} fetching rootfs.squashfs`,
+      });
+    } else if (roll < 0.96) {
+      e = mkEvent({
+        type: 'online',
+        time: new Date().toISOString(),
+        node_id: node?.id,
+        mac: node ? undefined : mac,
+        image: node?.last_booted_image_name,
+        message: `${host} ready — heartbeat OK`,
+      });
+    } else {
+      e = mkEvent({
+        type: 'offline',
+        time: new Date().toISOString(),
+        node_id: node?.id,
+        mac: node ? undefined : mac,
+        message: `${host} missed heartbeats (>90s) — marked offline`,
+      });
+    }
+    emit(e);
+    feedTimer = setTimeout(tick, 2500 + rand() * 3500);
+  };
+  feedTimer = setTimeout(tick, 1200);
+}
+
+// ---------------------------------------------------------------------------
+// Mutable mock state + API surface (mirrors client.ts exactly)
+// ---------------------------------------------------------------------------
+
+const state = {
+  nodes: seedNodes,
+  images: seedImages,
+  repos: seedRepos,
+  health: mkHealth(),
+  settings: seedSettings,
+};
+
+let idSeq = 100;
+const nextId = (prefix: string) => `${prefix}-${++idSeq}`;
+const nowISO = () => new Date().toISOString();
+
+/** Recompute a node's derived tag list from auto+manual. */
+function refreshTags(n: NodeDTO) {
+  n.tags = [...new Set([...n.auto_tags, ...n.manual_tags])];
+}
+
+function findImageOrThrow(id: string): ImageDTO {
+  const img = state.images.find((i) => i.id === id);
+  if (!img) throw new Error(`image ${id} not found`);
+  return img;
+}
+
+function scheduleBuild(img: ImageDTO) {
+  const lines = [
+    `[builder] queueing build ${img.name} (source=${img.source})`,
+    `[builder] fetching definition (${img.oci_ref ?? img.containerfile_path ?? 'inline'})`,
+    '[buildah] STEP 1/6: FROM docker.io/library/alpine:3.20',
+    '[buildah] STEP 2/6: RUN apk add --no-cache linux-hardened dracut',
+    '[buildah] STEP 3/6: COPY rootfs-overlay/ /',
+    '[builder] extracting /boot/vmlinuz + initrd from rootfs',
+    '[builder] packing rootfs → rootfs.squashfs (zstd, level 19)',
+    `[builder] build complete: ${img.name} ready`,
+  ];
+  let step = 0;
+  const seedLog = seedBuildLogs.get(img.id) ?? '';
+  const timer = setInterval(() => {
+    if (!state.images.includes(img)) {
+      clearInterval(timer);
+      return;
+    }
+    if (step < lines.length) {
+      const line = lines[step++];
+      seedBuildLogs.set(img.id, `${seedLog}${seedLog ? '\n' : ''}${line}`);
+      pendingEvents.push(
+        mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Image ${img.name}: ${line.replace('[builder] ', '').replace('[buildah] ', '')}` }),
+      );
+    }
+    if (step >= lines.length) {
+      clearInterval(timer);
+      img.build_status = 'ready';
+      img.updated_at = nowISO();
+      seedBuildLogs.set(img.id, `${seedBuildLogs.get(img.id) ?? ''}\n[builder] atomic swap → /data/images/${img.id}/`);
+      pendingEvents.push(
+        mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Build complete: ${img.name} is ready` }),
+      );
+    }
+  }, 1600);
+}
+
+export const mockApi = {
+  // --- Nodes -------------------------------------------------------------
+  async listNodes(): Promise<NodeListResponse> {
+    await delay();
+    // List endpoints return summaries; hardware is included for nodes that
+    // have a report (contract allows it on NodeDTO; the drawer re-fetches the
+    // full record regardless).
+    return clone({ nodes: state.nodes });
+  },
+
+  async getNode(id: string): Promise<NodeDTO> {
+    await delay();
+    const n = state.nodes.find((x) => x.id === id);
+    if (!n) throw new Error(`node ${id} not found`);
+    return clone(n);
+  },
+
+  async patchNode(id: string, patch: PatchNodeRequest): Promise<NodeDTO> {
+    await delay();
+    const n = state.nodes.find((x) => x.id === id);
+    if (!n) throw new Error(`node ${id} not found`);
+    if (patch.hostname !== undefined) n.hostname = patch.hostname;
+    if (patch.status !== undefined) n.status = patch.status;
+    if (patch.pinned_image_id !== undefined) {
+      n.pinned_image_id = patch.pinned_image_id || undefined;
+      const img = state.images.find((i) => i.id === patch.pinned_image_id);
+      n.pinned_image_name = img?.name;
+    }
+    if (patch.manual_tags !== undefined) {
+      n.manual_tags = [...new Set(patch.manual_tags.map((t) => t.toLowerCase()))];
+      refreshTags(n);
+    }
+    n.last_seen_at = nowISO();
+    return clone(n);
+  },
+
+  async deleteNode(id: string): Promise<void> {
+    await delay();
+    state.nodes = state.nodes.filter((n) => n.id !== id);
+  },
+
+  // --- Images -------------------------------------------------------------
+  async listImages(): Promise<{ images: ImageDTO[] }> {
+    await delay();
+    return clone({ images: state.images });
+  },
+
+  async createImage(req: CreateImageRequest): Promise<ImageDTO> {
+    await delay();
+    if (!req.name?.trim()) throw new Error('image name is required');
+    if (!req.oci_ref && !req.containerfile) throw new Error('exactly one of oci_ref or containerfile is required');
+    if (state.images.some((i) => i.name === req.name)) throw new Error(`image name "${req.name}" already exists`);
+    const img: ImageDTO = {
+      id: nextId('img'),
+      name: req.name.trim(),
+      arch: req.arch ?? 'x86_64',
+      source: 'ui',
+      oci_ref: req.oci_ref || undefined,
+      containerfile_path: req.containerfile ? `images/${req.name.trim()}/Containerfile` : undefined,
+      build_status: 'pending',
+      kernel_args: req.kernel_args || undefined,
+      tags: (req.tags ?? []).map((t) => ({ tag: t.tag.toLowerCase(), required: t.required })),
+      priority: req.priority ?? 0,
+      is_default: req.is_default ?? false,
+      is_diagnostics: false,
+      enabled: req.enabled ?? true,
+      updated_at: nowISO(),
+    };
+    if (img.is_default) state.images.forEach((i) => (i.is_default = false));
+    state.images.push(img);
+    return clone(img);
+  },
+
+  async updateImage(id: string, patch: UpdateImageRequest): Promise<ImageDTO> {
+    await delay();
+    const img = findImageOrThrow(id);
+    if (patch.name !== undefined) img.name = patch.name;
+    if (patch.arch !== undefined) img.arch = patch.arch;
+    if (patch.oci_ref !== undefined) img.oci_ref = patch.oci_ref || undefined;
+    if (patch.containerfile !== undefined) img.containerfile_path = patch.containerfile || undefined;
+    if (patch.tags !== undefined) img.tags = patch.tags.map((t) => ({ tag: t.tag.toLowerCase(), required: t.required }));
+    if (patch.priority !== undefined) img.priority = patch.priority;
+    if (patch.kernel_args !== undefined) img.kernel_args = patch.kernel_args || undefined;
+    if (patch.is_default !== undefined) {
+      img.is_default = patch.is_default;
+      if (patch.is_default) state.images.forEach((i) => (i.is_default = i.id === id));
+    }
+    if (patch.enabled !== undefined) img.enabled = patch.enabled;
+    img.updated_at = nowISO();
+    return clone(img);
+  },
+
+  async deleteImage(id: string): Promise<void> {
+    await delay();
+    const img = findImageOrThrow(id);
+    if (img.is_default) throw new Error('the default image cannot be deleted');
+    state.images = state.images.filter((i) => i.id !== id);
+    // Store cascades: nodes that pinned/last-booted it get references cleared.
+    for (const n of state.nodes) {
+      if (n.pinned_image_id === id) {
+        n.pinned_image_id = undefined;
+        n.pinned_image_name = undefined;
+      }
+      if (n.last_booted_image_id === id) {
+        n.last_booted_image_id = undefined;
+        n.last_booted_image_name = undefined;
+      }
+    }
+  },
+
+  async buildImage(id: string): Promise<ImageDTO> {
+    await delay();
+    const img = findImageOrThrow(id);
+    img.build_status = 'building';
+    img.updated_at = nowISO();
+    seedBuildLogs.set(img.id, '');
+    pendingEvents.push(
+      mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Build triggered for ${img.name}` }),
+    );
+    scheduleBuild(img);
+    return clone(img);
+  },
+
+  async imageLogs(id: string): Promise<ImageLogsDTO> {
+    await delay(60);
+    const img = findImageOrThrow(id);
+    return clone({
+      image_id: id,
+      build_status: img.build_status,
+      log: seedBuildLogs.get(id) ?? '',
+      updated_at: img.updated_at,
+    });
+  },
+
+  // --- Selection preview ----------------------------------------------------
+  async selectionPreview(): Promise<SelectionPreviewDTO> {
+    await delay();
+    const rows: PreviewRowDTO[] = [];
+    for (const n of state.nodes) {
+      const t = previewTemplates[n.id];
+      if (!t) continue;
+      rows.push({
+        node_id: n.id,
+        mac: n.mac,
+        hostname: n.hostname,
+        node_tags: clone(t.node_tags),
+        current_image: t.current_image,
+        next_image: t.next_image,
+        next_image_id: t.next_image_id,
+        score: t.score,
+        reason: t.reason,
+        changed: t.changed,
+      });
+    }
+    return clone({ generated_at: nowISO(), rows });
+  },
+
+  // --- Git repos -------------------------------------------------------------
+  async listGitRepos(): Promise<GitRepoListResponse> {
+    await delay();
+    return clone({ repos: state.repos });
+  },
+
+  async createGitRepo(req: CreateGitRepoRequest): Promise<GitRepo> {
+    await delay();
+    if (!req.url?.trim()) throw new Error('repository URL is required');
+    const repo: GitRepo = {
+      id: nextId('repo'),
+      url: req.url.trim(),
+      branch: req.branch?.trim() || 'main',
+      poll_interval_sec: req.poll_interval_sec || 300,
+      last_commit: Math.random().toString(16).slice(2, 9),
+      last_synced_at: nowISO(),
+      created_at: nowISO(),
+    };
+    state.repos.push(repo);
+    return clone(repo);
+  },
+
+  /** POST /api/v1/git/sync — no frozen response DTO; the list envelope is the safest shape. */
+  async syncGitRepos(): Promise<GitRepoListResponse> {
+    await delay(400);
+    for (const r of state.repos) {
+      r.last_synced_at = nowISO();
+      r.last_error = undefined;
+    }
+    pendingEvents.push(
+      mkEvent({ type: 'build', time: nowISO(), message: `Git sync complete — ${state.repos.length} repos checked` }),
+    );
+    return clone({ repos: state.repos });
+  },
+
+  // --- PXE health -------------------------------------------------------------
+  async pxeHealth(): Promise<PXEHealth> {
+    await delay(60);
+    return clone(state.health);
+  },
+
+  // --- Settings -------------------------------------------------------------
+  async getSettings(): Promise<SettingsDTO> {
+    await delay(60);
+    return clone(state.settings);
+  },
+
+  async updateSettings(req: UpdateSettingsRequest): Promise<SettingsDTO> {
+    await delay();
+    if (req.ssh_pubkey !== undefined) state.settings.ssh_pubkey = req.ssh_pubkey;
+    return clone(state.settings);
+  },
+};
