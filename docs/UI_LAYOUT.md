@@ -59,6 +59,7 @@ Fixed `220px` width on desktop. Items in exact order:
 3. **Inventory** (`/inventory`) — Detailed hardware inventory & node actions.
 4. **PXE** (`/pxe`) — PXE health, counters, and Router DHCP Settings card.
 5. **Clustering** (`/clustering`) — Displays muted `WIP` pill.
+- *(v2 Roadmap)*: **Time** (`/time`) — Dedicated cluster time management view showing the cluster time source of truth, per-node clock skew, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (see [DESIGN_SPEC.md §9.8](./DESIGN_SPEC.md#98-time-management--cluster-clock-sync)).
 - **Footer Indicator**: Live SSE stream status (`SSE: Live` green dot, or `Reconnecting...` amber dot with auto-backoff).
 
 ---

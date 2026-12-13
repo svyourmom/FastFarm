@@ -54,6 +54,7 @@ FastFarm follows a **Modular Monolith (Ports & Adapters)** architecture with an 
 - **Image Import & Export**: QCOW2/raw disk image ingest and portable `.tar.zst` bundles.
 - **Node `warning` Diagnostics Mode**: Flag any node in Node Inventory to force a dedicated diagnostics OS on next boot.
 - **Cross-Image Key Broker & Multi-User Auth**: Stateless secret/key delivery across images and optional RBAC/OIDC.
+- **Time Management & Clock Sync**: Dedicated **Time** page surfacing the cluster's time source of truth and per-node clock skew, leaving node clocks/configs untouched by default with an opt-in menu control to sync BIOS/UEFI RTCs ahead of Kubernetes clustering.
 
 ## Contributing
 
