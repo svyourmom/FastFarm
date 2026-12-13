@@ -1,0 +1,238 @@
+package pxe
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/svyourmom/fastfarm/internal/core"
+)
+
+// fakeTFTP is a TFTPListener fake for health aggregation tests.
+type fakeTFTP struct {
+	state   core.ServiceState
+	addr    string
+	lastErr string
+	served  int64
+	errored int64
+	errs    []core.RecentError
+}
+
+func (f *fakeTFTP) State() core.ServiceState         { return f.state }
+func (f *fakeTFTP) Addr() string                     { return f.addr }
+func (f *fakeTFTP) LastError() string                { return f.lastErr }
+func (f *fakeTFTP) RequestsServed() int64            { return f.served }
+func (f *fakeTFTP) RequestsErrored() int64           { return f.errored }
+func (f *fakeTFTP) RecentErrors() []core.RecentError { return f.errs }
+
+// staging builds a directory tree for asset-readiness tests.
+func staging(t *testing.T) (bootloaders, discovery, defImage string) {
+	t.Helper()
+	base := t.TempDir()
+	bootloaders = filepath.Join(base, "bootloaders")
+	discovery = filepath.Join(base, "discovery")
+	defImage = filepath.Join(base, "images", "default")
+	for _, d := range []string{bootloaders, discovery, defImage} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bootloaders, discovery, defImage
+}
+
+func touch(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, p := range paths {
+		if err := os.WriteFile(p, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHealthFullAggregation(t *testing.T) {
+	bootloaders, discovery, defImage := staging(t)
+	touch(t,
+		filepath.Join(bootloaders, "undionly.kpxe"),
+		filepath.Join(bootloaders, "ipxe.efi"),
+		filepath.Join(discovery, "vmlinuz"),
+		filepath.Join(discovery, "initrd.img"),
+		filepath.Join(defImage, "vmlinuz"),
+		filepath.Join(defImage, "initrd.img"),
+		filepath.Join(defImage, "rootfs.squashfs"),
+	)
+
+	base := time.Date(2026, 12, 12, 10, 0, 0, 0, time.UTC)
+	tftp := &fakeTFTP{
+		state:   core.StateListening,
+		addr:    "0.0.0.0:69",
+		served:  5,
+		errored: 1,
+		errs: []core.RecentError{
+			{Time: base.Add(-time.Minute), Message: "tftp: file not found: old.bin"},
+		},
+	}
+
+	h := NewHealthProvider(HealthConfig{
+		Interface:       "enp3s0",
+		IPAddress:       "192.168.1.50",
+		TFTP:            tftp,
+		HTTP:            func() core.ServiceStatus { return core.ServiceStatus{State: core.StateReachable, Addr: "0.0.0.0:8080"} },
+		BootloaderDir:   bootloaders,
+		DiscoveryDir:    discovery,
+		DefaultImageDir: defImage,
+		Counters: func() core.PXECounters {
+			return core.PXECounters{IPXEScriptsServed: 3, Checkins: 1, ReadyCallbacks: 2}
+		},
+	})
+	h.now = func() time.Time { return base }
+	h.RecordError("http: boot script render failed for aa:bb:cc:dd:ee:ff")
+
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if hp.Interface != "enp3s0" || hp.IPAddress != "192.168.1.50" {
+		t.Errorf("interface/IP = %q/%q", hp.Interface, hp.IPAddress)
+	}
+	if hp.TFTP.State != core.StateListening || hp.TFTP.Addr != "0.0.0.0:69" {
+		t.Errorf("TFTP status = %+v", hp.TFTP)
+	}
+	if hp.HTTP.State != core.StateReachable || hp.HTTP.Addr != "0.0.0.0:8080" {
+		t.Errorf("HTTP status = %+v", hp.HTTP)
+	}
+	if hp.BootloadersBIOS != "ready" || hp.BootloadersUEFI != "ready" {
+		t.Errorf("bootloaders = %q/%q, want ready/ready", hp.BootloadersBIOS, hp.BootloadersUEFI)
+	}
+	if hp.DiscoveryOS != core.AssetReady {
+		t.Errorf("DiscoveryOS = %q, want ready", hp.DiscoveryOS)
+	}
+	if hp.DefaultImage != core.AssetReady {
+		t.Errorf("DefaultImage = %q, want ready", hp.DefaultImage)
+	}
+	wantCounters := core.PXECounters{TFTPRequests: 6, IPXEScriptsServed: 3, Checkins: 1, ReadyCallbacks: 2}
+	if hp.Counters != wantCounters {
+		t.Errorf("counters = %+v, want %+v", hp.Counters, wantCounters)
+	}
+	if hp.Option66 != "192.168.1.50" {
+		t.Errorf("Option66 = %q", hp.Option66)
+	}
+	if hp.Option67UEFI != "ipxe.efi" || hp.Option67BIOS != "undionly.kpxe" {
+		t.Errorf("Option67 = %q/%q", hp.Option67UEFI, hp.Option67BIOS)
+	}
+	// Recent errors: merged, newest first.
+	if len(hp.RecentErrors) != 2 {
+		t.Fatalf("RecentErrors = %+v, want 2 entries", hp.RecentErrors)
+	}
+	if hp.RecentErrors[0].Message != "http: boot script render failed for aa:bb:cc:dd:ee:ff" {
+		t.Errorf("newest error first: %+v", hp.RecentErrors)
+	}
+	if !hp.RecentErrors[0].Time.After(hp.RecentErrors[1].Time) {
+		t.Errorf("errors not sorted newest first: %+v", hp.RecentErrors)
+	}
+}
+
+func TestHealthMissingAndPreparingStates(t *testing.T) {
+	bootloaders, discovery, defImage := staging(t)
+	// Bootloaders: only BIOS staged.
+	touch(t, filepath.Join(bootloaders, "undionly.kpxe"))
+	// Discovery OS: missing entirely.
+	if err := os.RemoveAll(discovery); err != nil {
+		t.Fatal(err)
+	}
+	// Default image: dir exists, artifacts partial → preparing.
+	touch(t, filepath.Join(defImage, "vmlinuz"))
+
+	h := NewHealthProvider(HealthConfig{
+		BootloaderDir:   bootloaders,
+		DiscoveryDir:    discovery,
+		DefaultImageDir: defImage,
+	})
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hp.BootloadersBIOS != "ready" {
+		t.Errorf("BootloadersBIOS = %q, want ready", hp.BootloadersBIOS)
+	}
+	if hp.BootloadersUEFI != "missing" {
+		t.Errorf("BootloadersUEFI = %q, want missing", hp.BootloadersUEFI)
+	}
+	if hp.DiscoveryOS != core.AssetMissing {
+		t.Errorf("DiscoveryOS = %q, want missing", hp.DiscoveryOS)
+	}
+	if hp.DefaultImage != core.AssetPreparing {
+		t.Errorf("DefaultImage = %q, want preparing", hp.DefaultImage)
+	}
+	// Nil TFTP/HTTP degrade to stopped; counters zero; Option 66 empty.
+	if hp.TFTP.State != core.StateStopped || hp.HTTP.State != core.StateStopped {
+		t.Errorf("nil deps should report stopped: tftp=%+v http=%+v", hp.TFTP, hp.HTTP)
+	}
+	if hp.Counters != (core.PXECounters{}) {
+		t.Errorf("counters = %+v, want zero", hp.Counters)
+	}
+	if hp.Option66 != "" {
+		t.Errorf("Option66 = %q, want empty", hp.Option66)
+	}
+	if hp.RecentErrors == nil || len(hp.RecentErrors) != 0 {
+		t.Errorf("RecentErrors = %+v, want empty non-nil slice", hp.RecentErrors)
+	}
+}
+
+func TestHealthDefaultImageMissingDir(t *testing.T) {
+	base := t.TempDir()
+	h := NewHealthProvider(HealthConfig{DefaultImageDir: filepath.Join(base, "nope")})
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hp.DefaultImage != core.AssetMissing {
+		t.Errorf("DefaultImage = %q, want missing", hp.DefaultImage)
+	}
+}
+
+func TestHealthConflictSurfaced(t *testing.T) {
+	tftp := &fakeTFTP{
+		state:   core.StateConflict,
+		addr:    "",
+		lastErr: "listen udp :69: bind: address already in use (port conflict — another service holds UDP 69)",
+	}
+	h := NewHealthProvider(HealthConfig{TFTP: tftp})
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hp.TFTP.State != core.StateConflict {
+		t.Errorf("TFTP state = %q, want conflict", hp.TFTP.State)
+	}
+	if hp.TFTP.Error == "" {
+		t.Error("conflict detail missing from TFTP status")
+	}
+}
+
+func TestHealthRecentErrorsBounded(t *testing.T) {
+	h := NewHealthProvider(HealthConfig{})
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	h.now = func() time.Time { return base }
+	for i := 0; i < maxHealthErrors+10; i++ {
+		h.RecordError("err")
+	}
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(hp.RecentErrors) != maxHealthErrors {
+		t.Fatalf("RecentErrors len = %d, want %d", len(hp.RecentErrors), maxHealthErrors)
+	}
+}
+
+func TestHealthCanceledContext(t *testing.T) {
+	h := NewHealthProvider(HealthConfig{})
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := h.Health(ctx); err == nil {
+		t.Fatal("expected error for canceled context")
+	}
+}
