@@ -1,9 +1,11 @@
 /**
  * Typed fetch wrapper for the FastFarm management API (docs/UI_LAYOUT.md §5).
  *
- * Mirrors internal/core/dto.go exactly. In mock fixture mode (default during
- * Wave 1 — VITE_USE_MOCKS unset or "true") every call is served from
- * src/api/mocks.ts; set VITE_USE_MOCKS=false to talk to the real backend.
+ * Mirrors internal/core/dto.go exactly. Mock fixture mode is opt-in: set
+ * VITE_USE_MOCKS=true to serve every call from src/api/mocks.ts; otherwise
+ * all calls go to the real backend at /api/v1/*. Production builds pin the
+ * flag off via web/.env.production so the shipped bundle can never default
+ * to fixture data.
  */
 
 import { mockApi } from './mocks';
@@ -27,9 +29,9 @@ import type {
 
 const API_BASE = '/api/v1';
 
-/** Mock mode is ON unless explicitly disabled (Wave 1 default). */
+/** Mock mode is strictly opt-in (VITE_USE_MOCKS=true); unset means real backend. */
 const raw = import.meta.env.VITE_USE_MOCKS;
-export const USE_MOCKS = raw === undefined || raw === '' ? true : raw === 'true';
+export const USE_MOCKS = raw === 'true';
 
 /** Error carrying the HTTP status + ErrorResponse.message envelope. */
 export class ApiError extends Error {
