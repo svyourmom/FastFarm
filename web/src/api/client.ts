@@ -17,6 +17,7 @@ import type {
   GitRepoListResponse,
   ImageDTO,
   ImageLogsDTO,
+  LogsResponse,
   NodeListResponse,
   NodeDTO,
   PatchNodeRequest,
@@ -157,6 +158,18 @@ export async function updateSettings(req: UpdateSettingsRequest): Promise<Settin
   return USE_MOCKS
     ? mockApi.updateSettings(req)
     : request<SettingsDTO>('/settings', jsonPatch(req));
+}
+
+// --- Server logs ----------------------------------------------------------------
+
+/**
+ * GET /api/v1/logs?after=<seq>&limit=<n> — the server log tail (Logs page).
+ * after=0 (no cursor yet) returns the newest limit lines; after=N returns
+ * lines with Seq > N oldest-first (pass the previous response's next_seq
+ * back to tail without gaps). limit defaults server-side to 500, capped 5000.
+ */
+export async function listLogs(after: number, limit: number): Promise<LogsResponse> {
+  return USE_MOCKS ? mockApi.listLogs(after, limit) : request<LogsResponse>(`/logs?after=${after}&limit=${limit}`);
 }
 
 // --- Node-facing URL builders (not fetch wrappers — used for links) -------------
