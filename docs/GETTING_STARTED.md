@@ -24,6 +24,9 @@ services:
     container_name: fastfarm
     network_mode: host
     restart: unless-stopped
+    # Required: the built-in image builder (buildah) creates containers
+    # inside this one. FastFarm itself needs only NET_BIND_SERVICE (TFTP).
+    privileged: true
     cap_add:
       - NET_BIND_SERVICE
     volumes:

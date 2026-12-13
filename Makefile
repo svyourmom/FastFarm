@@ -42,7 +42,7 @@ docker:
 
 ## docker-run: run the local image with host networking for PXE testing
 docker-run:
-	docker run --rm -it --network host --cap-add NET_BIND_SERVICE \
+	docker run --rm -it --privileged --network host --cap-add NET_BIND_SERVICE \
 		-v ./data:/data fastfarm:dev
 
 ## clean: remove build outputs
