@@ -10,6 +10,7 @@ import (
 // statuses plus unknown strings, locking in the full MVP transition table:
 //
 //	discovering → booting → online ⇄ offline (+ booting → offline sweep)
+//	online → booting (fast re-boot, Wave 3.5 boot-chain)
 //	any MVP state → disabled (operator)
 //	disabled → discovering (operator re-enable)
 //	warning / unknown → always rejected (v2-reserved / invalid)
@@ -34,7 +35,7 @@ func TestCanTransitionMatrix(t *testing.T) {
 		},
 		StatusOnline: {
 			StatusDiscovering: false,
-			StatusBooting:     false, // strict: re-boots go via offline first
+			StatusBooting:     true, // fast re-boot: PXE again while online
 			StatusOnline:      false,
 			StatusOffline:     true,
 			StatusDisabled:    true,
@@ -109,12 +110,12 @@ func TestValidateTransition(t *testing.T) {
 		{name: "valid booting to online", from: StatusBooting, to: StatusOnline},
 		{name: "valid booting to offline", from: StatusBooting, to: StatusOffline},
 		{name: "valid online to offline", from: StatusOnline, to: StatusOffline},
+		{name: "valid online to booting (fast re-boot)", from: StatusOnline, to: StatusBooting},
 		{name: "valid offline to online", from: StatusOffline, to: StatusOnline},
 		{name: "valid offline to booting", from: StatusOffline, to: StatusBooting},
 		{name: "valid any to disabled", from: StatusOnline, to: StatusDisabled},
 		{name: "valid disabled re-enable", from: StatusDisabled, to: StatusDiscovering},
 
-		{name: "invalid online to booting", from: StatusOnline, to: StatusBooting, wantErr: ErrInvalidTransition},
 		{name: "invalid discovering to offline", from: StatusDiscovering, to: StatusOffline, wantErr: ErrInvalidTransition},
 		{name: "invalid disabled to online", from: StatusDisabled, to: StatusOnline, wantErr: ErrInvalidTransition},
 		{name: "no-op same state", from: StatusOnline, to: StatusOnline, wantErr: ErrInvalidTransition},
@@ -153,7 +154,7 @@ func TestNextStatuses(t *testing.T) {
 	}{
 		{StatusDiscovering, []NodeStatus{StatusBooting, StatusDisabled}},
 		{StatusBooting, []NodeStatus{StatusOnline, StatusOffline, StatusDisabled}},
-		{StatusOnline, []NodeStatus{StatusOffline, StatusDisabled}},
+		{StatusOnline, []NodeStatus{StatusBooting, StatusOffline, StatusDisabled}},
 		{StatusOffline, []NodeStatus{StatusBooting, StatusOnline, StatusDisabled}},
 		{StatusDisabled, []NodeStatus{StatusDiscovering}},
 		{StatusWarning, []NodeStatus{}}, // v2-reserved: nothing exposed

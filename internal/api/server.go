@@ -122,7 +122,10 @@ func NewServer(st core.Store, bus core.EventBus, opts ...Option) *Server {
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 
-	// Boot & discovery (node-facing; docs/DESIGN_SPEC.md §7).
+	// Boot & discovery (node-facing; docs/DESIGN_SPEC.md §7). The literal
+	// ssh_pubkey route wins over the /boot/{file...} catch-all (Go's mux
+	// prefers more specific patterns).
+	mux.HandleFunc("GET /boot/ssh_pubkey", s.handleSSHPubkey)
 	mux.HandleFunc("GET /boot/{file...}", s.handleIPXEScript)
 	mux.HandleFunc("POST /api/v1/checkin", s.handleCheckin)
 	mux.HandleFunc("POST /api/v1/nodes/{mac}/ready", s.handleReady)
