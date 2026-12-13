@@ -85,12 +85,34 @@ func run() error {
 		}()
 	}
 
+	// srv is assigned further down (the API options need the health
+	// provider, so the wiring is circular); the Counters closure below
+	// reads it. The assignment happens before httpSrv.Serve spawns any
+	// handler goroutine, and the closure still guards the nil window.
+	var srv *api.Server
+
 	health := pxe.NewHealthProvider(pxe.HealthConfig{
 		Interface: det.Interface,
 		IPAddress: det.IP,
 		TFTP:      tftp,
+		// Live probe (Wave 3.5): report the HTTP service reachable only
+		// once the port actually accepts connections, instead of
+		// claiming listening unconditionally. A failed dial reports
+		// listening plus the dial error so the PXE page shows why.
 		HTTP: func() core.ServiceStatus {
-			return core.ServiceStatus{State: core.StateListening, Addr: ":" + cfg.HTTPPort}
+			addr := net.JoinHostPort("127.0.0.1", cfg.HTTPPort)
+			conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
+			if err != nil {
+				return core.ServiceStatus{State: core.StateListening, Addr: ":" + cfg.HTTPPort, Error: err.Error()}
+			}
+			_ = conn.Close()
+			return core.ServiceStatus{State: core.StateReachable, Addr: ":" + cfg.HTTPPort}
+		},
+		Counters: func() core.PXECounters {
+			if srv == nil {
+				return core.PXECounters{}
+			}
+			return srv.Counters()
 		},
 		BootloaderDir:   cfg.BootloaderDir,
 		DiscoveryDir:    cfg.DiscoveryDir,
@@ -136,7 +158,7 @@ func run() error {
 		// Absolute asset URLs in checkin replies and iPXE scripts.
 		opts = append(opts, api.WithBaseURL(fmt.Sprintf("http://%s:%s", det.IP, cfg.HTTPPort)))
 	}
-	srv := api.NewServer(st, bus, opts...)
+	srv = api.NewServer(st, bus, opts...)
 
 	// Seed the SSH public key setting from FF_SSH_PUBKEY (the Web UI setting
 	// wins once set; docs/DESIGN_SPEC.md §8).
@@ -153,11 +175,16 @@ func run() error {
 
 	// Default starter image prep (Wave 3A): on first launch this builds the
 	// bundled Containerfile with buildah (can take a few minutes on a slow
-	// network). Failure is non-fatal — it is logged, the health payload
-	// reports the default image as missing/preparing, and startup continues.
-	if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
-		log.Printf("fastfarm: warning: default image: %v", err)
-	}
+	// network). Wave 3.5: the build runs in the background so it never
+	// blocks the HTTP/TFTP services from coming up — nodes can check in
+	// and boot while the default image is still preparing, and the health
+	// payload reports it as missing/preparing meanwhile. Failure is
+	// non-fatal: it is logged and startup continues.
+	go func() {
+		if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
+			log.Printf("fastfarm: warning: default image: %v", err)
+		}
+	}()
 
 	// Git sync poller + reconcile loop.
 	if err := git.Start(ctx); err != nil {

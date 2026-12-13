@@ -75,8 +75,8 @@ func TestNodeLifecycleSevenSteps(t *testing.T) {
 		if health.TFTP.State != core.StateListening || health.TFTP.Addr != h.tftpURL {
 			t.Errorf("tftp status = %+v, want listening at %s", health.TFTP, h.tftpURL)
 		}
-		if health.HTTP.State != core.StateListening {
-			t.Errorf("http state = %q, want listening", health.HTTP.State)
+		if health.HTTP.State != core.StateReachable {
+			t.Errorf("http state = %q, want reachable (live dial probe)", health.HTTP.State)
 		}
 		if health.BootloadersBIOS != string(core.AssetReady) || health.BootloadersUEFI != string(core.AssetReady) {
 			t.Errorf("bootloaders = %q/%q, want ready/ready", health.BootloadersBIOS, health.BootloadersUEFI)
