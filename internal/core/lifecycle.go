@@ -24,11 +24,12 @@ import (
 //   - Same-state transitions are not transitions (CanTransition returns
 //     false); callers should treat a requested no-op as a no-op success
 //     (e.g. re-arming last_seen_at on an already-online node).
-//   - online → booting is intentionally invalid: a node that PXE-boots again
-//     has normally already been swept to offline (90s heartbeat silence)
-//     first, and offline → booting covers the re-boot path. If the boot
-//     handler ever needs to interrupt an online node directly, that is a
-//     contract change to discuss, not something to assume here.
+//   - online → booting is legal (fast re-boot, Wave 3.5 boot-chain): a node
+//     that PXE-boots again while still online is interrupted directly
+//     instead of waiting for the 90s sweeper to mark it offline first; the
+//     sweeper-driven path (online → offline → booting) stays legal too.
+//     Boot handlers gate every move through CanTransition, so flipping this
+//     edge is what enables direct interruption.
 //   - discovering → offline is invalid: the sweeper only marks online/booting
 //     nodes (Store.MarkOfflineBefore), and a node that never checks in simply
 //     stays discovering.
@@ -89,8 +90,11 @@ func CanTransition(from, to NodeStatus) bool {
 		// sweeper) → offline.
 		return to == StatusOnline || to == StatusOffline
 	case StatusOnline:
-		// Heartbeat silence → offline (the ⇄ half of online ⇄ offline).
-		return to == StatusOffline
+		// Heartbeat silence → offline (the ⇄ half of online ⇄ offline);
+		// a fast re-boot (PXE again while still online) moves straight to
+		// booting — the boot handlers interrupt the node directly instead
+		// of waiting for the sweeper.
+		return to == StatusOffline || to == StatusBooting
 	case StatusOffline:
 		// Heartbeat resumes → online; node PXE-boots again → booting.
 		return to == StatusOnline || to == StatusBooting
