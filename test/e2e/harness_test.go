@@ -176,7 +176,15 @@ func newHarness(t *testing.T) *harness {
 		IPAddress: "127.0.0.1",
 		TFTP:      tftp,
 		HTTP: func() core.ServiceStatus {
-			return core.ServiceStatus{State: core.StateListening, Addr: ln.Addr().String()}
+			// Live dial probe mirroring main.go (Wave 3.5): the listener
+			// is bound before Serve, so a successful connect means the
+			// port really accepts connections.
+			conn, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+			if err != nil {
+				return core.ServiceStatus{State: core.StateListening, Addr: ln.Addr().String(), Error: err.Error()}
+			}
+			_ = conn.Close()
+			return core.ServiceStatus{State: core.StateReachable, Addr: ln.Addr().String()}
 		},
 		BootloaderDir:   bootloaderDir,
 		DiscoveryDir:    discoveryDir,
