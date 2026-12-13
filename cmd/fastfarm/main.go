@@ -87,11 +87,22 @@ func run() error {
 
 	// Real image builder (Track 2A): OCI/Containerfile → kernel+initrd
 	// extraction → zstd squashfs → atomic swap, with build-state recording
-	// and EventBuild publishing. The default starter image source ships
-	// inside the runtime image (Wave 3A); until then EnsureDefault reports
-	// ErrNoDefaultSource and startup continues without a default image.
+	// and EventBuild publishing.
+	//
+	// Default starter image (Wave 3A): the Containerfile + ready agent ship
+	// inside the runtime image at /opt/fastfarm/default-image/ (root
+	// Dockerfile; source in packaging/default-image/). EnsureDefault builds
+	// it with buildah on first launch. Running outside the container (dev
+	// builds) the path is absent, so the source stays unset and
+	// EnsureDefault reports ErrNoDefaultSource — the pre-Wave-3A behavior —
+	// and startup continues.
+	defaultImageSource := "/opt/fastfarm/default-image/Containerfile"
+	if _, err := os.Stat(defaultImageSource); err != nil {
+		defaultImageSource = ""
+	}
 	imgBuilder := builder.New(st,
 		builder.WithDataDir(cfg.ImageDir),
+		builder.WithDefaultSource(defaultImageSource),
 		builder.WithEventBus(bus),
 	)
 
@@ -128,9 +139,10 @@ func run() error {
 		}
 	}
 
-	// Default starter image prep. With no source configured yet (Wave 3A
-	// bundles the Containerfile/OCI ref into the runtime image) this logs
-	// ErrNoDefaultSource as a warning and startup continues.
+	// Default starter image prep (Wave 3A): on first launch this builds the
+	// bundled Containerfile with buildah (can take a few minutes on a slow
+	// network). Failure is non-fatal — it is logged, the health payload
+	// reports the default image as missing/preparing, and startup continues.
 	if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
 		log.Printf("fastfarm: warning: default image: %v", err)
 	}

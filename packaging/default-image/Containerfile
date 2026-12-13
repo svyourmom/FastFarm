@@ -1,0 +1,60 @@
+# packaging/default-image/Containerfile — FastFarm default starter image.
+#
+# This file is the source for the built-in `default` image
+# (docs/DESIGN_SPEC.md §4 "Default Starter Image", docs/GETTING_STARTED.md
+# §2). It is consumed at runtime by the image builder:
+# builder.EnsureDefault runs `buildah bud -f <this file> <this file's
+# directory>` (internal/builder/buildah.go), so the build context is exactly
+# the directory holding this Containerfile — the only other file allowed in
+# that context is fastfarm-ready.sh, which the runtime image ships at
+# /opt/fastfarm/default-image/ (COPYed from discovery/fastfarm-ready.sh by
+# the root Dockerfile) and cmd/fastfarm/main.go points the builder at via
+# builder.WithDefaultSource.
+#
+# What it produces (minimal Alpine live rootfs):
+#   - /boot/vmlinuz-lts + /boot/initramfs-<kver>: the kernel + initramfs the
+#     builder extracts into the netboot artifacts vmlinuz / initrd.img
+#     (internal/builder/pack.go globs /boot/vmlinuz* and /boot/initrd*/
+#     initramfs*; both names below match).
+#   - openssh-server with host keys generated at build time (the netboot
+#     rootfs is read-only squashfs, so keys cannot be created on first boot).
+#   - the fastfarm-ready agent at /usr/local/bin/fastfarm-ready: it reads
+#     FF_SERVER/FF_MAC/FF_IMAGE/... from the environment or kernel cmdline
+#     and POSTs /api/v1/nodes/<mac>/ready once the node is up.
+#
+# SCOPE NOTE (MVP): the iPXE script passes `rootfs=<url>` to the image's
+# initramfs boot hook (internal/pxe/ipxe.go) so a netbooted node can fetch
+# and mount rootfs.squashfs over HTTP. That standard boot hook does not
+# exist yet; until it lands, this image's initramfs is a stock mkinitfs one
+# (usable for local/disk boots, not for rootfs=-based netboot). Wiring the
+# hook is tracked beyond Wave 3A.
+
+FROM alpine:3.20
+
+RUN apk add --no-cache \
+        ca-certificates \
+        linux-lts \
+        mkinitfs \
+        openssh-server
+
+# Generate SSH host keys at build time: ssh-keygen -A populates
+# /etc/ssh/ssh_host_*_key so the first boot needs no writable /etc.
+RUN ssh-keygen -A
+
+# Build the initramfs the builder will extract. virtio is included for the
+# QEMU/KVM smoke-test VMs documented in the repo; broadening the driver set
+# for arbitrary physical hardware is a later concern (the initramfs feature
+# list is the knob). mkinitfs writes /boot/initramfs-<kver>, matching the
+# builder's initrd globs.
+RUN set -eux; \
+    echo 'features="base virtio"' > /etc/mkinitfs/mkinitfs.conf; \
+    kv=""; \
+    for d in /lib/modules/*; do kv="$(basename "$d")"; done; \
+    test -n "$kv"; \
+    mkinitfs -o "/boot/initramfs-$kv" "$kv"; \
+    ls -l /boot
+
+# The ready agent (same script the Discovery OS runs; see its header for the
+# env/kernel-args contract). Staged into this directory by the runtime image.
+COPY fastfarm-ready.sh /usr/local/bin/fastfarm-ready
+RUN chmod +x /usr/local/bin/fastfarm-ready
