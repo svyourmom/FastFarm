@@ -437,11 +437,20 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleSPA serves the embedded Web UI, falling back to index.html for
-// unknown non-API paths (client-side routing). Unmatched API/boot/asset
-// paths answer the JSON error envelope instead of the SPA shell.
+// unknown non-API paths (client-side routing). Unmatched API/boot paths and
+// unknown assets/* paths answer the JSON error envelope instead of the SPA
+// shell.
+//
+// The assets/* prefix needs care: the Vite build emits the SPA's own JS/CSS
+// under /assets/ (single-segment paths like /assets/index-<hash>.js), and
+// those MUST be served from the embedded bundle — the dedicated
+// GET /assets/{image_id}/{file} route only matches two-segment image-asset
+// paths, so single-segment UI asset requests land here. Only assets/* paths
+// that are absent from the bundle (e.g. a malformed image-asset URL) get the
+// JSON error envelope.
 func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	clean := strings.TrimPrefix(r.URL.Path, "/")
-	if strings.HasPrefix(clean, "api/") || strings.HasPrefix(clean, "boot/") || strings.HasPrefix(clean, "assets/") {
+	if strings.HasPrefix(clean, "api/") || strings.HasPrefix(clean, "boot/") {
 		writeError(w, http.StatusNotFound, "not found")
 		return
 	}
@@ -456,11 +465,11 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 	if f, err := s.webFS.Open(target); err == nil {
 		st, err := f.Stat()
 		_ = f.Close()
-		if err == nil && !st.IsDir() {
-			http.ServeFileFS(w, r, s.webFS, target)
-			return
-		}
 		if err == nil {
+			if !st.IsDir() {
+				http.ServeFileFS(w, r, s.webFS, target)
+				return
+			}
 			idx := target + "/index.html"
 			if f2, err := s.webFS.Open(idx); err == nil {
 				_ = f2.Close()
@@ -468,6 +477,11 @@ func (s *Server) handleSPA(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	// Unknown assets/* path → JSON error envelope, never the SPA shell.
+	if strings.HasPrefix(clean, "assets/") {
+		writeError(w, http.StatusNotFound, "not found")
+		return
 	}
 	// SPA fallback: unknown client-side route → index.html shell.
 	if f, err := s.webFS.Open("index.html"); err == nil {
