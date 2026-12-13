@@ -195,3 +195,15 @@ type ImageBuilder interface {
 type PXEHealthProvider interface {
 	Health(ctx context.Context) (*PXEHealth, error)
 }
+
+// LogRing is the bounded in-memory log buffer port (internal/logring)
+// backing GET /api/v1/logs and the Web UI Logs page (docs/PLANS/logs-page.md).
+type LogRing interface {
+	// After returns the poll-tail log window: after == 0 yields the newest
+	// limit lines; after > 0 yields lines with Seq > after (oldest first,
+	// capped at the oldest limit so successive polls continue without gaps).
+	// It also returns the Seq of the last returned line (the cursor to pass
+	// as after on the next poll) and the total number of lines the ring has
+	// evicted since process start. limit <= 0 yields an empty window.
+	After(after uint64, limit int) (lines []LogLine, nextSeq uint64, evicted uint64)
+}

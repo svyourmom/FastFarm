@@ -3,6 +3,7 @@ package builder
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -235,6 +236,44 @@ func assertDefaultArtifacts(t *testing.T, img *core.Image) {
 		}
 		if fi.Size() == 0 {
 			t.Errorf("%s is empty", p)
+		}
+	}
+}
+
+// TestEnsureDefaultTeesToServerLog covers docs/PLANS/logs-page.md Track B:
+// every EnsureDefault buildLog line (command lines plus the failing tool's
+// combined output) is teed to the server logger, so a failed default-image
+// build — e.g. buildah exit 125 — is diagnosable from docker logs / the
+// Logs page instead of dying with the error.
+func TestEnsureDefaultTeesToServerLog(t *testing.T) {
+	// The Containerfile branch needs an existing source file.
+	cf := filepath.Join(t.TempDir(), "Containerfile")
+	if err := os.WriteFile(cf, []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	logBuf := captureLog(t)
+	cause := errors.New("exit status 125")
+	runner := &fakeRunner{fn: func(_ context.Context, name string, args []string) ([]byte, error) {
+		if name == "buildah" && len(args) > 0 && args[0] == "bud" {
+			return []byte("STEP 1/1: COMMIT\nerror: exit status 125\n"), cause
+		}
+		return nil, fmt.Errorf("fakeRunner: unexpected %s %v", name, args)
+	}}
+	b := newTestBuilder(t, &fakeStore{}, runner, WithDefaultSource(cf))
+
+	if _, err := b.EnsureDefault(context.Background()); !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want the wrapped exit-125 cause", err)
+	}
+
+	got := logBuf.String()
+	for _, want := range []string{
+		"default-image: $ buildah bud",
+		"default-image:   STEP 1/1: COMMIT",
+		"default-image:   error: exit status 125",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("server log missing %q:\n%s", want, got)
 		}
 	}
 }

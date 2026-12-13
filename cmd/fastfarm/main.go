@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -18,6 +19,7 @@ import (
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/events"
 	"github.com/svyourmom/fastfarm/internal/gitsync"
+	"github.com/svyourmom/fastfarm/internal/logring"
 	"github.com/svyourmom/fastfarm/internal/pxe"
 	"github.com/svyourmom/fastfarm/internal/store"
 	"github.com/svyourmom/fastfarm/web"
@@ -34,6 +36,14 @@ func main() {
 }
 
 func run() error {
+	// Server log capture (docs/PLANS/logs-page.md Track A): tee the stdlib
+	// logger into a bounded in-memory ring (served by GET /api/v1/logs and
+	// tailed by the Logs page) alongside stderr. Tee'd before anything else
+	// logs so startup warnings are captured too; docker logs / stderr output
+	// is unchanged.
+	logRing := logring.New()
+	log.SetOutput(io.MultiWriter(os.Stderr, logRing))
+
 	cfg := LoadConfig(nil)
 	if !validPort(cfg.HTTPPort) {
 		return fmt.Errorf("invalid FF_HTTP_PORT %q", cfg.HTTPPort)
@@ -149,6 +159,7 @@ func run() error {
 	opts := []api.Option{
 		api.WithBuilder(imgBuilder),
 		api.WithHealth(health),
+		api.WithLogRing(logRing),
 		api.WithWebFS(web.FS()),
 		api.WithImageDir(cfg.ImageDir),
 		api.WithDiscoveryDir(cfg.DiscoveryDir),
@@ -179,10 +190,14 @@ func run() error {
 	// blocks the HTTP/TFTP services from coming up — nodes can check in
 	// and boot while the default image is still preparing, and the health
 	// payload reports it as missing/preparing meanwhile. Failure is
-	// non-fatal: it is logged and startup continues.
+	// non-fatal: it is logged and startup continues. The failure is also
+	// recorded on the health provider so the reason shows up in the PXE
+	// page's "Recent errors" ring, not just in the logs (docs/PLANS/logs-page.md
+	// Track B).
 	go func() {
 		if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
 			log.Printf("fastfarm: warning: default image: %v", err)
+			health.RecordError(fmt.Sprintf("default-image: %v", err))
 		}
 	}()
 

@@ -26,6 +26,7 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -51,6 +52,7 @@ type Server struct {
 	builder core.ImageBuilder
 	health  core.PXEHealthProvider
 	gitSync GitSyncer
+	logRing core.LogRing
 
 	webFS        fs.FS  // embedded SPA (nil → static serving disabled)
 	baseURL      string // fixed base for absolute asset URLs ("" → derive from request Host)
@@ -76,6 +78,10 @@ func WithBuilder(b core.ImageBuilder) Option { return func(s *Server) { s.builde
 
 // WithHealth wires the PXE health provider backing GET /api/v1/pxe/health.
 func WithHealth(h core.PXEHealthProvider) Option { return func(s *Server) { s.health = h } }
+
+// WithLogRing wires the server log ring (internal/logring) backing
+// GET /api/v1/logs. Without it the endpoint answers 501.
+func WithLogRing(lr core.LogRing) Option { return func(s *Server) { s.logRing = lr } }
 
 // WithGitSync wires the Git sync service backing POST /api/v1/git/sync.
 func WithGitSync(g GitSyncer) Option { return func(s *Server) { s.gitSync = g } }
@@ -134,6 +140,7 @@ func (s *Server) Handler() http.Handler {
 	// Management API (Web UI / CLI-facing).
 	mux.HandleFunc("GET /api/v1/pxe/health", s.handlePXEHealth)
 	mux.HandleFunc("GET /api/v1/events", s.handleEvents)
+	mux.HandleFunc("GET /api/v1/logs", s.handleLogs)
 	mux.HandleFunc("GET /api/v1/nodes", s.handleListNodes)
 	mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	mux.HandleFunc("PATCH /api/v1/nodes/{id}", s.handlePatchNode)
@@ -324,6 +331,46 @@ func (s *Server) handlePXEHealth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, h)
+}
+
+// Default and maximum page sizes for GET /api/v1/logs (docs/PLANS/logs-page.md
+// Track C): limit defaults to logsDefaultLimit and is capped at logsMaxLimit.
+const (
+	logsDefaultLimit = 500
+	logsMaxLimit     = 5000
+)
+
+// handleLogs answers GET /api/v1/logs?after=<seq>&limit=<n> — the server
+// log tail for the Logs page. Omitted (or zero) after returns the newest
+// limit lines; after=N returns lines with Seq > N (the poll-tail cursor:
+// pass the previous response's next_seq back). limit defaults to 500 and
+// is capped at 5000; malformed values answer 400.
+func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
+	if s.logRing == nil {
+		writeError(w, http.StatusNotImplemented, "log ring not wired")
+		return
+	}
+	q := r.URL.Query()
+	var after uint64
+	if raw := q.Get("after"); raw != "" {
+		v, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid after parameter: %q", raw)
+			return
+		}
+		after = v
+	}
+	limit := logsDefaultLimit
+	if raw := q.Get("limit"); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v <= 0 {
+			writeError(w, http.StatusBadRequest, "invalid limit parameter: %q", raw)
+			return
+		}
+		limit = min(v, logsMaxLimit)
+	}
+	lines, nextSeq, evicted := s.logRing.After(after, limit)
+	writeJSON(w, http.StatusOK, core.LogsResponse{Lines: lines, NextSeq: nextSeq, Evicted: evicted})
 }
 
 // handleGetSettings answers GET /api/v1/settings.

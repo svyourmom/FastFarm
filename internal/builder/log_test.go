@@ -94,3 +94,63 @@ func (s *stubRunner) Run(context.Context, string, ...string) error { return s.er
 func (s *stubRunner) Output(context.Context, string, ...string) ([]byte, error) {
 	return s.out, s.err
 }
+
+// --- Server-log tee policy (docs/PLANS/logs-page.md Track B) ------------------------
+
+func TestRunLoggedServerTeeSuccess(t *testing.T) {
+	// Success: the tee gets only the command line — successful multi-minute
+	// build progress must not flood the server log.
+	r := &stubRunner{out: []byte("progress line\n")}
+	lg := newBuildLog(nil)
+	var teed []string
+	lg.tee = func(line string) { teed = append(teed, line) }
+
+	if _, err := runLogged(context.Background(), r, "mksquashfs", []string{"a", "b"}, lg); err != nil {
+		t.Fatalf("runLogged: %v", err)
+	}
+	if len(teed) != 1 || teed[0] != "$ mksquashfs a b" {
+		t.Errorf("tee = %v, want only the cmd line", teed)
+	}
+	// The build monitor / accumulator still sees everything.
+	if !strings.Contains(lg.text(), "  progress line") {
+		t.Errorf("log = %q", lg.text())
+	}
+}
+
+func TestRunLoggedServerTeeFailureReplaysOutput(t *testing.T) {
+	// Failure: the tee gets the cmd line followed by the full captured
+	// output (the tool's actual stderr) — the exit-125 diagnosability fix.
+	cause := errors.New("exit status 125")
+	r := &stubRunner{out: []byte("STEP 1/1: COMMIT\nerror: exit status 125\n"), err: cause}
+	lg := newBuildLog(nil)
+	var teed []string
+	lg.tee = func(line string) { teed = append(teed, line) }
+
+	if _, err := runLogged(context.Background(), r, "buildah", []string{"bud", "-t", "x"}, lg); !errors.Is(err, cause) {
+		t.Fatalf("err = %v, want the cause", err)
+	}
+	want := []string{"$ buildah bud -t x", "  STEP 1/1: COMMIT", "  error: exit status 125"}
+	if len(teed) != len(want) {
+		t.Fatalf("tee = %v, want %v", teed, want)
+	}
+	for i := range want {
+		if teed[i] != want[i] {
+			t.Errorf("tee[%d] = %q, want %q", i, teed[i], want[i])
+		}
+	}
+}
+
+func TestRunLoggedServerTeeFailureNoOutput(t *testing.T) {
+	// Failure without output: the tee gets only the cmd line.
+	r := &stubRunner{err: errors.New("exit status 125")}
+	lg := newBuildLog(nil)
+	var teed []string
+	lg.tee = func(line string) { teed = append(teed, line) }
+
+	if _, err := runLogged(context.Background(), r, "buildah", []string{"from", "tag"}, lg); err == nil {
+		t.Fatal("runLogged: want error")
+	}
+	if len(teed) != 1 || teed[0] != "$ buildah from tag" {
+		t.Errorf("tee = %v, want only the cmd line", teed)
+	}
+}
