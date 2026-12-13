@@ -9,9 +9,9 @@
 # Dockerfile — delimited by the BEGIN/END marker comments around it — and
 # compares it, line for line, against the frozen recipe. The only tolerated
 # difference is the COPY source prefix: the frozen recipe builds with
-# discovery/ as its context (`COPY init scan.sh fastfarm-ready.sh ...`),
-# while the root Dockerfile builds from the repo root, so its COPY carries
-# the `discovery/` prefix.
+# discovery/ as its context (`COPY init scan.sh fastfarm-ready.sh
+# default.script ...`), while the root Dockerfile builds from the repo root,
+# so its COPY carries the `discovery/` prefix.
 #
 # If discovery/Dockerfile.discovery ever changes, this check fails and a
 # human must reconcile the root Dockerfile — that is the point of the
@@ -39,8 +39,9 @@ fail() {
 [ -f "$FROZEN_RECIPE" ] || fail "$FROZEN_RECIPE not found"
 
 # The frozen recipe must keep shipping the scripts the initramfs is built
-# from; the root Dockerfile COPYs the same three files.
-for f in discovery/init discovery/scan.sh discovery/fastfarm-ready.sh; do
+# from; the root Dockerfile COPYs the same four files.
+for f in discovery/init discovery/scan.sh discovery/fastfarm-ready.sh \
+    discovery/default.script; do
     [ -f "$f" ] || fail "required discovery script missing: $f"
 done
 
@@ -78,7 +79,7 @@ trap 'rm -f "$tmp_frozen" "$tmp_root" "$tmp_diff"' EXIT
 # incidental spacing around the markers cannot mask or fake drift.
 frozen_body | grep -v '^[[:space:]]*$' >"$tmp_frozen"
 root_body \
-    | sed 's|^COPY discovery/init discovery/scan\.sh discovery/fastfarm-ready\.sh /discovery/$|COPY init scan.sh fastfarm-ready.sh /discovery/|' \
+    | sed 's|^COPY discovery/init discovery/scan\.sh discovery/fastfarm-ready\.sh discovery/default\.script /discovery/$|COPY init scan.sh fastfarm-ready.sh default.script /discovery/|' \
     | grep -v '^[[:space:]]*$' >"$tmp_root"
 
 if [ ! -s "$tmp_frozen" ]; then
