@@ -23,6 +23,14 @@ const maxLogBytes = 512 * 1024
 type buildLog struct {
 	onLog func(line string)
 
+	// tee is the server-log sink (docs/PLANS/logs-page.md Track B): it
+	// receives command lines always and full subprocess output only when
+	// the command failed, so a successful multi-minute build does not flood
+	// the server log while a failure stays diagnosable. Nil disables it
+	// (EnsureDefault tees every line through its onLog callback instead).
+	// Set once at construction; read-only afterwards like onLog.
+	tee func(line string)
+
 	mu    sync.Mutex
 	lines []string
 	size  int
@@ -62,12 +70,28 @@ func (l *buildLog) text() string {
 // logging: it records the exact command line, runs name+args through the
 // CommandRunner, and appends the combined output (which is still returned
 // on failure so callers can log it before handling the error).
+//
+// Server-log tee policy (docs/PLANS/logs-page.md Track B): when lg.tee is
+// set, the "$ cmd" line goes to it always and the full captured output is
+// replayed to it only when the command failed — successful build progress
+// stays out of the server log, failures remain diagnosable.
 func runLogged(ctx context.Context, r CommandRunner, name string, args []string, lg *buildLog) ([]byte, error) {
-	lg.line("$ %s %s", name, strings.Join(args, " "))
+	cmdLine := fmt.Sprintf("$ %s %s", name, strings.Join(args, " "))
+	lg.line(cmdLine)
+	if lg.tee != nil {
+		lg.tee(cmdLine)
+	}
 	out, err := r.Output(ctx, name, args...)
+	var outLines []string
 	if len(out) > 0 {
 		for _, l := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
 			lg.line("  %s", l)
+			outLines = append(outLines, "  "+l)
+		}
+	}
+	if err != nil && lg.tee != nil {
+		for _, l := range outLines {
+			lg.tee(l)
 		}
 	}
 	return out, err

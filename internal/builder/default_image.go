@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -69,7 +70,13 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 		return nil, ErrNoDefaultSource
 	}
 
-	lg := newBuildLog(nil)
+	// Tee every buildLog line to the server logger (docs/PLANS/logs-page.md
+	// Track B): buildah/skopeo/mksquashfs command lines and their combined
+	// output flow into docker logs and — via the stdlib-log ring tee'd in
+	// cmd/fastfarm — onto the Logs page, so a failed default-image build
+	// (e.g. buildah exit 125) shows the tool's actual output instead of
+	// dying with the error.
+	lg := newBuildLog(func(line string) { log.Printf("default-image: %s", line) })
 	staging, err := newStagingDir(b.dataDir, DefaultImageID)
 	if err != nil {
 		return nil, err

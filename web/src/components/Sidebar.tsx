@@ -9,7 +9,7 @@ import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { listNodes } from '../api/client';
 import { useQuery } from '../hooks/useQuery';
-import { IconCpu, IconGit, IconLayers, IconMenu, IconNetwork, IconServer, IconX } from './Icons';
+import { IconCpu, IconGit, IconLayers, IconMenu, IconNetwork, IconServer, IconTerminal, IconX } from './Icons';
 
 interface NavItem {
   to: string;
@@ -25,6 +25,7 @@ const NAV: NavItem[] = [
   { to: '/inventory', label: 'Inventory', icon: IconCpu },
   { to: '/pxe', label: 'PXE Boot', icon: IconNetwork },
   { to: '/clustering', label: 'Clustering', icon: IconGit, wip: true },
+  { to: '/logs', label: 'Logs', icon: IconTerminal },
 ];
 
 function NavItems({ onNavigate }: { onNavigate?: () => void }) {

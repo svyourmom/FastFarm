@@ -285,6 +285,26 @@ type UpdateSettingsRequest struct {
 	SSHPubkey *string `json:"ssh_pubkey,omitempty"`
 }
 
+// --- Logs ----------------------------------------------------------------------------------
+
+// LogLine is one captured server log line (GET /api/v1/logs,
+// docs/PLANS/logs-page.md). Seq is the monotonic insert-order counter used
+// as the poll-tail cursor; Time is when the line entered the ring.
+type LogLine struct {
+	Seq  uint64    `json:"seq"`
+	Time time.Time `json:"time"`
+	Text string    `json:"text"`
+}
+
+// LogsResponse is the GET /api/v1/logs payload: the requested window of
+// lines, the cursor for the next poll (pass it back as ?after=), and the
+// number of lines evicted from the ring since process start.
+type LogsResponse struct {
+	Lines   []LogLine `json:"lines"`
+	NextSeq uint64    `json:"next_seq"`
+	Evicted uint64    `json:"evicted"`
+}
+
 // --- Shared -------------------------------------------------------------------------------
 
 // ErrorResponse is the standard error envelope for all API failures.
