@@ -18,17 +18,20 @@ the Go binary (`web/embed.go` → `//go:embed all:dist`) and specified in
 
 `make ui-build` (repo root) runs `npm ci && npm run build` for the Docker/Go build.
 
-## Mock fixture mode (Wave 1)
+## Mock fixture mode (opt-in)
 
-`internal/api` does not exist yet (Wave 2C), so the SPA runs against
-`src/api/mocks.ts` by default: an in-memory store with fixtures exercising
-every UI state (all 5 node statuses, all 4 build statuses, live SSE-simulated
-event feed, selection preview with changed/unchanged rows). Mutations
+The SPA talks to the real Go backend (`/api/v1/*`; the vite dev proxy
+forwards to localhost:8080) unless mock fixture mode is explicitly enabled.
+Fixtures live in `src/api/mocks.ts`: an in-memory store exercising every UI
+state (all 5 node statuses, all 4 build statuses, live SSE-simulated event
+feed, selection preview with changed/unchanged rows). Mutations
 (PATCH/POST/DELETE) mutate the in-memory store for the session.
 
-- Mock mode is ON when `VITE_USE_MOCKS` is unset or `"true"`.
-- Real-backend mode: set `VITE_USE_MOCKS=false` (see `.env.example`) and run
-  against the Go server on :8080 (dev proxy handles it).
+- Mock mode is OFF by default. Enable it for dev with `VITE_USE_MOCKS=true`
+  (e.g. in `.env.local`; see `.env.example`).
+- Production builds always pin it off: `.env.production` sets
+  `VITE_USE_MOCKS=false`, and the Dockerfile / `make ui-build` pass it
+  explicitly, so the shipped bundle can never default to mock data.
 - Extra mock scenario: append `?ff_mock=conflict` to the URL to render the
   UDP/69 port-conflict state (red pulsing badge on the health bar, amber
   warning box on the PXE page).
