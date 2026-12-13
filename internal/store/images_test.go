@@ -200,6 +200,50 @@ func TestUpdateImagePatchAndTags(t *testing.T) {
 	}
 }
 
+func TestUpdateImageGitFields(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	img := mustCreateImage(t, s, core.Image{
+		Name:      "git-tracked",
+		Source:    core.SourceGit,
+		GitPath:   "images/old",
+		GitCommit: "aaa111",
+	})
+
+	// A patch without git fields leaves the stored values untouched.
+	prio := 5
+	u, err := s.UpdateImage(ctx, img.ID, core.ImagePatch{Priority: &prio})
+	if err != nil {
+		t.Fatalf("UpdateImage(priority): %v", err)
+	}
+	if u.GitPath != "images/old" || u.GitCommit != "aaa111" {
+		t.Errorf("git fields clobbered by unrelated patch: %q/%q", u.GitPath, u.GitCommit)
+	}
+
+	// The update path can carry a new commit and directory (gitsync writes
+	// both on every sync so the row never lags behind the repo).
+	commit, path := "bbb222", "images/new"
+	u, err = s.UpdateImage(ctx, img.ID, core.ImagePatch{GitCommit: &commit, GitPath: &path})
+	if err != nil {
+		t.Fatalf("UpdateImage(git): %v", err)
+	}
+	if u.GitCommit != "bbb222" || u.GitPath != "images/new" {
+		t.Errorf("git fields = %q/%q, want bbb222/images/new", u.GitCommit, u.GitPath)
+	}
+
+	// Pointers to "" explicitly clear the columns (NULL on read-back, the
+	// nullString convention used across the store).
+	empty := ""
+	u, err = s.UpdateImage(ctx, img.ID, core.ImagePatch{GitCommit: &empty, GitPath: &empty})
+	if err != nil {
+		t.Fatalf("UpdateImage(clear git): %v", err)
+	}
+	if u.GitCommit != "" || u.GitPath != "" {
+		t.Errorf("git fields = %q/%q, want cleared", u.GitCommit, u.GitPath)
+	}
+}
+
 func TestDeleteImageCascadesAndClearsNodeRefs(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

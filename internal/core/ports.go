@@ -124,6 +124,12 @@ type ImagePatch struct {
 	IsDiagnostics     *bool
 	Enabled           *bool
 
+	// GitCommit/GitPath track where a git-sourced definition lives and which
+	// commit it was synced from; gitsync writes both on every update so the
+	// row never lags behind the repo.
+	GitCommit *string
+	GitPath   *string
+
 	// Tags, when non-nil, replaces the full image tag set.
 	Tags []ImageTag
 }
