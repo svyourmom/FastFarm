@@ -34,14 +34,17 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	if len(clientRoutes) != 18 {
-		t.Fatalf("parsed %d client request() routes, want 18 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-14 (custom-images e2e): client +1 for
+	// deleteGitRepo (DELETE /api/v1/git/repos/{id}); server +1 for the
+	// matching handleDeleteGitRepo route.
+	if len(clientRoutes) != 19 {
+		t.Fatalf("parsed %d client request() routes, want 19 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 25 {
-		t.Fatalf("parsed %d server routes, want 25 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 26 {
+		t.Fatalf("parsed %d server routes, want 26 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
