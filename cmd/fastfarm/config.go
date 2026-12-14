@@ -29,6 +29,7 @@ type Config struct {
 	DBPath        string // <data>/db/fastfarm.db
 	DiscoveryDir  string // <data>/discovery
 	ImageDir      string // <data>/images
+	SourcesDir    string // <data>/sources
 	BootloaderDir string // <data>/bootloaders
 	GitWorkDir    string // <data>/gitsync
 	OCICacheDir   string // <data>/cache/oci
@@ -62,6 +63,7 @@ func LoadConfig(getenv func(string) string) Config {
 	cfg.DBPath = filepath.Join(cfg.DataDir, "db", "fastfarm.db")
 	cfg.DiscoveryDir = filepath.Join(cfg.DataDir, "discovery")
 	cfg.ImageDir = filepath.Join(cfg.DataDir, "images")
+	cfg.SourcesDir = filepath.Join(cfg.DataDir, "sources")
 	cfg.BootloaderDir = filepath.Join(cfg.DataDir, "bootloaders")
 	cfg.GitWorkDir = filepath.Join(cfg.DataDir, "gitsync")
 	cfg.OCICacheDir = filepath.Join(cfg.DataDir, "cache", "oci")
@@ -75,6 +77,7 @@ func (c Config) ensureDirs() error {
 		filepath.Dir(c.DBPath),
 		c.DiscoveryDir,
 		c.ImageDir,
+		c.SourcesDir,
 		c.BootloaderDir,
 		c.GitWorkDir,
 		c.OCICacheDir,

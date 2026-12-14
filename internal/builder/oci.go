@@ -51,6 +51,10 @@ func (b *Builder) acquireOCI(ctx context.Context, img core.Image, stagingDir, ro
 	if a, ok := ociArch(img.Arch); ok {
 		args = append(args, "--override-arch", a)
 	}
+	// --dest-decompress stores the OCI layout with uncompressed layers:
+	// the stdlib-only extractor has no zstd decoder, and many published
+	// images ship zstd-compressed layers (docs/DESIGN_SPEC.md §4).
+	args = append(args, "--dest-decompress")
 	args = append(args, ref, "oci:"+ociDir)
 	if _, err := runLogged(ctx, b.runner, "skopeo", args, lg); err != nil {
 		return "", fmt.Errorf("builder: pull %s: %w", ref, err)

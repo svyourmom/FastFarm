@@ -46,6 +46,7 @@ func newTestServer(t *testing.T, st core.Store, bus core.EventBus, opts ...Optio
 	t.Helper()
 	srv := NewServer(st, bus, opts...)
 	srv.imageDir = t.TempDir()
+	srv.sourcesDir = t.TempDir()
 	srv.discoveryDir = t.TempDir()
 	srv.sseHeartbeat = 20 * time.Millisecond
 	return srv
@@ -270,6 +271,7 @@ type fakeBuilder struct {
 	buildFn func(ctx context.Context, img core.Image, onLog func(line string)) error
 	entered chan struct{} // signalled when Build starts (nil = don't signal)
 	release chan struct{} // Build waits on this before returning (nil = don't wait)
+	builds  int           // number of Build invocations
 	ensureN int
 	ensureF func(ctx context.Context) (*core.Image, error)
 }
@@ -277,6 +279,9 @@ type fakeBuilder struct {
 var _ core.ImageBuilder = (*fakeBuilder)(nil)
 
 func (b *fakeBuilder) Build(ctx context.Context, img core.Image, onLog func(line string)) error {
+	b.mu.Lock()
+	b.builds++
+	b.mu.Unlock()
 	if b.entered != nil {
 		select {
 		case b.entered <- struct{}{}:
@@ -308,6 +313,13 @@ func (b *fakeBuilder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 		return fn(ctx)
 	}
 	return nil, nil
+}
+
+// buildCount reports how many Build invocations the fake has seen.
+func (b *fakeBuilder) buildCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.builds
 }
 
 // fakeGitSyncer records Sync calls (*gitsync.Service satisfies the same

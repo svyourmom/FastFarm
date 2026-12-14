@@ -57,6 +57,7 @@ type Server struct {
 	webFS        fs.FS  // embedded SPA (nil → static serving disabled)
 	baseURL      string // fixed base for absolute asset URLs ("" → derive from request Host)
 	imageDir     string // /data/images fallback for images without stored artifact paths
+	sourcesDir   string // /data/sources: staged inline Containerfiles (<sourcesDir>/<image_id>/)
 	discoveryDir string // /data/discovery (Discovery OS vmlinuz + initrd.img)
 	now          func() time.Time
 	sseHeartbeat time.Duration // SSE comment-frame interval (tests shorten it)
@@ -99,6 +100,13 @@ func WithBaseURL(u string) Option { return func(s *Server) { s.baseURL = u } }
 // stored artifact path. Default "/data/images".
 func WithImageDir(dir string) Option { return func(s *Server) { s.imageDir = dir } }
 
+// WithSourcesDir sets the root where inline UI Containerfiles are staged
+// (<sourcesDir>/<image_id>/Containerfile). Keeping sources out of imageDir
+// means build cleanup (swapIntoPlace) never deletes a staged Containerfile,
+// so a second build of the same image still finds its source. Default
+// "/data/sources".
+func WithSourcesDir(dir string) Option { return func(s *Server) { s.sourcesDir = dir } }
+
 // WithDiscoveryDir sets the Discovery OS artifact directory served under
 // /assets/discovery/. Default "/data/discovery".
 func WithDiscoveryDir(dir string) Option { return func(s *Server) { s.discoveryDir = dir } }
@@ -114,6 +122,7 @@ func NewServer(st core.Store, bus core.EventBus, opts ...Option) *Server {
 		bus:          bus,
 		now:          time.Now,
 		imageDir:     "/data/images",
+		sourcesDir:   "/data/sources",
 		discoveryDir: "/data/discovery",
 		sseHeartbeat: 15 * time.Second,
 	}
@@ -153,6 +162,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/images/{id}/logs", s.handleImageLogs)
 	mux.HandleFunc("GET /api/v1/git/repos", s.handleListGitRepos)
 	mux.HandleFunc("POST /api/v1/git/repos", s.handleCreateGitRepo)
+	mux.HandleFunc("DELETE /api/v1/git/repos/{id}", s.handleDeleteGitRepo)
 	mux.HandleFunc("POST /api/v1/git/sync", s.handleSyncGitRepos)
 	mux.HandleFunc("GET /api/v1/selection/preview", s.handleSelectionPreview)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)

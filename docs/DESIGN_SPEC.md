@@ -303,7 +303,8 @@ CREATE TABLE settings (
 );
 
 -- Connected Git image-definition repositories (WORK_PLAN §3 item 2),
--- backing GET/POST /api/v1/git/repos and POST /api/v1/git/sync.
+-- backing GET/POST /api/v1/git/repos, DELETE /api/v1/git/repos/{id},
+-- and POST /api/v1/git/sync.
 CREATE TABLE git_repos (
     id TEXT PRIMARY KEY,
     url TEXT UNIQUE NOT NULL,
@@ -341,7 +342,7 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 - `PATCH /api/v1/images/{id}` / `DELETE /api/v1/images/{id}` — Update tags/priority/default flag or remove image.
 - `POST /api/v1/images/{id}/build` — Trigger an OCI pull/build and `squashfs` repack; stream/fetch build logs.
 - `GET /api/v1/images/{id}/logs` — Returns build status + log output (live lines also arrive as `build` events on the SSE stream).
-- `GET /api/v1/git/repos` / `POST /api/v1/git/repos` / `POST /api/v1/git/sync` — Configure Git repositories and trigger sync of `image.yaml` + `Containerfile` definitions.
+- `GET /api/v1/git/repos` / `POST /api/v1/git/repos` / `DELETE /api/v1/git/repos/{id}` / `POST /api/v1/git/sync` — Configure Git repositories (list, connect, disconnect) and trigger sync of `image.yaml` + `Containerfile` definitions.
 - `GET /api/v1/selection/preview` — Simulate tag-based image selection across all discovered nodes for the Web UI.
 - `GET /api/v1/settings` / `PATCH /api/v1/settings` — Runtime key/value settings (currently `ssh_pubkey`), persisted in the `settings` table.
 

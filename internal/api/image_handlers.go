@@ -29,7 +29,7 @@ func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request) {
 
 // handleCreateImage answers POST /api/v1/images. Exactly one of oci_ref or
 // containerfile must be provided (the UI enforces the same rule). Inline
-// Containerfile content is staged at <imageDir>/<id>/Containerfile and the
+// Containerfile content is staged at <sourcesDir>/<id>/Containerfile and the
 // stored path points there; a plain path value is stored verbatim.
 func (s *Server) handleCreateImage(w http.ResponseWriter, r *http.Request) {
 	var req core.CreateImageRequest
@@ -99,7 +99,9 @@ func (s *Server) handleCreateImage(w http.ResponseWriter, r *http.Request) {
 
 // handleUpdateImage answers PATCH /api/v1/images/{id}. A non-nil Tags slice
 // replaces the full tag set; a non-nil Containerfile re-stages inline content
-// or stores a path ("" clears).
+// or stores a path ("" clears). An image may not carry both an oci_ref and a
+// Containerfile source: a patch that would leave both set (in the merged
+// row state) is rejected with 400.
 func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 	var req core.UpdateImageRequest
 	if !decodeJSON(w, r, &req) {
@@ -107,7 +109,25 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	id := r.PathValue("id")
-	if _, err := s.st.GetImageByID(ctx, id); notFound(w, err) {
+	existing, err := s.st.GetImageByID(ctx, id)
+	if notFound(w, err) {
+		return
+	}
+
+	// Merge the patch over the stored row and enforce the exactly-one-source
+	// rule (docs/CUSTOM_IMAGES.md §2): an image is built from either an OCI
+	// reference or a Containerfile, never both.
+	mergedOCIRef := existing.OCIRef
+	if req.OCIRef != nil {
+		mergedOCIRef = *req.OCIRef
+	}
+	mergedContainerfile := existing.ContainerfilePath
+	if req.Containerfile != nil {
+		mergedContainerfile = *req.Containerfile
+	}
+	if strings.TrimSpace(mergedOCIRef) != "" && strings.TrimSpace(mergedContainerfile) != "" {
+		writeError(w, http.StatusBadRequest,
+			"image cannot have both oci_ref and containerfile; clear one source first")
 		return
 	}
 
@@ -165,6 +185,11 @@ func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	// Drop the staged build sources (<sourcesDir>/<id>) with the row: the
+	// image can never be rebuilt, so its staged Containerfile is dead weight
+	// (and stale credentials would be a liability). Best effort: a leftover
+	// directory must not fail the delete.
+	_ = os.RemoveAll(filepath.Join(s.sourcesDir, id))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -181,6 +206,14 @@ func (s *Server) handleBuildImage(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	img, err := s.st.GetImageByID(ctx, id)
 	if notFound(w, err) {
+		return
+	}
+	// Builtin images are built by the appliance itself (EnsureDefault runs
+	// the bundled Containerfile on startup); an operator-triggered build of
+	// the builtin row would race that managed build and its artifacts are
+	// not operator-editable.
+	if img.Source == core.SourceBuiltin {
+		writeError(w, http.StatusConflict, "builtin image %q cannot be built manually", img.Name)
 		return
 	}
 	if img.BuildStatus == core.BuildBuilding {
@@ -255,8 +288,10 @@ func (s *Server) handleImageLogs(w http.ResponseWriter, r *http.Request) {
 // stageContainerfile resolves a CreateImageRequest/UpdateImageRequest
 // containerfile value to a stored path. Inline content (multi-line, or a
 // leading FROM instruction — the UI posts textarea content) is written to
-// <imageDir>/<imageID>/Containerfile; anything else is treated as a path and
-// returned verbatim ("" clears the source).
+// <sourcesDir>/<imageID>/Containerfile; anything else is treated as a path and
+// returned verbatim ("" clears the source). Staging under sourcesDir — not
+// imageDir — keeps the source alive across builds: the builder's artifact
+// swap owns imageDir/<id> and may replace it wholesale.
 func (s *Server) stageContainerfile(imageID, value string) (string, error) {
 	trimmed := strings.TrimSpace(value)
 	if trimmed == "" {
@@ -265,7 +300,7 @@ func (s *Server) stageContainerfile(imageID, value string) (string, error) {
 	if !isInlineContainerfile(trimmed) {
 		return trimmed, nil
 	}
-	dir := filepath.Join(s.imageDir, imageID)
+	dir := filepath.Join(s.sourcesDir, imageID)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}

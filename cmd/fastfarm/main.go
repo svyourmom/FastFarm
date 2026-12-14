@@ -163,6 +163,7 @@ func run() error {
 		api.WithLogRing(logRing),
 		api.WithWebFS(web.FS()),
 		api.WithImageDir(cfg.ImageDir),
+		api.WithSourcesDir(cfg.SourcesDir),
 		api.WithDiscoveryDir(cfg.DiscoveryDir),
 		api.WithGitSync(git),
 	}

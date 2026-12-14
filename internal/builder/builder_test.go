@@ -116,8 +116,8 @@ func TestBuildOCISuccess(t *testing.T) {
 	if !runner.hasCall("skopeo", "inspect", "docker://alpine:latest") {
 		t.Error("missing skopeo inspect call")
 	}
-	if !runner.hasCall("skopeo", "copy", "--override-arch", "amd64") {
-		t.Error("missing skopeo copy --override-arch amd64 call")
+	if !runner.hasCall("skopeo", "copy", "--override-arch", "amd64", "--dest-decompress") {
+		t.Error("missing skopeo copy --override-arch amd64 --dest-decompress call")
 	}
 	if !runner.hasCall("mksquashfs", "-comp", "zstd", "-e", "boot") {
 		t.Error("missing mksquashfs invocation")

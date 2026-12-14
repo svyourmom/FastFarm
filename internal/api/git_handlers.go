@@ -1,6 +1,8 @@
 package api
 
 import (
+	"database/sql"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -38,6 +40,26 @@ func (s *Server) handleCreateGitRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, repo)
+}
+
+// handleDeleteGitRepo answers DELETE /api/v1/git/repos/{id}: removes the repo
+// record (204) or 404s when the id is unknown.
+func (s *Server) handleDeleteGitRepo(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	if _, err := s.st.GetGitRepoByID(ctx, id); notFound(w, err) {
+		return
+	}
+	if err := s.st.DeleteGitRepo(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			// Deleted concurrently between the lookup and the delete.
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // handleSyncGitRepos answers POST /api/v1/git/sync: triggers a sync of every

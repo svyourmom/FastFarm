@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -344,8 +345,9 @@ func TestContainerfileStaging(t *testing.T) {
 	srv := newTestServer(t, st, bus)
 	ts := newTestAPIServer(t, srv)
 
-	// Inline content (multi-line) is staged under <imageDir>/<id>/Containerfile,
-	// trimmed with exactly one trailing newline.
+	// Inline content (multi-line) is staged under <sourcesDir>/<id>/Containerfile
+	// (NOT imageDir: build artifact swaps own imageDir/<id> and must not
+	// delete the staged source), trimmed with exactly one trailing newline.
 	inline := "FROM ubuntu:24.04\nRUN echo hello"
 	w := request(t, ts, http.MethodPost, "/api/v1/images", map[string]any{
 		"name": "img-inline", "containerfile": inline,
@@ -354,7 +356,7 @@ func TestContainerfileStaging(t *testing.T) {
 		t.Fatalf("create inline: %d %s", w.Code, w.Body.String())
 	}
 	dto := decode[core.ImageDTO](t, w)
-	want := filepath.Join(srv.imageDir, dto.ID, "Containerfile")
+	want := filepath.Join(srv.sourcesDir, dto.ID, "Containerfile")
 	if dto.ContainerfilePath != want {
 		t.Fatalf("containerfile_path = %q, want %q", dto.ContainerfilePath, want)
 	}
@@ -374,7 +376,7 @@ func TestContainerfileStaging(t *testing.T) {
 		t.Fatalf("create from: %d", w.Code)
 	}
 	dto2 := decode[core.ImageDTO](t, w)
-	if dto2.ContainerfilePath != filepath.Join(srv.imageDir, dto2.ID, "Containerfile") {
+	if dto2.ContainerfilePath != filepath.Join(srv.sourcesDir, dto2.ID, "Containerfile") {
 		t.Errorf("FROM line not treated as inline: %q", dto2.ContainerfilePath)
 	}
 
@@ -897,6 +899,223 @@ func TestDeleteBuiltinImageRejected(t *testing.T) {
 	}
 	if _, err := st.GetImageByID(context.Background(), "default"); err != nil {
 		t.Fatalf("builtin image was removed despite 409: %v", err)
+	}
+}
+
+func TestBuildBuiltinImageRejected(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	builder := &fakeBuilder{}
+	srv := newTestServer(t, st, bus, WithBuilder(builder))
+	ts := newTestAPIServer(t, srv)
+
+	if _, err := st.CreateImage(context.Background(), core.Image{
+		ID:          "default",
+		Name:        "default",
+		Arch:        "x86_64",
+		BuildStatus: core.BuildReady,
+		IsDefault:   true,
+		Enabled:     true,
+		Source:      core.SourceBuiltin,
+	}); err != nil {
+		t.Fatalf("CreateImage: %v", err)
+	}
+
+	w := request(t, ts, http.MethodPost, "/api/v1/images/default/build", map[string]any{})
+	if w.Code != http.StatusConflict {
+		t.Fatalf("POST build builtin status = %d body=%s, want 409", w.Code, w.Body.String())
+	}
+	// The row must not have been flipped to building, and the builder must
+	// never have been invoked (the guard runs before any state change).
+	row, err := st.GetImageByID(context.Background(), "default")
+	if err != nil {
+		t.Fatalf("GetImageByID: %v", err)
+	}
+	if row.BuildStatus == core.BuildBuilding {
+		t.Error("builtin build flipped status to building despite 409")
+	}
+	if builder.buildCount() != 0 {
+		t.Error("builder.Build invoked for builtin image")
+	}
+}
+
+func TestUpdateImageSourceExclusivity(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	srv := newTestServer(t, st, bus)
+	ts := newTestAPIServer(t, srv)
+
+	inline := "FROM alpine:3.20\nRUN echo hi"
+
+	// OCI-ref image + containerfile patch → 400.
+	w := request(t, ts, http.MethodPost, "/api/v1/images", map[string]any{
+		"name":    "oci-only",
+		"oci_ref": "ghcr.io/example/img:1",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create oci-only: %d %s", w.Code, w.Body.String())
+	}
+	ociID := decode[core.ImageDTO](t, w).ID
+	w = request(t, ts, http.MethodPatch, "/api/v1/images/"+ociID, map[string]any{"containerfile": inline})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("patch oci image with containerfile: %d %s, want 400", w.Code, w.Body.String())
+	}
+
+	// Containerfile image + oci_ref patch → 400.
+	w = request(t, ts, http.MethodPost, "/api/v1/images", map[string]any{
+		"name":          "cf-only",
+		"containerfile": inline,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create cf-only: %d %s", w.Code, w.Body.String())
+	}
+	cfID := decode[core.ImageDTO](t, w).ID
+	w = request(t, ts, http.MethodPatch, "/api/v1/images/"+cfID, map[string]any{"oci_ref": "ghcr.io/example/other:1"})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("patch cf image with oci_ref: %d %s, want 400", w.Code, w.Body.String())
+	}
+	// The rejected patch must not have touched the row.
+	row, err := st.GetImageByID(context.Background(), cfID)
+	if err != nil {
+		t.Fatalf("GetImageByID: %v", err)
+	}
+	if row.OCIRef != "" {
+		t.Errorf("rejected patch stored oci_ref = %q", row.OCIRef)
+	}
+
+	// Clearing the containerfile first, then setting oci_ref → 200.
+	w = request(t, ts, http.MethodPatch, "/api/v1/images/"+cfID, map[string]any{"containerfile": ""})
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear containerfile: %d %s", w.Code, w.Body.String())
+	}
+	w = request(t, ts, http.MethodPatch, "/api/v1/images/"+cfID, map[string]any{"oci_ref": "ghcr.io/example/other:1"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("set oci_ref after clear: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestDeleteGitRepo(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	srv := newTestServer(t, st, bus)
+	ts := newTestAPIServer(t, srv)
+
+	w := request(t, ts, http.MethodPost, "/api/v1/git/repos", map[string]any{
+		"url": "https://example.com/defs.git",
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create repo: %d %s", w.Code, w.Body.String())
+	}
+	repo := decode[core.GitRepo](t, w)
+
+	// Delete the existing repo → 204, and it is gone from the list.
+	w = request(t, ts, http.MethodDelete, "/api/v1/git/repos/"+repo.ID, nil)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete repo: %d %s, want 204", w.Code, w.Body.String())
+	}
+	w = request(t, ts, http.MethodGet, "/api/v1/git/repos", nil)
+	if env := decode[core.GitRepoListResponse](t, w); len(env.Repos) != 0 {
+		t.Errorf("repo still listed after delete: %v", env.Repos)
+	}
+
+	// Deleting it again → 404; unknown id → 404.
+	w = request(t, ts, http.MethodDelete, "/api/v1/git/repos/"+repo.ID, nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("delete twice: %d, want 404", w.Code)
+	}
+	w = request(t, ts, http.MethodDelete, "/api/v1/git/repos/does-not-exist", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("delete unknown: %d, want 404", w.Code)
+	}
+}
+
+// TestContainerfileSurvivesRebuild is the regression test for the staging
+// bug: inline Containerfiles used to be staged inside <imageDir>/<id>/, so
+// the builder's swapIntoPlace (which replaces imageDir/<id> wholesale on
+// every build) deleted the source and every second build failed. Sources
+// now live under <sourcesDir>/<id>/ and survive the swap.
+func TestContainerfileSurvivesRebuild(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	builder := &fakeBuilder{}
+	srv := newTestServer(t, st, bus, WithBuilder(builder))
+	ts := newTestAPIServer(t, srv)
+
+	inline := "FROM alpine:3.20\nRUN echo hello"
+	w := request(t, ts, http.MethodPost, "/api/v1/images", map[string]any{
+		"name": "rebuild-me", "containerfile": inline,
+	})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	dto := decode[core.ImageDTO](t, w)
+	srcPath := dto.ContainerfilePath
+
+	// The fake builder mirrors the real pipeline's source contract: it reads
+	// the Containerfile at the stored path, then publishes artifacts through
+	// swapIntoPlace-style semantics (imageDir/<id> replaced wholesale).
+	simulateSwap := func(ctx context.Context, img core.Image, onLog func(string)) error {
+		if _, err := os.Stat(img.ContainerfilePath); err != nil {
+			return fmt.Errorf("build: source containerfile gone: %w", err)
+		}
+		finalDir := filepath.Join(srv.imageDir, img.ID)
+		if err := os.RemoveAll(finalDir); err != nil {
+			return err
+		}
+		if err := os.MkdirAll(finalDir, 0o755); err != nil {
+			return err
+		}
+		for _, f := range []string{"vmlinuz", "initrd.img", "rootfs.squashfs"} {
+			if err := os.WriteFile(filepath.Join(finalDir, f), []byte("ART"), 0o644); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	builder.mu.Lock()
+	builder.buildFn = simulateSwap
+	builder.mu.Unlock()
+
+	// Two consecutive builds: the second one only succeeds if the staged
+	// Containerfile survived the first build's artifact swap.
+	for i := range 2 {
+		w := request(t, ts, http.MethodPost, "/api/v1/images/"+dto.ID+"/build", map[string]any{})
+		if w.Code != http.StatusAccepted {
+			t.Fatalf("build %d: %d %s", i, w.Code, w.Body.String())
+		}
+		ok := waitFor(t, 3*time.Second, func() bool {
+			row, err := st.GetImageByID(context.Background(), dto.ID)
+			return err == nil && row.BuildStatus == core.BuildReady
+		})
+		if !ok {
+			t.Fatalf("build %d did not reach ready", i)
+		}
+	}
+
+	// The staged source is untouched: same path, same content, still on disk.
+	data, err := os.ReadFile(srcPath)
+	if err != nil {
+		t.Fatalf("staged containerfile gone after rebuild: %v", err)
+	}
+	if string(data) != inline+"\n" {
+		t.Errorf("staged content = %q, want %q", data, inline+"\n")
+	}
+	// And the row still points at it.
+	row, err := st.GetImageByID(context.Background(), dto.ID)
+	if err != nil {
+		t.Fatalf("GetImageByID: %v", err)
+	}
+	if row.ContainerfilePath != srcPath {
+		t.Errorf("containerfile_path = %q, want %q", row.ContainerfilePath, srcPath)
+	}
+
+	// DELETE removes the staged sources with the row.
+	w = request(t, ts, http.MethodDelete, "/api/v1/images/"+dto.ID, nil)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete: %d %s", w.Code, w.Body.String())
+	}
+	if _, err := os.Stat(srcPath); !os.IsNotExist(err) {
+		t.Errorf("staged containerfile survived image delete (stat err = %v)", err)
 	}
 }
 
