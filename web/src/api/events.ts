@@ -6,6 +6,11 @@
  * the 200-event ring cap) and emits timer-generated events every 2.5–6s.
  * start() is idempotent (React StrictMode-safe) and the stream lives for the
  * app's lifetime (matches the server ring's replay semantics).
+ *
+ * Mutations go through commit(), which publishes a fresh immutable snapshot:
+ * useSyncExternalStore compares snapshots with Object.is, so handing out the
+ * mutable store object would make every notification look unchanged and
+ * subscribers would never re-render.
  */
 
 import { useSyncExternalStore } from 'react';
@@ -24,10 +29,16 @@ interface EventStore {
   started: boolean;
 }
 
+// Mutable internal state. Every change is followed by commit(), which
+// republishes `published` as a fresh object: useSyncExternalStore compares
+// snapshots with Object.is, and consumers must never observe in-place
+// mutations of a snapshot they already rendered.
 const store: EventStore = { events: [], status: 'connecting', started: false };
+let published: EventStore = { ...store };
 const listeners = new Set<() => void>();
 
-function emit() {
+function commit() {
+  published = { ...store };
   for (const l of listeners) l();
 }
 
@@ -36,7 +47,7 @@ function push(e: EventDTO) {
   if (store.events.some((x) => x.id === e.id)) return;
   store.events = [...store.events, e];
   if (store.events.length > RING_CAP) store.events = store.events.slice(-RING_CAP);
-  emit();
+  commit();
 }
 
 // --- Real SSE mode ------------------------------------------------------------
@@ -49,7 +60,7 @@ function openSSE() {
   es.onopen = () => {
     backoffMs = 1000;
     store.status = 'open';
-    emit();
+    commit();
   };
   es.onmessage = (ev) => {
     try {
@@ -62,7 +73,7 @@ function openSSE() {
     es?.close();
     es = null;
     store.status = 'reconnecting';
-    emit();
+    commit();
     // Fire-and-forget retry (app-lifetime stream; no cancellation needed).
     setTimeout(openSSE, backoffMs);
     backoffMs = Math.min(backoffMs * 2, 30_000);
@@ -77,15 +88,16 @@ export function startEventStream() {
   store.started = true;
   if (USE_MOCKS) {
     store.status = 'open';
-    emit();
+    commit();
     subscribeMockEvents(push);
   } else {
     openSSE();
   }
 }
 
+/** Latest published snapshot (immutable; safe to read outside React). */
 export function getEventStream(): EventStore {
-  return store;
+  return published;
 }
 
 /** React hook: returns { events (newest-last), status }. */
@@ -96,8 +108,8 @@ export function useEventStream() {
       listeners.add(cb);
       return () => listeners.delete(cb);
     },
-    () => store,
-    () => store,
+    () => published,
+    () => published,
   );
   return { events: snap.events, status: snap.status };
 }

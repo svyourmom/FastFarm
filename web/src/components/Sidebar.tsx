@@ -3,13 +3,16 @@
  *
  * Fixed 220px column on ≥md; hamburger overlay drawer on smaller screens.
  * Polls GET /api/v1/nodes every 30s for the Online/total node badge.
+ * Footer shows the live SSE stream status (docs/UI_LAYOUT.md §2.2).
  */
 
 import { useState } from 'react';
 import { NavLink } from 'react-router-dom';
 import { listNodes } from '../api/client';
+import { useEventStream } from '../api/events';
 import { useQuery } from '../hooks/useQuery';
 import { IconCpu, IconGit, IconLayers, IconMenu, IconNetwork, IconServer, IconTerminal, IconX } from './Icons';
+import pkg from '../../package.json';
 
 interface NavItem {
   to: string;
@@ -81,6 +84,28 @@ function Brand() {
   );
 }
 
+/** Footer indicator (§2.2): live SSE stream status + app version. */
+function StreamFooter() {
+  const { status } = useEventStream();
+  const live = status === 'open';
+  return (
+    <div className="flex items-center gap-1.5 border-t border-slate-800 p-3 text-[10px] text-slate-600">
+      <span
+        aria-hidden
+        className={`size-1.5 shrink-0 rounded-full ${live ? 'bg-green-500' : 'animate-pulse bg-amber-400'}`}
+      />
+      <span className={live ? undefined : 'text-amber-400/90'}>
+        {status === 'open'
+          ? 'SSE: Live'
+          : status === 'reconnecting'
+            ? 'SSE: Reconnecting…'
+            : 'SSE: Connecting…'}
+      </span>
+      <span className="ml-auto font-mono">v{pkg.version}</span>
+    </div>
+  );
+}
+
 export function Sidebar() {
   const [open, setOpen] = useState(false);
 
@@ -90,9 +115,7 @@ export function Sidebar() {
       <aside className="hidden w-[220px] shrink-0 flex-col border-r border-slate-800 bg-slate-950 md:flex">
         <Brand />
         <NavItems />
-        <div className="border-t border-slate-800 p-3 text-[10px] text-slate-600">
-          FastFarm v0.1 · Wave 1 mock data
-        </div>
+        <StreamFooter />
       </aside>
 
       {/* Mobile hamburger */}
@@ -122,6 +145,7 @@ export function Sidebar() {
               </button>
             </div>
             <NavItems onNavigate={() => setOpen(false)} />
+            <StreamFooter />
           </aside>
         </div>
       )}

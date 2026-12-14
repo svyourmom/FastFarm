@@ -4,8 +4,8 @@ import tailwindcss from '@tailwindcss/vite';
 
 // Dev proxy per docs/UI_LAYOUT.md §5: /api, /boot and /assets are proxied to
 // the FastFarm Go server on FF_HTTP_PORT (8080). In mock fixture mode
-// (VITE_USE_MOCKS, default true during Wave 1) the SPA never hits the network,
-// so the proxy only matters when running against the real backend.
+// (opt-in via VITE_USE_MOCKS=true) the SPA never hits the network, so the
+// proxy only matters when running against the real backend.
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   server: {
