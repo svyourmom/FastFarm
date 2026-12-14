@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"github.com/svyourmom/fastfarm/internal/core"
 )
@@ -138,6 +139,19 @@ func (b *Builder) acquireDefaultRootfs(ctx context.Context, stagingDir, rootfsDi
 	return err
 }
 
+// defaultHostArch returns the normalized FastFarm node architecture string
+// matching the running binary ("x86_64" on amd64, "arm64" on arm64).
+func defaultHostArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return "x86_64"
+	case "arm64":
+		return "arm64"
+	default:
+		return runtime.GOARCH
+	}
+}
+
 // defaultRecord builds the synthetic core.Image record for the prepared
 // default image. Builtin images are not store rows (core.ImageSource), so
 // Source is left empty and everything is derived from the artifacts on
@@ -147,10 +161,12 @@ func (b *Builder) defaultRecord(finalDir string) *core.Image {
 	return &core.Image{
 		ID:          DefaultImageID,
 		Name:        DefaultImageName,
+		Arch:        defaultHostArch(),
 		BuildStatus: core.BuildReady,
 		KernelPath:  paths.kernel,
 		InitrdPath:  paths.initrd,
 		RootfsPath:  paths.rootfs,
+		KernelArgs:  "console=tty0 console=ttyS0,115200",
 		IsDefault:   true,
 		Enabled:     true,
 		UpdatedAt:   b.now(),

@@ -180,3 +180,47 @@ func TestBuilderWiring(t *testing.T) {
 		t.Errorf("EnsureDefault err = %v, want ErrNoDefaultSource", err)
 	}
 }
+
+// TestRegisterDefaultImage verifies the built-in default starter image is
+// idempotently registered in SQLite and wins fallback selection for a matching
+// discovered node.
+func TestRegisterDefaultImage(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "fastfarm.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	img := &core.Image{
+		ID:          builder.DefaultImageID,
+		Name:        builder.DefaultImageName,
+		Arch:        "x86_64",
+		BuildStatus: core.BuildReady,
+		KernelPath:  "/data/images/default/vmlinuz",
+		InitrdPath:  "/data/images/default/initrd.img",
+		RootfsPath:  "/data/images/default/rootfs.squashfs",
+		KernelArgs:  "console=tty0 console=ttyS0,115200",
+		IsDefault:   true,
+		Enabled:     true,
+	}
+
+	// First registration inserts the row; second call is idempotent.
+	for i := 0; i < 2; i++ {
+		if err := registerDefaultImage(ctx, st, img); err != nil {
+			t.Fatalf("call %d: registerDefaultImage: %v", i+1, err)
+		}
+	}
+
+	ready, err := st.ListReadyImages(ctx)
+	if err != nil {
+		t.Fatalf("ListReadyImages: %v", err)
+	}
+	sel, _, reason, ok := core.SelectImage([]string{"#x86_64"}, "x86_64", ready, "")
+	if !ok {
+		t.Fatalf("SelectImage found no eligible image (ready=%+v)", ready)
+	}
+	if sel.ID != builder.DefaultImageID || reason != core.ReasonFallbackDefault {
+		t.Errorf("selected = %q (%q), want %q (%q)", sel.ID, reason, builder.DefaultImageID, core.ReasonFallbackDefault)
+	}
+}

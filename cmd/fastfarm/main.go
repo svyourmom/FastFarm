@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -195,10 +196,18 @@ func run() error {
 	// page's "Recent errors" ring, not just in the logs (docs/PLANS/logs-page.md
 	// Track B).
 	go func() {
-		if _, err := imgBuilder.EnsureDefault(ctx); err != nil {
+		img, err := imgBuilder.EnsureDefault(ctx)
+		if err != nil {
 			log.Printf("fastfarm: warning: default image: %v", err)
 			health.RecordError(fmt.Sprintf("default-image: %v", err))
+			return
 		}
+		if err := registerDefaultImage(ctx, st, img); err != nil {
+			log.Printf("fastfarm: warning: register default image: %v", err)
+			health.RecordError(fmt.Sprintf("default-image: %v", err))
+			return
+		}
+		log.Printf("fastfarm: default image %q ready and registered (arch=%s)", img.Name, img.Arch)
 	}()
 
 	// Git sync poller + reconcile loop.
@@ -251,6 +260,36 @@ TFTP:        udp://0.0.0.0:69 (next-server: %s)
 Bootfiles:   undionly.kpxe (BIOS) | ipxe.efi (UEFI)
 Default OS:  ready
 `, ip, port, iface, ip, ip)
+}
+
+// registerDefaultImage idempotently registers the prepared built-in default
+// starter image in SQLite so SelectImage, /assets/default/*, and the Images
+// page see it immediately. If a row already exists (restart or operator edit),
+// only the build status and artifact paths are refreshed, preserving operator
+// settings (priority, tags, enabled, is_default).
+func registerDefaultImage(ctx context.Context, st core.Store, img *core.Image) error {
+	if img == nil {
+		return nil
+	}
+	existing, err := st.GetImageByID(ctx, img.ID)
+	if errors.Is(err, sql.ErrNoRows) {
+		existing, err = st.GetImageByName(ctx, img.Name)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		_, err = st.CreateImage(ctx, *img)
+		return err
+	}
+	if err != nil {
+		return err
+	}
+	ready := core.BuildReady
+	_, err = st.UpdateImageBuild(ctx, existing.ID, core.ImageBuildPatch{
+		Status:     &ready,
+		KernelPath: &img.KernelPath,
+		InitrdPath: &img.InitrdPath,
+		RootfsPath: &img.RootfsPath,
+	})
+	return err
 }
 
 // writeAutoexecScript renders the autoexec.ipxe boot-chain script
