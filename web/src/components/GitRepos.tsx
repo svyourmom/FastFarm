@@ -153,9 +153,10 @@ export function GitReposSection() {
           <p className="p-2 text-xs text-slate-500">Loading repositories…</p>
         ) : repos.length === 0 ? (
           <p className="p-2 text-xs text-slate-500">
-            No repositories connected yet — each repo needs an{' '}
-            <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-300">image.yaml</code>{' '}
-            at its root describing the images to import (see <code className="font-mono text-[10px]">examples/images/</code>).
+            No repositories connected yet — each repo can carry one or more{' '}
+            <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-300">{'<dir>/image.yaml'}</code>{' '}
+            manifests at any depth describing the images to import (see{' '}
+            <code className="font-mono text-[10px]">examples/images/</code>).
           </p>
         ) : (
           <ul className="flex flex-col gap-2">

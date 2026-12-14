@@ -3,6 +3,11 @@
  * name, OCI-reference vs Containerfile source-mode toggle (exactly one
  * source is submitted; the inactive field is cleared), #tag chip input with
  * per-tag Required toggle, priority, enabled switch, is_default switch.
+ *
+ * Builtin images (source === 'builtin', e.g. the FastFarm default) have no
+ * operator-editable source row — EnsureDefault builds them from the bundled
+ * recipe — so the source toggle is hidden for them and neither source field
+ * is sent in the PATCH (everything else stays editable).
  */
 
 import { useState } from 'react';
@@ -21,6 +26,10 @@ interface Props {
 }
 
 export function EditImageModal({ image, onClose, onSaved }: Props) {
+  // Builtin rows carry no operator-editable source (EnsureDefault builds
+  // them from the bundled recipe), so the source controls are hidden and
+  // the source fields are never sent in the PATCH.
+  const isBuiltin = image.source === 'builtin';
   const [name, setName] = useState(image.name);
   const [sourceMode, setSourceMode] = useState<SourceMode>(image.oci_ref ? 'oci' : 'containerfile');
   const [ociRef, setOciRef] = useState(image.oci_ref ?? '');
@@ -47,16 +56,23 @@ export function EditImageModal({ image, onClose, onSaved }: Props) {
 
   const submit = async () => {
     if (!name.trim()) return toast('Name is required', 'error');
-    if (sourceMode === 'oci' && !ociRef.trim()) return toast('OCI reference is required', 'error');
-    if (sourceMode === 'containerfile' && !containerfile.trim()) return toast('Containerfile is required', 'error');
+    if (!isBuiltin) {
+      if (sourceMode === 'oci' && !ociRef.trim()) return toast('OCI reference is required', 'error');
+      if (sourceMode === 'containerfile' && !containerfile.trim()) return toast('Containerfile is required', 'error');
+    }
     setBusy(true);
     try {
       await updateImage(image.id, {
         name: name.trim(),
         // Exactly one source is submitted; the inactive field is cleared so
         // the row never ends up with both oci_ref and containerfile set.
-        oci_ref: sourceMode === 'oci' ? ociRef.trim() : '',
-        containerfile: sourceMode === 'containerfile' ? containerfile.trim() : '',
+        // Builtin images keep their FastFarm-managed source: omit both.
+        ...(isBuiltin
+          ? {}
+          : {
+              oci_ref: sourceMode === 'oci' ? ociRef.trim() : '',
+              containerfile: sourceMode === 'containerfile' ? containerfile.trim() : '',
+            }),
         tags,
         priority: Number(priority) || 0,
         kernel_args: kernelArgs.trim(),
@@ -99,32 +115,43 @@ export function EditImageModal({ image, onClose, onSaved }: Props) {
             <label className={label}>Name</label>
             <input className={input} value={name} onChange={(e) => setName(e.target.value)} />
           </div>
-          <div>
-            <label className={label}>Source</label>
-            <div className="flex gap-2">
-              <button type="button" className={modeBtn(sourceMode === 'oci')} onClick={() => setSourceMode('oci')}>
-                OCI Reference
-              </button>
-              <button
-                type="button"
-                className={modeBtn(sourceMode === 'containerfile')}
-                onClick={() => setSourceMode('containerfile')}
-              >
-                Containerfile
-              </button>
-            </div>
-          </div>
-
-          {sourceMode === 'oci' ? (
+          {isBuiltin ? (
             <div>
-              <label className={label}>OCI reference</label>
-              <input className={`${input} font-mono text-xs`} value={ociRef} onChange={(e) => setOciRef(e.target.value)} placeholder="ghcr.io/org/image:tag" />
+              <label className={label}>Source</label>
+              <p className="rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-400">
+                Built-in image — its source is managed by FastFarm (bundled recipe) and cannot be changed here.
+              </p>
             </div>
           ) : (
-            <div>
-              <label className={label}>Containerfile path / inline</label>
-              <textarea className={`${input} font-mono text-xs`} rows={3} value={containerfile} onChange={(e) => setContainerfile(e.target.value)} />
-            </div>
+            <>
+              <div>
+                <label className={label}>Source</label>
+                <div className="flex gap-2">
+                  <button type="button" className={modeBtn(sourceMode === 'oci')} onClick={() => setSourceMode('oci')}>
+                    OCI Reference
+                  </button>
+                  <button
+                    type="button"
+                    className={modeBtn(sourceMode === 'containerfile')}
+                    onClick={() => setSourceMode('containerfile')}
+                  >
+                    Containerfile
+                  </button>
+                </div>
+              </div>
+
+              {sourceMode === 'oci' ? (
+                <div>
+                  <label className={label}>OCI reference</label>
+                  <input className={`${input} font-mono text-xs`} value={ociRef} onChange={(e) => setOciRef(e.target.value)} placeholder="ghcr.io/org/image:tag" />
+                </div>
+              ) : (
+                <div>
+                  <label className={label}>Containerfile path / inline</label>
+                  <textarea className={`${input} font-mono text-xs`} rows={3} value={containerfile} onChange={(e) => setContainerfile(e.target.value)} />
+                </div>
+              )}
+            </>
           )}
 
           {/* Tag chip editor with Required toggle */}
