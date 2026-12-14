@@ -4,16 +4,16 @@ Thank you for helping build FastFarm. We follow a **Documentation-Driven Develop
 
 ## Core Rules
 
-1. **Docs Are the Contract**: `docs/GETTING_STARTED.md` and `docs/DESIGN_SPEC.md` define FastFarm's expected defaults, API endpoints, and Web UI flows. Any pull request that changes user-facing behavior must update the relevant doc in the same PR.
+1. **Docs Are the Contract**: `docs/GETTING_STARTED.md`, `docs/CUSTOM_IMAGES.md`, and `docs/DESIGN_SPEC.md` define FastFarm's expected defaults, custom image rules, API endpoints, and Web UI flows. Any pull request that changes user-facing behavior or image contracts must update the relevant doc in the same PR.
 2. **Zero-Friction Defaults**: Keep `docker compose up` working out of the box with no required login, manual DB setup, or mandatory interface config.
 3. **Keep Boundaries Clean**: Put pure logic (state transitions, tag matching, scoring) in `internal/core/` with unit tests, and isolate I/O (TFTP, SQLite, OCI builds, Git sync) behind small interfaces in their respective packages.
 
 ## Ways to Contribute
 
 ### 1. Community Image Recipes (No Go Required)
-Add a new folder under `examples/images/<name>/` containing:
+Add a new folder under `examples/images/<name>/` conforming to [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md), containing:
 - `image.yaml` — Image name, arch, `#tags`, optional `required_tags`, priority, and kernel args.
-- `Containerfile` — Reproducible OCI build that includes a Linux kernel, netboot-capable initramfs, and workload packages.
+- `Containerfile` — Reproducible OCI build that satisfies the netboot initramfs, `fastfarm-ready`, and SSH contracts in `docs/CUSTOM_IMAGES.md`.
 
 ### 2. Backend & Web UI
 - Check open GitHub Issues tagged with the active milestone (`M1`–`M4`).

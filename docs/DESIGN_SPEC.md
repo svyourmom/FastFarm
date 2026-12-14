@@ -9,7 +9,7 @@ FastFarm exists to turn bare-metal hardware into a functional compute cluster as
 - **Iterate from Real Results**: Deliver solid baseline compute performance immediately, enabling operators to run workloads, identify bottlenecks, and refine images and tuning on subsequent iterations.
 - **Day-1 Workload & Accelerator Readiness (Roadmap)**: When native Kubernetes clustering lands, newly provisioned clusters will boot ready on Day 1 for benchmarking and standard Helm-based deployments, with turnkey options to pre-enable the **NVIDIA GPU Operator** or **AMD ROCm GPU Operator** matched to discovered hardware.
 
-> **Documentation-Driven Development**: [GETTING_STARTED.md](./GETTING_STARTED.md) is the normative user-workflow contract for MVP. All code, defaults, API responses, and Web UI states must conform to it.
+> **Documentation-Driven Development**: [GETTING_STARTED.md](./GETTING_STARTED.md) is the normative user-workflow contract for first-boot MVP bring-up, and [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md) is the normative contract for authoring, building, and booting custom OS images. All code, defaults, API responses, Web UI states, and community image recipes must conform to both contracts.
 
 ---
 
@@ -131,6 +131,8 @@ sequenceDiagram
 
 ## 4. Image Management & Tag-Based Selection
 
+> **Normative Contract**: All rules for custom image boot artifacts, netboot initramfs behavior (`rootfs=<url>`), `fastfarm-ready` callbacks, `image.yaml` schema, and Git/UI authoring are defined authoritatively in [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md).
+
 ### Default Starter Image
 FastFarm automatically prepares a lightweight default Linux netboot image (`default`, minimal Alpine live rootfs with custom netboot initramfs, SSH enabled, and `fastfarm-ready` callback baked in) on first launch and registers it in SQLite (`source = 'builtin'`, `is_default = 1`) for the host's architecture so it participates cleanly in deterministic selection, `/api/v1/images`, and `/api/v1/selection/preview` while remaining protected from deletion. A `.source-sha256` stamp ensures container upgrades that change the bundled `Containerfile` automatically rebuild `/data/images/default/`. If an SSH public key is configured (via Web UI or `FF_SSH_PUBKEY`), `fastfarm-ready` fetches `/boot/ssh_pubkey` at boot so operators can SSH in immediately.
 
@@ -166,13 +168,13 @@ kernel_args: "console=ttyS0 quiet"
 ```
 
 ### OCI-to-SquashFS Build Pipeline (MVP)
-For every custom image (defined via Web UI or Git):
+For every custom image (defined via Web UI or Git, conforming to [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)):
 1. **Acquire Rootfs**:
-   - If `oci_ref` is specified → pull the OCI image layers for the target `arch` (e.g., via `skopeo` / OCI library).
-   - If `Containerfile` is specified → build locally (e.g., via rootless `buildah` / BuildKit) with layer caching under `/data/cache/oci`.
+   - If `oci_ref` is specified → pull the OCI image layers for the target `arch` via `skopeo` (with `--dest-decompress` so gzip and zstd layers both unpack cleanly).
+   - If `Containerfile` is specified → build locally via `buildah` (`--isolation=chroot --network=host --platform linux/<arch>`). Inline UI Containerfiles are staged outside `/data/images/<id>/` (under `/data/sources/<id>/Containerfile`) so atomic artifact swaps never overwrite them.
 2. **Extract Boot Artifacts**:
-   - Locate `/boot/vmlinuz*` and `/boot/initrd*` (or `initramfs*`) inside the exported rootfs and copy them to `/data/images/<id>/`.
-   - Validate that a netboot-capable initramfs (able to fetch and mount HTTP `squashfs` into RAM/overlayfs) is present, or inject a standard FastFarm initramfs overlay.
+   - Locate `/boot/vmlinuz*` and `/boot/initrd*` (or `initramfs*`) inside the exported rootfs and copy them verbatim to `/data/images/<id>/vmlinuz` and `/data/images/<id>/initrd.img`.
+   - In v1, custom images are responsible for shipping a netboot-capable initramfs and `fastfarm-ready` callback conforming to [CUSTOM_IMAGES.md §3](./CUSTOM_IMAGES.md#3-image-runtime-contracts-required-for-every-custom-image). *(Automatic FastFarm initramfs/agent injection for stock distro Containerfiles is deferred to v2+.)*
 3. **Pack Rootfs**:
    - Generate `/data/images/<id>/rootfs.squashfs` using `mksquashfs` (zstd compression), excluding `/boot`, `/tmp`, and package caches.
 4. **Atomic Swap**:
@@ -373,6 +375,7 @@ services:
 - `/data/bootloaders/` — Staged `undionly.kpxe`, `ipxe.efi`, and generated `autoexec.ipxe`
 - `/data/discovery/` — Discovery OS `vmlinuz` and `initrd.img`
 - `/data/images/<image_id>/` — Built `vmlinuz`, `initrd.img`, and `rootfs.squashfs` (plus `.source-sha256` on `default`)
+- `/data/sources/<image_id>/` — Staged inline Web UI `Containerfile`s (persisted outside `/data/images/<id>/` so rebuilds survive atomic swaps)
 - `/data/cache/oci/` — Cached OCI layers for fast rebuilds
 - `/data/gitsync/` — Cloned Git image-definition repositories
 - `/data/keys/` — *(v2)* Encrypted key vault storage
@@ -394,7 +397,8 @@ services:
 ### 9.3 Multi-User Management & Authentication
 - Optional opt-in authentication (local users + OIDC/SSO) with role-based access control (Admin, Operator, Read-Only Viewer) and API tokens, while preserving single-user/no-auth mode as an easy default for isolated lab clusters.
 
-### 9.4 Image Import & Export
+### 9.4 Image Import, Export & Automatic Netboot Injection
+- **Automatic Netboot Initramfs & Agent Injection**: Automatically assemble a FastFarm netboot initramfs from an arbitrary distro image's `/lib/modules/<kver>` and inject `fastfarm-ready` so standard distro Containerfiles (without custom initramfs steps) netboot out of the box.
 - **Import**: Upload or point to external **QCOW2 / raw disk images** (e.g., upstream cloud images or Packer outputs) or pre-built FastFarm `.tar.zst` bundles; run an ingest pipeline to extract kernel/initrd and convert the root partition into `rootfs.squashfs`.
 - **Export**: Export any built FastFarm image (including `image.yaml` metadata, `vmlinuz`, `initrd`, and `rootfs.squashfs`) as a portable `.tar.zst` archive for air-gapped clusters, backups, or migration between FastFarm instances.
 

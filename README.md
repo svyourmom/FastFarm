@@ -29,11 +29,11 @@ Open `http://<host-ip>:8080` in your browser, check the **PXE** page for health 
 
 *(Note: `docker-compose.yml` sets `privileged: true` so the bundled `buildah` image builder can assemble rootfs images inside the container.)*
 
-See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the full step-by-step workflow and [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) for the architecture, API, data model, and roadmap.
+See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the step-by-step first-boot workflow, [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md) for authoring and booting custom images, and [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) for the architecture, API, data model, and roadmap.
 
 ## Documentation-Driven Development
 
-`docs/GETTING_STARTED.md` is the normative user-workflow contract for FastFarm. Code, defaults, API responses, and Web UI states are built to conform to it.
+`docs/GETTING_STARTED.md` (first-boot workflow) and `docs/CUSTOM_IMAGES.md` (custom image rules) are the normative contracts for FastFarm. Code, defaults, API responses, Web UI states, and community image recipes are built to conform to them.
 
 ## Architecture
 

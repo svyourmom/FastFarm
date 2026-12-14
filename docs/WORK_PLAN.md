@@ -214,7 +214,7 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 
 1. **Plan First (`docs/PLANS/<feature>.md`)**:
    - Write a short, concrete design/execution plan before coding non-trivial features: scope, contract changes (`internal/core` / schema / API DTOs), disjoint file ownership per parallel track (if any), and explicit exit verification gates.
-   - Review the plan against [GETTING_STARTED.md](./GETTING_STARTED.md), [DESIGN_SPEC.md](./DESIGN_SPEC.md), and [UI_LAYOUT.md](./UI_LAYOUT.md).
+   - Review the plan against [GETTING_STARTED.md](./GETTING_STARTED.md), [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md), [DESIGN_SPEC.md](./DESIGN_SPEC.md), and [UI_LAYOUT.md](./UI_LAYOUT.md).
 2. **Execute in Isolated Branches/Worktrees**:
    - Run single-track fixes directly, or fan out multi-track features across disjoint paths in separate worktrees using the **Coordinator + Specialized Workers + Verifier** model.
    - Update normative docs in the same PR/slice whenever user-facing behavior or contracts change (`CONTRIBUTING.md` Rule 1).
@@ -231,10 +231,9 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 
 ## 6. Post-MVP Execution Queue
 
-### Immediate — v1.0 Stabilization & Contract Polish
-- **Default image source-hash stamp** (`internal/builder/default_image.go`): Store `.source-sha256` alongside `/data/images/default/` artifacts so container upgrades with an updated `Containerfile` automatically rebuild `default` instead of reusing stale cached artifacts.
-- **Builtin image source contract** (`internal/core/types.go`, `internal/api/`, `web/`): Introduce `SourceBuiltin = "builtin"` (`source = 'builtin'`) for the registered `default` row and reject `DELETE /api/v1/images/{id}` on builtin images with `409 Conflict`.
-- **Live-verification pass**: Complete the remaining hardware/VM smoke checklist items above (SSH key login, BIOS, `arm64`, custom OCI/Git image boot).
+### Immediate — v1.0 Stabilization & End-to-End Custom Images (Option A)
+- **Plan**: [docs/PLANS/custom-images-e2e.md](./PLANS/custom-images-e2e.md) (fixes inline Containerfile staging across rebuilds, builtin `default` build guard, `skopeo --dest-decompress`, `NewImageModal` Arch/Required controls, Git repo delete, and ships a boot-tested `examples/images/alpine-compute/` recipe conforming to [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)).
+- **Live-verification pass**: Complete the remaining hardware/VM smoke checklist items above (SSH key login, custom image build + boot, BIOS, `arm64`).
 
 ### Priority 1 (Next Up) — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host)
 - Author `docs/PLANS/mixed-arch-pxe.md` before implementation.

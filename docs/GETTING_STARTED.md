@@ -105,20 +105,14 @@ You know with certainty that a node has booted into at least the default image w
 
 ---
 
-## 6. Add a Custom Tagged Image (e.g., `#nvidia`)
-
-1. Open **Image Management**.
-2. Click **Add Image** (or **Connect Git Repo** containing `image.yaml` + `Containerfile`):
-   - Provide a name (e.g., `gpu-ubuntu24`), an OCI image reference (`ghcr.io/...`) or `Containerfile`, and tags such as `#nvidia`.
-   - Optionally mark `#nvidia` as **Required** so CPU-only nodes never select it.
-3. Click **Build / Pull** and watch the build status turn `Ready` (with live build logs available inline).
-4. Click **Preview Selection** to verify which discovered nodes will switch to the new image on their next reboot.
-5. Reboot a `#nvidia` node—it skips Discovery OS, boots straight into `gpu-ubuntu24`, and reports back as **Green (`Online`)** with `Active Image: gpu-ubuntu24`.
-
----
-
-## 7. Troubleshooting Quick Reference
+## 6. Troubleshooting Quick Reference
 
 - **Node never appears in Live PXE Activity Feed**: Open the **Logs** page (`/logs`) to see raw TFTP `RRQ`/`OACK` and HTTP `/boot/...` requests, check the **PXE** page to confirm TFTP (`UDP/69`) is green, verify your router's DHCP Option 66 (`next-server`) matches `<host-ip>` and Option 67 matches your node's boot mode (`ipxe.efi` for UEFI, `undionly.kpxe` for BIOS), and ensure the host firewall allows `UDP/69` and `TCP/8080`.
 - **Node stuck in `Discovering`**: Check the **Logs** page and Live PXE Activity Feed for HTTP fetch or `checkin` errors; ensure `FF_BIND_INTERFACE` resolved to the interface facing the compute nodes (not a Tailscale/Docker/loopback interface).
 - **Node stuck in `Booting` (never turns `Online`)**: Check the **Logs** page for `GET /assets/<id>/rootfs.squashfs` and `ready` callbacks, confirm the node's booted OS can reach `http://<host-ip>:8080/api/v1/nodes/{mac}/ready`, and check serial/console output (`tty0` / `ttyS0,115200`) on the node.
+
+---
+
+## Next Steps
+
+Once your first node boots cleanly into the built-in `default` image and reports **Online**, see [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md) to author, build, and boot custom tagged OS images (via the Web UI, OCI registries, or Git repositories).
