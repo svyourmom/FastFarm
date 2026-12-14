@@ -134,7 +134,7 @@ RUN set -e; \
     cp "$moddir/modules.builtin" "/initramfs/lib/modules/$kv/modules.builtin" \
         2>/dev/null || true; \
     : > /tmp/ff-mods.lines; \
-    for m in virtio virtio_ring virtio_pci virtio_net virtio_blk e1000e igb \
+    for m in af_packet virtio virtio_ring virtio_pci virtio_net virtio_blk e1000e igb \
         r8169 ixgbe tg3 nvme; do \
         line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
         [ -n "$line" ] || continue; \

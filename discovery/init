@@ -68,7 +68,7 @@ if [ "${FF_SKIP_NET:-0}" != "1" ]; then
     # initramfs at build time (modules.dep + modules.builtin ship with it).
     # Missing modules are fine — the driver may be built into the kernel or
     # already bound; busybox modprobe resolves .ko.gz in userspace.
-    for drv in virtio_net virtio_pci virtio_blk virtio virtio_ring e1000e igb \
+    for drv in af_packet virtio_net virtio_pci virtio_blk virtio virtio_ring e1000e igb \
         r8169 ixgbe tg3 nvme; do
         modprobe "$drv" 2>/dev/null || true
     done
