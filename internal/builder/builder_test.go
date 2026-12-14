@@ -163,8 +163,9 @@ func TestBuildContainerfileSuccess(t *testing.T) {
 	if !runner.hasCall("buildah", "umount") || !runner.hasCall("buildah", "rm") {
 		t.Error("missing buildah umount/rm teardown calls")
 	}
-	// bud must carry the unprivileged-container flags (netavark is
-	// unavailable inside the FastFarm container; see buildah.go).
+	// bud must carry the chroot-isolation + host-network flags (netavark is
+	// installed in the runtime image now, but --network=host keeps builds off
+	// any bridge setup; see buildah.go).
 	if !runner.hasCall("buildah", "bud", "--isolation=chroot", "--network=host") {
 		t.Error("buildah bud missing --isolation=chroot/--network=host flags")
 	}
