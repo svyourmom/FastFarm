@@ -8,7 +8,7 @@
 
 - A Linux host on the same Layer-2 network (VLAN/subnet) as the bare-metal nodes you want to boot.
 - Docker and Docker Compose v2 (`docker compose`).
-- At least one target node with PXE/Network Boot enabled in BIOS/UEFI.
+- At least one target node with PXE/Network Boot enabled in BIOS/UEFI. *(Current v1 MVP limitation: host and target node must share the same CPU architecture — e.g. `x86_64` host for `x86_64` nodes, `arm64` host for `arm64` nodes. Mixed-arch PXE is planned next.)*
 - An existing router/DHCP server configured to point PXE boot requests (DHCP Options `66` and `67`) at your FastFarm host IP.
 
 ---
@@ -44,7 +44,7 @@ docker compose up -d
 2. **PXE Boot Services Start**: Embedded TFTP (`UDP/69`) and HTTP (`TCP/8080`) bind automatically and stage BIOS (`undionly.kpxe`) and UEFI (`ipxe.efi`) bootloaders.
 3. **Built-In Images Ready**:
    - The **Discovery OS** is bundled inside the container and staged to `/data/discovery/` immediately.
-   - The **Default Starter Image** (`default`) is automatically prepared into `/data/images/default/` on first launch.
+   - The **Default Starter Image** (`default`) is automatically prepared into `/data/images/default/` on first launch (takes ~1–2 minutes on first run; live build progress is visible on the **Logs** page and in `docker compose logs`).
 4. **Startup Log Output**: Running `docker compose logs -f fastfarm` prints a clear banner:
    ```text
    FastFarm ready
@@ -69,7 +69,8 @@ Open `http://<host-ip>:8080` in your browser. No login is required.
    - **Router DHCP Settings Card**: Displays the exact values to set in your router's DHCP server:
      - **Option 66 (TFTP / Next-Server)**: `<host-ip>`
      - **Option 67 (Bootfile Name)**: `ipxe.efi` (UEFI) or `undionly.kpxe` (Legacy BIOS)
-2. *(Optional)* **Default SSH Key**: Paste your SSH public key in the quick-setup banner (or set `FF_SSH_PUBKEY` in Compose) so every node booting the default image accepts your SSH login automatically.
+2. *(Optional)* **Default SSH Key**: Click `+ Set Default SSH Key` in the top **System Health** bar (or set `FF_SSH_PUBKEY` in Compose) so every node booting the default image accepts your SSH login automatically.
+3. *(Optional)* Open the **Logs** page (`/logs`) if you want to watch the first-run `default` image build or live TFTP/HTTP boot requests in real time without running `docker compose logs`.
 
 Once all indicators on the **PXE** page (and top **System Health** bar) are green and your router points PXE at `<host-ip>`, FastFarm is ready to boot nodes.
 
@@ -118,6 +119,6 @@ You know with certainty that a node has booted into at least the default image w
 
 ## 7. Troubleshooting Quick Reference
 
-- **Node never appears in Live PXE Activity Feed**: Check the **PXE** page to confirm TFTP (`UDP/69`) is green, verify your router's DHCP Option 66 (`next-server`) matches `<host-ip>` and Option 67 matches your node's boot mode (`ipxe.efi` for UEFI, `undionly.kpxe` for BIOS), and ensure the host firewall allows `UDP/69` and `TCP/8080`.
-- **Node stuck in `Discovering`**: Check the Live PXE Activity Feed for HTTP fetch errors; ensure `FF_BIND_INTERFACE` resolved to the interface facing the compute nodes (not a Tailscale/Docker/loopback interface).
-- **Node stuck in `Booting` (never turns `Online`)**: Confirm the node's booted OS can reach `http://<host-ip>:8080/api/v1/nodes/{mac}/ready` and check serial/console output on the node.
+- **Node never appears in Live PXE Activity Feed**: Open the **Logs** page (`/logs`) to see raw TFTP `RRQ`/`OACK` and HTTP `/boot/...` requests, check the **PXE** page to confirm TFTP (`UDP/69`) is green, verify your router's DHCP Option 66 (`next-server`) matches `<host-ip>` and Option 67 matches your node's boot mode (`ipxe.efi` for UEFI, `undionly.kpxe` for BIOS), and ensure the host firewall allows `UDP/69` and `TCP/8080`.
+- **Node stuck in `Discovering`**: Check the **Logs** page and Live PXE Activity Feed for HTTP fetch or `checkin` errors; ensure `FF_BIND_INTERFACE` resolved to the interface facing the compute nodes (not a Tailscale/Docker/loopback interface).
+- **Node stuck in `Booting` (never turns `Online`)**: Check the **Logs** page for `GET /assets/<id>/rootfs.squashfs` and `ready` callbacks, confirm the node's booted OS can reach `http://<host-ip>:8080/api/v1/nodes/{mac}/ready`, and check serial/console output (`tty0` / `ttyS0,115200`) on the node.

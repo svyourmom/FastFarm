@@ -2,8 +2,10 @@
 
 [![CI](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml/badge.svg)](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml)
 
-> **🚧 Work in Progress — Not Ready for Testing**
-> FastFarm is under active implementation: the Wave 1 foundation is merged (domain engine, SQLite store, event bus, PXE/TFTP services, Discovery OS scripts, embedded Web UI) and CI is green — but the API wiring and container packaging (Wave 2C / Wave 3) are still in progress, so there is no runnable server yet and the published container image referenced below has not been built. Do not attempt to test or deploy it. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for the execution plan and current status.
+> **🚀 Alpha / Early Testing — End-to-End Netboot Verified (`x86_64` UEFI)**
+> All MVP waves (0–3 + hardening & live Logs page) are merged on `main`, CI publishes multi-arch container images to `ghcr.io/svyourmom/fastfarm:latest`, and the full UEFI PXE → Discovery OS → `default` image → `switch_root` → `sshd` lifecycle has been verified on live `x86_64` infrastructure.
+>
+> **Current scope & caveats**: PXE booting is currently **same-architecture only** (`x86_64` host boots `x86_64` nodes; `arm64` host boots `arm64` nodes — mixed-arch PXE is the next priority). Legacy BIOS (`undionly.kpxe`), `arm64` bare-metal netboot, and custom OCI/Git image netbooting are implemented and unit/E2E-tested but still pending live-hardware verification. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for current milestone status and the post-MVP queue.
 
 **FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single container image via Docker Compose (`network_mode: host`).
 
@@ -23,7 +25,9 @@ docker compose up -d
 docker compose logs -f fastfarm
 ```
 
-Open `http://<host-ip>:8080` in your browser, check the **PXE** page for health and your router's Option `66`/`67` values, and PXE-boot your first node.
+Open `http://<host-ip>:8080` in your browser, check the **PXE** page for health and your router's Option `66`/`67` values, watch the **Logs** page on first launch while the built-in `default` image builds (~1–2 min), and PXE-boot your first node.
+
+*(Note: `docker-compose.yml` sets `privileged: true` so the bundled `buildah` image builder can assemble rootfs images inside the container.)*
 
 See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the full step-by-step workflow and [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) for the architecture, API, data model, and roadmap.
 
@@ -38,17 +42,20 @@ FastFarm follows a **Modular Monolith (Ports & Adapters)** architecture with an 
 - `cmd/fastfarm/` — Entrypoint, configuration, and dependency wiring
 - `internal/core/` — Node lifecycle state machine, hardware tagger, deterministic tag-scoring engine
 - `internal/events/` — In-process pub/sub bus feeding the Live PXE Activity Feed (SSE)
-- `internal/pxe/` — Embedded TFTP (`UDP/69`), iPXE script renderer, PXE health diagnostics
-- `internal/builder/` — `ImageBuilder` interface + MVP OCI-to-SquashFS pipeline
+- `internal/logring/` — Bounded in-memory server log ring backing `GET /api/v1/logs` and the Logs view
+- `internal/pxe/` — Embedded TFTP (`UDP/69`, RFC 2347 OACK), `autoexec.ipxe` + dynamic iPXE renderer, PXE health diagnostics
+- `internal/builder/` — `ImageBuilder` interface + OCI/Containerfile-to-SquashFS pipeline + built-in `default` starter image prep
 - `internal/gitsync/` — Git repository sync for declarative `image.yaml` + `Containerfile` definitions
 - `internal/store/` — SQLite (WAL) persistence and migrations
-- `internal/api/` — Management REST API and embedded Web UI server
+- `internal/api/` — Management REST API, node boot/checkin/ready endpoints, and embedded Web UI server
 - `discovery/` — Reproducible Discovery OS `initramfs` build
-- `web/` — Embedded single-page Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering)
+- `packaging/` — Container entrypoint, built-in `default` starter image `Containerfile`, and Discovery recipe drift check
+- `web/` — Embedded single-page Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering WIP, Logs)
 - `examples/images/` — Community OCI image recipes (`image.yaml` + `Containerfile`)
 
-## Roadmap Highlights (v2+)
+## Roadmap Highlights (Next Up & v2+)
 
+- **Mixed-Arch PXE (Priority 1 — Next Up)**: Boot both `x86_64` and `arm64` target nodes from either an `amd64` or `arm64` FastFarm host using multi-arch prebuilt Discovery/default bundles and architecture-aware iPXE chainloading.
 - **Kubernetes (K8s) Clustering**: Boot bare-metal nodes directly into a Day-1 ready K8s cluster for benchmarking and Helm installs, with turnkey **NVIDIA GPU Operator** and **AMD ROCm GPU Operator** options.
 - **Dual-Network & Router Helpers**: Separate management and provisioning networks, optional built-in DHCP/ProxyDHCP, and guided/automated router DHCP Option `66`/`67` setup.
 - **Image Import & Export**: QCOW2/raw disk image ingest and portable `.tar.zst` bundles.

@@ -1,6 +1,8 @@
 # FastFarm — Work-Splitting Method, Repository Layout & Execution Plan
 
-> **Purpose**: Defines *how* FastFarm MVP (`M1`–`M4`) is decomposed into parallel, conflict-free workstreams, specifies the exact repository and package layout, and documents the verification gates required before merging each slice.
+> **Purpose**: Defines *how* FastFarm is decomposed into conflict-free workstreams, documents the repository and package layout, tracks milestone/wave status, and specifies the verification gates required before merging each slice.
+>
+> **Current Status**: ✅ **MVP Waves 0–3 + Real-Boot Hardening (3.5–3.7) & Logs Page Complete.** First end-to-end UEFI PXE netboot (`TFTP OACK` → `ipxe.efi` → `autoexec.ipxe` → Discovery OS → `checkin` → `default` image → `switch_root` → `sshd`) verified on live `x86_64` infrastructure. Execution now follows **Plan-First Feature Slices** (`docs/PLANS/<feature>.md`, see Section 5–6).
 
 ---
 
@@ -82,6 +84,9 @@ FastFarm/
 │   ├── events/                          # [W1C] In-process pub/sub bus
 │   │   ├── bus.go                       # Thread-safe Subscribe/Publish + bounded ring buffer (last 200)
 │   │   └── bus_test.go
+│   ├── logring/                         # [Post-W3] Bounded in-memory server log ring
+│   │   ├── ring.go                      # io.Writer tee backing GET /api/v1/logs & /logs page
+│   │   └── ring_test.go
 │   ├── pxe/                             # [W1D] Network detect, TFTP, iPXE, health
 │   │   ├── netdetect.go                 # Auto-detect primary LAN NIC/IPv4 (skip lo/docker/tailscale)
 │   │   ├── tftp.go                      # Embedded UDP/69 TFTP server + port conflict reporting + counters
@@ -109,8 +114,15 @@ FastFarm/
 ├── discovery/                           # [W1E] Bundled Discovery OS & node ready agent
 │   ├── Dockerfile.discovery             # Builds minimal Alpine/BusyBox initramfs (< 40 MB)
 │   ├── init                             # PID 1 boot script (bring up DHCP, run scanner, POST checkin, reboot)
+│   ├── default.script                   # BusyBox udhcpc event script
 │   ├── scan.sh                          # Collects CPU, RAM, PCI/GPU, NICs, block devices, DMI -> JSON
-│   └── fastfarm-ready.sh                # Boot-ready callback + 30s heartbeat script for target OS images
+│   └── fastfarm-ready.sh                # Contract reference for boot-ready callback + heartbeat
+├── packaging/                           # [W3A] Runtime container entrypoint & built-in default image
+│   ├── docker-entrypoint.sh             # Stages bootloaders + Discovery OS into /data on startup
+│   ├── check-discovery-drift.sh         # CI guard keeping Dockerfile Stage 3 & Dockerfile.discovery in sync
+│   └── default-image/                   # Built-in default starter image (Containerfile + fastfarm-ready.sh)
+├── test/e2e/                            # [W3B] End-to-end lifecycle & contract verification suite
+├── docs/PLANS/                          # Plan-first feature slice specs (e.g. logs-page.md, mixed-arch-pxe.md)
 └── web/                                 # [W1F] Embedded Web UI (detailed in docs/UI_LAYOUT.md)
     ├── embed.go
     └── src/ ...
@@ -130,9 +142,19 @@ To keep frontend and backend tracks aligned with both [DESIGN_SPEC.md](./DESIGN_
 
 ---
 
-## 4. Detailed Wave & Track Breakdown
+## 4. MVP Wave & Track Ledger *(Completed)*
 
-### Wave 0 — Contract Freeze & Repo Scaffold *(Serial, 1 PR)*
+All MVP waves (`M1`–`M4`) plus real-hardware boot hardening (`Waves 3.5–3.7`) and the `/logs` troubleshooting view are merged on `main`:
+
+| Wave | Scope | Status |
+| :--- | :--- | :--- |
+| **Wave 0** | Contract freeze (`go.mod`, `internal/core/{types,ports,dto}.go`, `001_init.sql`) | ✅ Merged |
+| **Wave 1 (1A–1F)** | Core engine, SQLite WAL store, event bus, PXE/TFTP, Discovery OS, embedded Web UI | ✅ Merged |
+| **Wave 2 (2A–2C)** | Image builder (`buildah`/`skopeo`/`mksquashfs`), Git sync, API + `cmd/fastfarm` wiring | ✅ Merged |
+| **Wave 3 (3A–3B)** | Multi-stage `Dockerfile`, iPXE bootloaders, default starter image, E2E suite (`test/e2e/`) | ✅ Merged |
+| **Waves 3.5–3.7** | Production wiring, `autoexec.ipxe`, `/boot/ssh_pubkey`, Logs page (`/logs`), RFC 2347 TFTP `OACK`, real-hardware initramfs (`ld-musl`, NIC/NVMe/`af_packet` module closure, `ttyS0` console, `deconfig` link-up), SQLite `default` image registration | ✅ Merged & `x86_64` UEFI Netboot Verified |
+
+### Wave 0 — Contract Freeze & Repo Scaffold *(Serial, 1 PR — ✅ Done)*
 - **Owns**: `go.mod`, `Makefile`, `internal/core/types.go`, `internal/core/ports.go`, `internal/store/migrations/001_init.sql`
 - **Deliverables**:
   - Go module initialized (`go 1.23`), SQLite driver selected (recommend pure-Go `modernc.org/sqlite` so cross-arch `linux/amd64` + `linux/arm64` static builds need no CGO).
@@ -186,15 +208,42 @@ To keep frontend and backend tracks aligned with both [DESIGN_SPEC.md](./DESIGN_
 
 ---
 
-## 5. How to Execute This Plan (Modern Agent Workflow)
+## 5. How to Execute Changes (Modern Agent Workflow)
 
-Rather than a single unattended bash loop (`while :; do ...`), execute this plan using a **Coordinator + Specialized Workers + Verifier** model:
+With the greenfield MVP waves complete, ongoing work transitions from monolithic wave buildout to **Plan-First Feature Slices** (matching the pattern established in [docs/PLANS/logs-page.md](./PLANS/logs-page.md)):
 
-1. **Run Wave 0 directly** and verify `go build ./...` passes before spawning parallel workers.
-2. **Fan out Wave 1 tracks in isolated branches/worktrees** — each worker receives:
-   - Its exact track scope & owned paths from Section 4,
-   - The normative docs (`GETTING_STARTED.md`, `DESIGN_SPEC.md`, `UI_LAYOUT.md`, `WORK_PLAN.md`),
-   - The frozen `internal/core/types.go` and `ports.go` contracts,
-   - Its exact exit verification command.
-3. **Gate every merge on a fresh-context Verifier**: Run the track's test gate + verify no files outside the track's owned paths were modified + check contract compliance.
-4. **Repeat for Wave 2**, then run **Wave 3** integration & E2E verification.
+1. **Plan First (`docs/PLANS/<feature>.md`)**:
+   - Write a short, concrete design/execution plan before coding non-trivial features: scope, contract changes (`internal/core` / schema / API DTOs), disjoint file ownership per parallel track (if any), and explicit exit verification gates.
+   - Review the plan against [GETTING_STARTED.md](./GETTING_STARTED.md), [DESIGN_SPEC.md](./DESIGN_SPEC.md), and [UI_LAYOUT.md](./UI_LAYOUT.md).
+2. **Execute in Isolated Branches/Worktrees**:
+   - Run single-track fixes directly, or fan out multi-track features across disjoint paths in separate worktrees using the **Coordinator + Specialized Workers + Verifier** model.
+   - Update normative docs in the same PR/slice whenever user-facing behavior or contracts change (`CONTRIBUTING.md` Rule 1).
+3. **Deterministic Verification Gates**:
+   - Automated: `gofmt`, `go vet ./...`, `go test -race ./...`, `./packaging/check-discovery-drift.sh`, and `npm run typecheck && npm run build` (when `web/` changes).
+   - **Live Hardware / VM Smoke Gate** *(required for any TFTP, iPXE, Discovery OS, initramfs, or default-image change)*:
+     - [x] `x86_64` UEFI: TFTP `OACK` → `ipxe.efi` → `autoexec.ipxe` → Discovery OS → `checkin` → `default` image → `switch_root` → `sshd` reachable
+     - [ ] `x86_64` UEFI: SSH public key injection (`HealthBar` → `/boot/ssh_pubkey` → `ssh root@<ip>`) + green **Online** status verified
+     - [ ] `x86_64` Legacy BIOS (`undionly.kpxe`): full Discovery → `default` → **Online**
+     - [ ] `arm64` UEFI: full Discovery → `default` → **Online**
+     - [ ] Custom OCI / Git image build → tag match → boot → **Online**
+
+---
+
+## 6. Post-MVP Execution Queue
+
+### Immediate — v1.0 Stabilization & Contract Polish
+- **Default image source-hash stamp** (`internal/builder/default_image.go`): Store `.source-sha256` alongside `/data/images/default/` artifacts so container upgrades with an updated `Containerfile` automatically rebuild `default` instead of reusing stale cached artifacts.
+- **Builtin image source contract** (`internal/core/types.go`, `internal/api/`, `web/`): Introduce `SourceBuiltin = "builtin"` (`source = 'builtin'`) for the registered `default` row and reject `DELETE /api/v1/images/{id}` on builtin images with `409 Conflict`.
+- **Live-verification pass**: Complete the remaining hardware/VM smoke checklist items above (SSH key login, BIOS, `arm64`, custom OCI/Git image boot).
+
+### Priority 1 (Next Up) — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host)
+- Author `docs/PLANS/mixed-arch-pxe.md` before implementation.
+- Decouple target node architecture from the FastFarm host architecture via CI-prebuilt multi-arch Discovery OS & `default` bundles, architecture-aware `autoexec.ipxe` (`?arch=${buildarch}`), per-arch `default` selection, and optional ProxyDHCP / DHCP Option 67 architecture guidance.
+
+### v2+ Roadmap Slices (from [DESIGN_SPEC.md §9](./DESIGN_SPEC.md#9-future-roadmap-v2))
+1. **Time Management (`/time`)** — Cluster time source of truth, per-node skew telemetry, stateless NTP config, opt-in hardware RTC sync.
+2. **Dual-Network, ProxyDHCP & Router Helpers** — Split management/provisioning interfaces + vendor router DHCP setup guides.
+3. **Node `warning` Flag & Diagnostics Boot** — Force dedicated diagnostics OS on flagged hardware.
+4. **Cross-Image Key Broker & Optional Auth/RBAC** — One-time boot-token secret delivery + optional login/roles.
+5. **Image Import/Export & Log Export** — QCOW2/raw ingest, `.tar.zst` bundles, filtered log export/shipping.
+6. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons.

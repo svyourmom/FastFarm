@@ -34,6 +34,7 @@ Every view shares a persistent two-part chrome: the **System Health & Preflight 
 |  ○ PXE           |                                                                |
 |  ○ Clustering    |                                                                |
 |      [WIP]       |                                                                |
+|  ○ Logs          |                                                                |
 |                  |                                                                |
 |  ──────────────  |                                                                |
 |  SSE: Connected  |                                                                |
@@ -246,6 +247,18 @@ Build status badges (Image Management):
 
 ---
 
+### 4.6 Logs (`/logs`)
+
+**Layout**: Full-width monospace server log console backed by `GET /api/v1/logs` (bounded in-memory ring buffer tee'd from Go's stdlib `log` output, capturing TFTP `RRQ`/`OACK`, HTTP boot/checkin/ready logs, and `buildah`/`skopeo`/`mksquashfs` build output).
+
+- **Toolbar Controls**:
+  - Live poll indicator (`Tailing · 2s`) with `Pause / Resume` toggle
+  - Substring filter input (filters visible lines client-side and shows `N of M lines` count)
+  - `Copy` and `Download (.log)` actions for the visible filtered output
+- **v2 Roadmap**: Filtered NDJSON/CSV export and continuous external log shipping (syslog / HTTP webhook).
+
+---
+
 ## 5. Frontend File Layout (`web/`)
 
 ```text
@@ -268,11 +281,18 @@ web/
     │   ├── StatusBadge.tsx       # Node & build status badges
     │   ├── TagPill.tsx           # Normalized #tag chips
     │   ├── CopyButton.tsx        # One-click copy with toast feedback
+    │   ├── ConfirmDialog.tsx     # Confirmation dialog for destructive actions
+    │   ├── EditImageModal.tsx    # Edit image metadata/tags/default modal
+    │   ├── GitRepos.tsx          # Connected Git repositories panel & sync trigger
+    │   ├── Icons.tsx             # Inline SVG icon set
+    │   ├── PreviewSelection.tsx  # Live tag-selection preview drawer
+    │   ├── Toast.tsx             # Transient status notifications
     │   └── ActivityFeed.tsx      # Live PXE Activity Feed panel
     └── pages/
         ├── DashboardPage.tsx     # Node Status Dashboard + Live PXE Feed
         ├── ImagesPage.tsx        # Image table, Git repos, modals, log viewer, preview
         ├── InventoryPage.tsx     # Inventory table + Node Inspector Drawer
         ├── PxePage.tsx           # PXE health, counters, Router DHCP card
-        └── ClusteringPage.tsx    # WIP placeholder view
+        ├── ClusteringPage.tsx    # WIP placeholder view
+        └── LogsPage.tsx          # Live server-log tail console (/logs)
 ```
