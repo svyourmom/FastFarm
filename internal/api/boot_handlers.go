@@ -250,7 +250,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		BaseURL:    base,
 		KernelPath: "/assets/discovery/" + discoveryAssetKernel,
 		InitrdPath: "/assets/discovery/" + discoveryAssetInitrd,
-		KernelArgs: "FF_SERVER=" + base,
+		KernelArgs: "console=ttyS0,115200 console=tty0 earlyprintk=efi FF_SERVER=" + base,
 	}
 
 	node, err := s.st.GetNodeByMAC(ctx, mac)

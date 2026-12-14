@@ -24,19 +24,10 @@
 
 set -u
 
-SCRIPT_DIR=$(dirname "$0")
+PATH="${PATH:-/bin:/sbin:/usr/bin:/usr/sbin}:/bin:/sbin:/usr/bin:/usr/sbin"
+export PATH
 
-# Resolve FF_SERVER from the environment, else from a kernel command-line arg.
-server="${FF_SERVER:-}"
-if [ -z "$server" ]; then
-    server=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null |
-        grep '^FF_SERVER=' | tail -n 1 | cut -d= -f2-)
-fi
-case "$server" in
-    http://* | https://*) base="$server" ;;
-    "") base="" ;;
-    *) base="http://$server" ;;
-esac
+SCRIPT_DIR=$(dirname "$0")
 
 # ------------------------------------------------- 1. pseudo-filesystems
 
@@ -55,6 +46,19 @@ fi
 rm -f /tmp/.ff-tmpfs-probe 2>/dev/null || true
 hostname fastfarm-discovery 2>/dev/null || true
 
+# Resolve FF_SERVER from the environment, else from /proc/cmdline (mounted above).
+server="${FF_SERVER:-}"
+if [ -z "$server" ]; then
+    server=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null |
+        grep '^FF_SERVER=' | tail -n 1 | cut -d= -f2-)
+fi
+case "$server" in
+    http://* | https://*) base="$server" ;;
+    "") base="" ;;
+    *) base="http://$server" ;;
+esac
+echo "fastfarm: discovery starting (FF_SERVER=${base:-<unset>})" >&2
+
 # ------------------------------------------------------------ 2. networking
 
 ifconfig lo up 2>/dev/null || ip link set lo up 2>/dev/null || true
@@ -69,14 +73,27 @@ if [ "${FF_SKIP_NET:-0}" != "1" ]; then
         modprobe "$drv" 2>/dev/null || true
     done
 
+    nic_found=0
+    lease_ok=0
     for path in /sys/class/net/*; do
         [ -d "$path" ] || continue
         name=${path##*/}
         [ "$name" = "lo" ] && continue
+        nic_found=1
+        echo "fastfarm: trying DHCP on $name" >&2
         # Try each NIC briefly; the first one to get a lease wins.
-        udhcpc -i "$name" -n -q -t 5 \
-            -s /usr/share/udhcpc/default.script 2>/dev/null && break || true
+        if udhcpc -i "$name" -n -q -t 5 \
+            -s /usr/share/udhcpc/default.script; then
+            lease_ok=1
+            echo "fastfarm: DHCP lease acquired on $name" >&2
+            break
+        fi
     done
+    if [ "$nic_found" = "0" ]; then
+        echo "fastfarm: WARNING no non-loopback NICs found in /sys/class/net" >&2
+    elif [ "$lease_ok" = "0" ]; then
+        echo "fastfarm: WARNING no DHCP lease obtained on any NIC" >&2
+    fi
 fi
 
 # ------------------------------------------------- 3. scan + checkin POST
@@ -93,15 +110,18 @@ is_num_delay || delay=1
 checkin_ok=0
 while :; do
     if [ -n "$base" ] && [ -n "$json" ]; then
+        echo "fastfarm: POST $base/api/v1/checkin (attempt $((attempt + 1)))" >&2
         # busybox wget and GNU wget both support --post-data; -T bounds each
         # attempt so a black-holed server cannot stall the boot forever.
-        if wget -q -T 10 -O /dev/null \
+        if wget -T 10 -O /dev/null \
             --header 'Content-Type: application/json' \
             --post-data "$json" \
-            "$base/api/v1/checkin" 2>/dev/null; then
+            "$base/api/v1/checkin"; then
             checkin_ok=1
             break
         fi
+    else
+        echo "fastfarm: skipping checkin (base=${base:-<empty>} json_len=${#json})" >&2
     fi
     attempt=$((attempt + 1))
     [ "$attempt" -ge "${FF_MAX_ATTEMPTS:-6}" ] && break

@@ -103,7 +103,7 @@ func TestNodeLifecycleSevenSteps(t *testing.T) {
 			t.Fatalf("status = %d, want 200", status)
 		}
 		want := "#!ipxe\n" +
-			"kernel " + h.baseURL + "/assets/discovery/vmlinuz FF_SERVER=" + h.baseURL + "\n" +
+			"kernel " + h.baseURL + "/assets/discovery/vmlinuz console=ttyS0,115200 console=tty0 earlyprintk=efi FF_SERVER=" + h.baseURL + "\n" +
 			"initrd " + h.baseURL + "/assets/discovery/initrd.img\n" +
 			"boot"
 		if body != want {
