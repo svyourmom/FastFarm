@@ -128,34 +128,40 @@ export function HealthBar() {
   const goPxe = () => navigate('/pxe');
 
   return (
-    <header className="flex h-10 shrink-0 items-center gap-2 overflow-x-auto border-b border-slate-800 bg-slate-950 px-3 whitespace-nowrap">
-      <button type="button" onClick={goPxe} className={pill} title={`Serving on ${health.interface}`}>
-        <span className="font-mono text-slate-300">{health.interface}</span>
-        <span className="font-mono">{health.ip_address}</span>
-      </button>
+    <header className="flex h-10 shrink-0 items-center gap-2 border-b border-slate-800 bg-slate-950 px-3 whitespace-nowrap">
+      {/* Only the pills scroll on narrow screens. The overflow container must not
+          wrap the SSH control: an overflow-x-auto ancestor computes overflow-y to
+          auto and clips the popover's absolutely-positioned box away (it rendered
+          entirely below the header's 40px clip box, so clicks looked dead). */}
+      <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
+        <button type="button" onClick={goPxe} className={pill} title={`Serving on ${health.interface}`}>
+          <span className="font-mono text-slate-300">{health.interface}</span>
+          <span className="font-mono">{health.ip_address}</span>
+        </button>
 
-      <button type="button" onClick={goPxe} className={pill} title={health.tftp.error ?? health.tftp.addr}>
-        TFTP <ServiceStatusBadge state={health.tftp.state} label={health.tftp.state} />
-      </button>
+        <button type="button" onClick={goPxe} className={pill} title={health.tftp.error ?? health.tftp.addr}>
+          TFTP <ServiceStatusBadge state={health.tftp.state} label={health.tftp.state} />
+        </button>
 
-      <button type="button" onClick={goPxe} className={pill} title={health.http.error ?? health.http.addr}>
-        HTTP <ServiceStatusBadge state={health.http.state} label={health.http.state} />
-      </button>
+        <button type="button" onClick={goPxe} className={pill} title={health.http.error ?? health.http.addr}>
+          HTTP <ServiceStatusBadge state={health.http.state} label={health.http.state} />
+        </button>
 
-      <button type="button" onClick={goPxe} className={pill} title="iPXE bootloaders (undionly.kpxe / ipxe.efi)">
-        Boot:{' '}
-        <Ok ok={health.bootloaders_bios === 'ready'} label="BIOS" />
-        <span className="text-slate-700">|</span>
-        <Ok ok={health.bootloaders_uefi === 'ready'} label="UEFI" />
-      </button>
+        <button type="button" onClick={goPxe} className={pill} title="iPXE bootloaders (undionly.kpxe / ipxe.efi)">
+          Boot:{' '}
+          <Ok ok={health.bootloaders_bios === 'ready'} label="BIOS" />
+          <span className="text-slate-700">|</span>
+          <Ok ok={health.bootloaders_uefi === 'ready'} label="UEFI" />
+        </button>
 
-      <button type="button" onClick={goPxe} className={pill} title="Discovery OS + default image staging">
-        Assets: <Ok ok={health.discovery_os === 'ready'} label="Disc" />
-        <span className="text-slate-700">|</span>
-        <Ok ok={health.default_image === 'ready'} label="Default" />
-      </button>
+        <button type="button" onClick={goPxe} className={pill} title="Discovery OS + default image staging">
+          Assets: <Ok ok={health.discovery_os === 'ready'} label="Disc" />
+          <span className="text-slate-700">|</span>
+          <Ok ok={health.default_image === 'ready'} label="Default" />
+        </button>
+      </div>
 
-      <div className="ml-auto flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
         <SshKeyControl pubkey={settings?.ssh_pubkey ?? ''} onSaved={() => refreshSettings()} />
         <Link
           to="/pxe"
