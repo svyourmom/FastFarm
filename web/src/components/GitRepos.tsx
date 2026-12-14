@@ -1,13 +1,16 @@
 /**
  * GitRepos — "Connected Git Repositories" section of /images (UI_LAYOUT §4.2):
- * list + Connect Git Repo modal + Sync All (POST /api/v1/git/sync).
+ * list + Connect Git Repo modal + Sync All (POST /api/v1/git/sync) +
+ * Delete repo (DELETE /api/v1/git/repos/{id}) behind a confirm dialog.
  */
 
 import { useState } from 'react';
-import { createGitRepo, listGitRepos, syncGitRepos } from '../api/client';
+import { createGitRepo, deleteGitRepo, listGitRepos, syncGitRepos } from '../api/client';
+import type { GitRepo } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
 import { relTime, shortSha } from '../lib/format';
-import { IconGit, IconPlus, IconRefresh } from './Icons';
+import { ConfirmDialog } from './ConfirmDialog';
+import { IconGit, IconPlus, IconRefresh, IconTrash } from './Icons';
 import { toast } from './Toast';
 
 function ConnectRepoModal({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: () => void }) {
@@ -86,6 +89,8 @@ export function GitReposSection() {
   const { data, loading, refresh } = useQuery(listGitRepos, [], { pollMs: 30_000 });
   const [showConnect, setShowConnect] = useState(false);
   const [syncing, setSyncing] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<GitRepo | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   const repos = data?.repos ?? [];
 
@@ -99,6 +104,21 @@ export function GitReposSection() {
       toast(e instanceof Error ? e.message : 'Sync failed', 'error');
     } finally {
       setSyncing(false);
+    }
+  };
+
+  const doDelete = async () => {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    try {
+      await deleteGitRepo(deleteTarget.id);
+      toast(`Disconnected ${deleteTarget.url}`, 'success');
+      setDeleteTarget(null);
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to disconnect repository', 'error');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -133,7 +153,9 @@ export function GitReposSection() {
           <p className="p-2 text-xs text-slate-500">Loading repositories…</p>
         ) : repos.length === 0 ? (
           <p className="p-2 text-xs text-slate-500">
-            No repositories connected yet — declarative image definitions live here in v1.1+.
+            No repositories connected yet — each repo needs an{' '}
+            <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-300">image.yaml</code>{' '}
+            at its root describing the images to import (see <code className="font-mono text-[10px]">examples/images/</code>).
           </p>
         ) : (
           <ul className="flex flex-col gap-2">
@@ -152,12 +174,30 @@ export function GitReposSection() {
                 <span className="text-slate-500">synced {relTime(r.last_synced_at)}</span>
                 <span className="text-slate-600">· every {r.poll_interval_sec}s</span>
                 {r.last_error && <span className="text-red-400">⚠ {r.last_error}</span>}
+                <button
+                  type="button"
+                  aria-label={`Disconnect ${r.url}`}
+                  onClick={() => setDeleteTarget(r)}
+                  className="ml-auto inline-flex items-center gap-1 rounded-md border border-slate-700 px-2 py-1 text-[11px] text-slate-300 hover:border-red-500 hover:text-red-400"
+                  title="DELETE /api/v1/git/repos/{id}"
+                >
+                  <IconTrash className="!size-3" /> Delete
+                </button>
               </li>
             ))}
           </ul>
         )}
       </div>
       <ConnectRepoModal open={showConnect} onClose={() => setShowConnect(false)} onDone={refresh} />
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={`Disconnect ${deleteTarget?.url ?? ''}?`}
+        body="The repository is removed from FastFarm and stops being polled. Images already imported from it keep their built artifacts and rows."
+        confirmLabel="Disconnect"
+        busy={deleting}
+        onConfirm={doDelete}
+        onCancel={() => setDeleteTarget(null)}
+      />
     </section>
   );
 }

@@ -139,6 +139,12 @@ export async function createGitRepo(req: CreateGitRepoRequest): Promise<GitRepo>
   return USE_MOCKS ? mockApi.createGitRepo(req) : request<GitRepo>('/git/repos', jsonPost(req));
 }
 
+/** DELETE /api/v1/git/repos/{id} — disconnect a repo (204; 404 if unknown). */
+export async function deleteGitRepo(id: string): Promise<void> {
+  if (USE_MOCKS) return mockApi.deleteGitRepo(id);
+  await request<void>(`/git/repos/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 /** POST /api/v1/git/sync — response shape assumed to be GitRepoListResponse. */
 export async function syncGitRepos(): Promise<GitRepoListResponse> {
   return USE_MOCKS ? mockApi.syncGitRepos() : request<GitRepoListResponse>('/git/sync', jsonPost());

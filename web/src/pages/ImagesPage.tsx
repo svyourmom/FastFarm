@@ -1,9 +1,12 @@
 /**
  * Images (/images) — OCI/Containerfile image catalog (docs/UI_LAYOUT.md §4).
  *
- * Table shows all 4 build statuses; actions: build (POST /images/{id}/build),
- * live logs (GET /images/{id}/logs), delete (default image is protected).
- * "New Image" modal posts POST /api/v1/images.
+ * Table shows all 4 build statuses; actions: build (POST /images/{id}/build —
+ * builtin images ship prebuilt and cannot be rebuilt), live logs
+ * (GET /images/{id}/logs), delete (default image is protected). The
+ * "New Image" modal posts POST /api/v1/images with an arch selector, an
+ * OCI-reference vs inline-Containerfile source toggle, and tag chips with a
+ * per-tag Required toggle.
  */
 
 import { useState } from 'react';
@@ -21,18 +24,29 @@ import { ConfirmDialog } from '../components/ConfirmDialog';
 import { EditImageModal } from '../components/EditImageModal';
 import { GitReposSection } from '../components/GitRepos';
 import { PreviewSelectionDrawer } from '../components/PreviewSelection';
-import { IconPlayCircle, IconPlus, IconStar, IconTerminal, IconTrash } from '../components/Icons';
+import { IconPlayCircle, IconPlus, IconStar, IconTerminal, IconTrash, IconX } from '../components/Icons';
 import { BuildStatusBadge } from '../components/StatusBadge';
 import { TagPill } from '../components/TagPill';
 import { toast } from '../components/Toast';
 
 // --- New Image modal ---------------------------------------------------------
 
+/**
+ * Source-mode selector for the create/edit forms: exactly one of an OCI
+ * reference or an inline Containerfile. The inactive field is cleared on
+ * submit so toggling the mode can never leave a stale value behind (the
+ * API rejects images with both sources set).
+ */
+type SourceMode = 'oci' | 'containerfile';
+
 function NewImageModal({ open, onClose, onCreated }: { open: boolean; onClose: () => void; onCreated: (img: ImageDTO) => void }) {
   const [name, setName] = useState('');
+  const [arch, setArch] = useState('x86_64');
+  const [sourceMode, setSourceMode] = useState<SourceMode>('oci');
   const [ociRef, setOciRef] = useState('');
   const [containerfile, setContainerfile] = useState('');
-  const [tagsText, setTagsText] = useState('');
+  const [tags, setTags] = useState<ImageTagDTO[]>([]);
+  const [tagInput, setTagInput] = useState('');
   const [priority, setPriority] = useState('0');
   const [kernelArgs, setKernelArgs] = useState('');
   const [isDefault, setIsDefault] = useState(false);
@@ -40,20 +54,30 @@ function NewImageModal({ open, onClose, onCreated }: { open: boolean; onClose: (
 
   if (!open) return null;
 
+  const addTag = () => {
+    const raw = tagInput.trim().toLowerCase();
+    if (!raw) return;
+    const tag = raw.startsWith('#') ? raw : `#${raw}`;
+    if (tags.some((t) => t.tag === tag)) {
+      setTagInput('');
+      return;
+    }
+    setTags((ts) => [...ts, { tag, required: false }]);
+    setTagInput('');
+  };
+
   const submit = async () => {
     if (!name.trim()) return toast('Name is required', 'error');
-    if (!!ociRef.trim() === !!containerfile.trim())
-      return toast('Provide exactly one of OCI reference or Containerfile', 'error');
+    if (sourceMode === 'oci' && !ociRef.trim()) return toast('OCI reference is required', 'error');
+    if (sourceMode === 'containerfile' && !containerfile.trim()) return toast('Containerfile is required', 'error');
     setBusy(true);
     try {
-      const tags: ImageTagDTO[] = tagsText
-        .split(/[\s,]+/)
-        .filter(Boolean)
-        .map((t) => ({ tag: t.startsWith('#') ? t : `#${t}`, required: false }));
       const img = await createImage({
         name: name.trim(),
-        oci_ref: ociRef.trim() || undefined,
-        containerfile: containerfile.trim() || undefined,
+        arch,
+        // Exactly one source is submitted; the inactive field is cleared.
+        oci_ref: sourceMode === 'oci' ? ociRef.trim() : '',
+        containerfile: sourceMode === 'containerfile' ? containerfile.trim() : '',
         tags,
         priority: Number(priority) || 0,
         kernel_args: kernelArgs.trim() || undefined,
@@ -62,7 +86,8 @@ function NewImageModal({ open, onClose, onCreated }: { open: boolean; onClose: (
       toast(`Image "${img.name}" created (build pending)`, 'success');
       onCreated(img);
       onClose();
-      setName(''); setOciRef(''); setContainerfile(''); setTagsText(''); setPriority('0'); setKernelArgs(''); setIsDefault(false);
+      setName(''); setArch('x86_64'); setSourceMode('oci'); setOciRef(''); setContainerfile('');
+      setTags([]); setTagInput(''); setPriority('0'); setKernelArgs(''); setIsDefault(false);
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Failed to create image', 'error');
     } finally {
@@ -73,6 +98,12 @@ function NewImageModal({ open, onClose, onCreated }: { open: boolean; onClose: (
   const input =
     'w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none';
   const label = 'mb-1 block text-[11px] font-medium tracking-wide text-slate-400 uppercase';
+  const modeBtn = (active: boolean) =>
+    `flex-1 rounded-lg border px-2.5 py-1.5 text-sm transition-colors ${
+      active
+        ? 'border-cyan-500 bg-cyan-500/10 text-cyan-300'
+        : 'border-slate-700 text-slate-400 hover:border-slate-500 hover:bg-slate-800'
+    }`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
@@ -92,24 +123,106 @@ function NewImageModal({ open, onClose, onCreated }: { open: boolean; onClose: (
             <label className={label}>Name</label>
             <input className={input} value={name} onChange={(e) => setName(e.target.value)} placeholder="my-image" />
           </div>
-          <div>
-            <label className={label}>OCI reference</label>
-            <input className={`${input} font-mono text-xs`} value={ociRef} onChange={(e) => setOciRef(e.target.value)} placeholder="ghcr.io/org/image:tag" />
-          </div>
-          <div>
-            <label className={label}>Containerfile (inline)</label>
-            <textarea className={`${input} font-mono text-xs`} rows={4} value={containerfile} onChange={(e) => setContainerfile(e.target.value)} placeholder={'FROM alpine:3.20\nRUN apk add ...'} />
-          </div>
           <div className="grid grid-cols-2 gap-3">
             <div>
-              <label className={label}>Tags (space/comma separated)</label>
-              <input className={`${input} font-mono text-xs`} value={tagsText} onChange={(e) => setTagsText(e.target.value)} placeholder="#nvidia #cuda" />
+              <label className={label}>Architecture</label>
+              <select className={input} value={arch} onChange={(e) => setArch(e.target.value)}>
+                <option value="x86_64">x86_64</option>
+                <option value="arm64">arm64</option>
+              </select>
             </div>
             <div>
               <label className={label}>Priority (tie-breaker)</label>
               <input className={input} type="number" value={priority} onChange={(e) => setPriority(e.target.value)} />
             </div>
           </div>
+
+          <div>
+            <label className={label}>Source</label>
+            <div className="flex gap-2">
+              <button type="button" className={modeBtn(sourceMode === 'oci')} onClick={() => setSourceMode('oci')}>
+                OCI Reference
+              </button>
+              <button type="button" className={modeBtn(sourceMode === 'containerfile')} onClick={() => setSourceMode('containerfile')}>
+                Containerfile
+              </button>
+            </div>
+          </div>
+
+          {sourceMode === 'oci' ? (
+            <div>
+              <label className={label}>OCI reference</label>
+              <input className={`${input} font-mono text-xs`} value={ociRef} onChange={(e) => setOciRef(e.target.value)} placeholder="ghcr.io/org/image:tag" />
+              <p className="mt-1 text-[10px] text-slate-500">Pulled with skopeo and repacked into a bootable squashfs.</p>
+            </div>
+          ) : (
+            <div>
+              <label className={label}>Containerfile (inline)</label>
+              <textarea className={`${input} font-mono text-xs`} rows={5} value={containerfile} onChange={(e) => setContainerfile(e.target.value)} placeholder={'FROM alpine:3.20\nRUN apk add ...'} />
+              <p className="mt-1 text-[10px] text-slate-500">Built with buildah from the inline content.</p>
+            </div>
+          )}
+
+          {/* Tag chip editor with per-tag Required toggle */}
+          <div>
+            <label className={label}>Tags</label>
+            <div className="flex flex-wrap gap-1.5">
+              {tags.map((t) => (
+                <span
+                  key={t.tag}
+                  className={`inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 font-mono text-[11px] ring-1 ${
+                    t.required
+                      ? 'bg-amber-500/10 text-amber-300 ring-amber-500/40'
+                      : 'bg-slate-800 text-slate-300 ring-slate-700'
+                  }`}
+                >
+                  <label className="flex cursor-pointer items-center gap-1" title="Required tag — node must carry it to match this image">
+                    <input
+                      type="checkbox"
+                      checked={t.required}
+                      onChange={(e) =>
+                        setTags((ts) => ts.map((x) => (x.tag === t.tag ? { ...x, required: e.target.checked } : x)))
+                      }
+                      className="accent-amber-500"
+                    />
+                    {t.tag}
+                    {t.required && <span className="text-[9px] uppercase opacity-80">req</span>}
+                  </label>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${t.tag}`}
+                    onClick={() => setTags((ts) => ts.filter((x) => x.tag !== t.tag))}
+                    className="opacity-60 hover:opacity-100"
+                  >
+                    <IconX className="!size-3" />
+                  </button>
+                </span>
+              ))}
+              {tags.length === 0 && <span className="text-xs text-slate-500">No tags</span>}
+            </div>
+            <div className="mt-2 flex gap-2">
+              <input
+                className={`${input} font-mono text-xs`}
+                value={tagInput}
+                onChange={(e) => setTagInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addTag();
+                  }
+                }}
+                placeholder="#tag (Enter to add)"
+              />
+              <button
+                type="button"
+                onClick={addTag}
+                className="rounded-lg border border-slate-700 px-2.5 text-sm text-slate-300 hover:bg-slate-800"
+              >
+                Add
+              </button>
+            </div>
+          </div>
+
           <div>
             <label className={label}>Kernel args (optional)</label>
             <input className={`${input} font-mono text-xs`} value={kernelArgs} onChange={(e) => setKernelArgs(e.target.value)} placeholder="console=ttyS0 quiet" />
@@ -296,7 +409,19 @@ export function ImagesPage() {
                     <td className="px-4 py-2.5 text-xs text-slate-500">{relTime(img.updated_at)}</td>
                     <td className="px-4 py-2.5">
                       <div className="flex items-center gap-1.5">
-                        <button type="button" className={actionBtn} onClick={() => doBuild(img)} disabled={img.build_status === 'building'} title="POST /api/v1/images/{id}/build">
+                        <button
+                          type="button"
+                          className={actionBtn}
+                          onClick={() => doBuild(img)}
+                          disabled={img.build_status === 'building' || img.source === 'builtin'}
+                          title={
+                            img.source === 'builtin'
+                              ? 'Built-in images ship prebuilt and cannot be rebuilt'
+                              : img.build_status === 'building'
+                                ? 'Build already in progress'
+                                : 'POST /api/v1/images/{id}/build'
+                          }
+                        >
                           <IconPlayCircle className="!size-3.5" /> Build
                         </button>
                         <button type="button" className={actionBtn} onClick={() => setLogsFor(img)} title="GET /api/v1/images/{id}/logs">

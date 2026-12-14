@@ -1028,6 +1028,7 @@ export const mockApi = {
   async buildImage(id: string): Promise<ImageDTO> {
     await delay();
     const img = findImageOrThrow(id);
+    if (img.source === 'builtin') throw new Error('built-in images ship prebuilt and cannot be rebuilt');
     img.build_status = 'building';
     img.updated_at = nowISO();
     seedBuildLogs.set(img.id, '');
@@ -1092,6 +1093,12 @@ export const mockApi = {
     };
     state.repos.push(repo);
     return clone(repo);
+  },
+
+  async deleteGitRepo(id: string): Promise<void> {
+    await delay();
+    if (!state.repos.some((r) => r.id === id)) throw new Error('repository not found');
+    state.repos = state.repos.filter((r) => r.id !== id);
   },
 
   /** POST /api/v1/git/sync — no frozen response DTO; the list envelope is the safest shape. */

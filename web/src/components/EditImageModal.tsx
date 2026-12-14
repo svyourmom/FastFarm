@@ -1,7 +1,8 @@
 /**
  * EditImageModal — PATCH /api/v1/images/{id} (UI_LAYOUT §4.2):
- * name, oci_ref / Containerfile, #tag chip input with per-tag Required
- * toggle, priority, enabled switch, is_default switch.
+ * name, OCI-reference vs Containerfile source-mode toggle (exactly one
+ * source is submitted; the inactive field is cleared), #tag chip input with
+ * per-tag Required toggle, priority, enabled switch, is_default switch.
  */
 
 import { useState } from 'react';
@@ -9,6 +10,9 @@ import { updateImage } from '../api/client';
 import type { ImageDTO, ImageTagDTO } from '../api/types';
 import { IconX } from './Icons';
 import { toast } from './Toast';
+
+/** Which single source the form submits (mirrors ImagesPage's SourceMode). */
+type SourceMode = 'oci' | 'containerfile';
 
 interface Props {
   image: ImageDTO;
@@ -18,6 +22,7 @@ interface Props {
 
 export function EditImageModal({ image, onClose, onSaved }: Props) {
   const [name, setName] = useState(image.name);
+  const [sourceMode, setSourceMode] = useState<SourceMode>(image.oci_ref ? 'oci' : 'containerfile');
   const [ociRef, setOciRef] = useState(image.oci_ref ?? '');
   const [containerfile, setContainerfile] = useState(image.containerfile_path ?? '');
   const [tags, setTags] = useState<ImageTagDTO[]>(image.tags);
@@ -42,12 +47,16 @@ export function EditImageModal({ image, onClose, onSaved }: Props) {
 
   const submit = async () => {
     if (!name.trim()) return toast('Name is required', 'error');
+    if (sourceMode === 'oci' && !ociRef.trim()) return toast('OCI reference is required', 'error');
+    if (sourceMode === 'containerfile' && !containerfile.trim()) return toast('Containerfile is required', 'error');
     setBusy(true);
     try {
       await updateImage(image.id, {
         name: name.trim(),
-        oci_ref: ociRef.trim(),
-        containerfile: containerfile.trim(),
+        // Exactly one source is submitted; the inactive field is cleared so
+        // the row never ends up with both oci_ref and containerfile set.
+        oci_ref: sourceMode === 'oci' ? ociRef.trim() : '',
+        containerfile: sourceMode === 'containerfile' ? containerfile.trim() : '',
         tags,
         priority: Number(priority) || 0,
         kernel_args: kernelArgs.trim(),
@@ -66,6 +75,12 @@ export function EditImageModal({ image, onClose, onSaved }: Props) {
   const input =
     'w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-sm text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none';
   const label = 'mb-1 block text-[11px] font-medium tracking-wide text-slate-400 uppercase';
+  const modeBtn = (active: boolean) =>
+    `flex-1 rounded-lg border px-2.5 py-1.5 text-sm transition-colors ${
+      active
+        ? 'border-cyan-500 bg-cyan-500/10 text-cyan-300'
+        : 'border-slate-700 text-slate-400 hover:border-slate-500 hover:bg-slate-800'
+    }`;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
@@ -85,13 +100,32 @@ export function EditImageModal({ image, onClose, onSaved }: Props) {
             <input className={input} value={name} onChange={(e) => setName(e.target.value)} />
           </div>
           <div>
-            <label className={label}>OCI reference</label>
-            <input className={`${input} font-mono text-xs`} value={ociRef} onChange={(e) => setOciRef(e.target.value)} placeholder="ghcr.io/org/image:tag" />
+            <label className={label}>Source</label>
+            <div className="flex gap-2">
+              <button type="button" className={modeBtn(sourceMode === 'oci')} onClick={() => setSourceMode('oci')}>
+                OCI Reference
+              </button>
+              <button
+                type="button"
+                className={modeBtn(sourceMode === 'containerfile')}
+                onClick={() => setSourceMode('containerfile')}
+              >
+                Containerfile
+              </button>
+            </div>
           </div>
-          <div>
-            <label className={label}>Containerfile path / inline</label>
-            <textarea className={`${input} font-mono text-xs`} rows={3} value={containerfile} onChange={(e) => setContainerfile(e.target.value)} />
-          </div>
+
+          {sourceMode === 'oci' ? (
+            <div>
+              <label className={label}>OCI reference</label>
+              <input className={`${input} font-mono text-xs`} value={ociRef} onChange={(e) => setOciRef(e.target.value)} placeholder="ghcr.io/org/image:tag" />
+            </div>
+          ) : (
+            <div>
+              <label className={label}>Containerfile path / inline</label>
+              <textarea className={`${input} font-mono text-xs`} rows={3} value={containerfile} onChange={(e) => setContainerfile(e.target.value)} />
+            </div>
+          )}
 
           {/* Tag chip editor with Required toggle */}
           <div>
