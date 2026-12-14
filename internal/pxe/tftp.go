@@ -6,10 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,12 +21,14 @@ import (
 	"github.com/svyourmom/fastfarm/internal/core"
 )
 
-// tftp.go implements an embedded read-only TFTP server (RFC 1350 subset)
-// serving the iPXE bootloaders (undionly.kpxe, ipxe.efi) over UDP/69
-// (docs/DESIGN_SPEC.md §2). Scope: RRQ in octet mode only, 512-byte blocks,
-// per-transfer ACK/retry handling, ERROR packets for not-found/access/
-// illegal-operation cases, atomic request counters, bounded recent-error
-// ring, port-conflict diagnostics, and graceful Close.
+// tftp.go implements an embedded read-only TFTP server (RFC 1350 + RFC 2347/
+// 2348/2349 option negotiation for blksize, tsize, and timeout) serving the
+// iPXE bootloaders (undionly.kpxe, ipxe.efi, autoexec.ipxe) over UDP/69
+// (docs/DESIGN_SPEC.md §2). Scope: RRQ in octet mode only, OACK negotiation
+// for UEFI/iPXE clients, per-transfer ACK/retry handling, ERROR packets for
+// not-found/access/illegal-operation cases, atomic request counters, bounded
+// recent-error ring, port-conflict diagnostics, stdlib log output, optional
+// EventBus publishing, and graceful Close.
 
 const (
 	// DefaultTFTPAddr is the default listen address. Binding UDP/69 needs
@@ -32,14 +36,17 @@ const (
 	// port 0 and read the actual port via Addr().
 	DefaultTFTPAddr = ":69"
 
-	tftpBlockSize = 512
+	tftpBlockSize    = 512
+	minTFTPBlockSize = 8
+	maxTFTPBlockSize = 65464
 
-	// TFTP opcodes (RFC 1350).
+	// TFTP opcodes (RFC 1350 + RFC 2347 OACK).
 	opRRQ       = 1
 	opWRQ       = 2
 	opDATA      = 3
 	opACK       = 4
 	opERROR     = 5
+	opOACK      = 6
 	errNotFound = 1
 	errAccess   = 2
 	errIllegal  = 4
@@ -65,6 +72,9 @@ type Config struct {
 	// Retries is the number of DATA retransmissions before a transfer is
 	// abandoned. Default 4.
 	Retries int
+	// EventBus optionally receives core.EventTFTP / core.EventError entries
+	// for the Live PXE Activity Feed (SSE). Nil disables event publishing.
+	EventBus core.EventBus
 }
 
 // Server is an embedded read-only TFTP server. It is safe for concurrent
@@ -75,6 +85,7 @@ type Server struct {
 	root    string
 	timeout time.Duration
 	retries int
+	bus     core.EventBus
 
 	conn net.PacketConn
 
@@ -90,6 +101,7 @@ type Server struct {
 
 	served  atomic.Int64
 	errored atomic.Int64
+	evtSeq  atomic.Uint64
 }
 
 // NewServer returns a configured (not yet listening) TFTP server.
@@ -111,6 +123,7 @@ func NewServer(cfg Config) *Server {
 		root:     cfg.Root,
 		timeout:  timeout,
 		retries:  retries,
+		bus:      cfg.EventBus,
 		sessions: make(map[*net.UDPConn]struct{}),
 	}
 }
@@ -293,7 +306,7 @@ func (s *Server) handlePacket(ctx context.Context, data []byte, raddr *net.UDPAd
 	}
 	switch binary.BigEndian.Uint16(data[:2]) {
 	case opRRQ:
-		filename, mode, ok := parseRequest(data[2:])
+		filename, mode, opts, ok := parseRequest(data[2:])
 		if !ok {
 			s.errored.Add(1)
 			s.recordError("malformed read request from " + raddr.String())
@@ -306,7 +319,7 @@ func (s *Server) handlePacket(ctx context.Context, data []byte, raddr *net.UDPAd
 			s.sendError(raddr, errIllegal, "illegal TFTP operation: only octet mode supported")
 			return
 		}
-		s.handleRRQ(ctx, raddr, filename)
+		s.handleRRQ(ctx, raddr, filename, opts)
 	case opWRQ:
 		s.errored.Add(1)
 		s.recordError("write request rejected (read-only server) from " + raddr.String())
@@ -316,22 +329,40 @@ func (s *Server) handlePacket(ctx context.Context, data []byte, raddr *net.UDPAd
 	}
 }
 
-// parseRequest splits a null-terminated "filename\0mode\0" RRQ payload.
-func parseRequest(payload []byte) (filename, mode string, ok bool) {
+// parseRequest splits a null-terminated "filename\0mode\0[opt\0val\0...]" RRQ
+// payload (RFC 1350 + RFC 2347 option extensions). Option keys are normalized
+// to lowercase.
+func parseRequest(payload []byte) (filename, mode string, opts map[string]string, ok bool) {
 	parts := strings.Split(string(payload), "\x00")
 	if len(parts) < 3 {
-		return "", "", false
+		return "", "", nil, false
 	}
 	filename, mode = parts[0], parts[1]
 	if filename == "" {
-		return "", "", false
+		return "", "", nil, false
 	}
-	return filename, mode, true
+	// Trailing empty element after the final NUL terminator is normal.
+	rest := parts[2:]
+	if len(rest) > 0 && rest[len(rest)-1] == "" {
+		rest = rest[:len(rest)-1]
+	}
+	for i := 0; i+1 < len(rest); i += 2 {
+		k := strings.ToLower(strings.TrimSpace(rest[i]))
+		v := strings.TrimSpace(rest[i+1])
+		if k == "" {
+			continue
+		}
+		if opts == nil {
+			opts = make(map[string]string)
+		}
+		opts[k] = v
+	}
+	return filename, mode, opts, true
 }
 
 // handleRRQ validates the request and, on success, starts a transfer on a
 // fresh ephemeral TID socket.
-func (s *Server) handleRRQ(ctx context.Context, raddr *net.UDPAddr, filename string) {
+func (s *Server) handleRRQ(ctx context.Context, raddr *net.UDPAddr, filename string, opts map[string]string) {
 	p, err := s.resolve(filename)
 	if err != nil {
 		s.errored.Add(1)
@@ -352,6 +383,14 @@ func (s *Server) handleRRQ(ctx context.Context, raddr *net.UDPAddr, filename str
 		}
 		return
 	}
+	info, err := f.Stat()
+	if err != nil {
+		f.Close()
+		s.errored.Add(1)
+		s.recordError("stat failed for " + filename + ": " + err.Error())
+		s.sendError(raddr, errNotFound, "file not found")
+		return
+	}
 
 	tid, err := net.ListenUDP("udp", &net.UDPAddr{})
 	if err != nil {
@@ -369,7 +408,7 @@ func (s *Server) handleRRQ(ctx context.Context, raddr *net.UDPAddr, filename str
 	go func() {
 		defer s.wg.Done()
 		defer f.Close()
-		s.transfer(ctx, tid, raddr, f, filename)
+		s.transfer(ctx, tid, raddr, f, info.Size(), filename, opts)
 	}()
 }
 
@@ -393,17 +432,91 @@ func (s *Server) resolve(name string) (string, error) {
 	return p, nil
 }
 
-// transfer sends the file as 512-byte DATA blocks, waiting for each ACK
-// (retransmitting up to Retries times on timeout). An empty file is a single
-// zero-length DATA block.
-func (s *Server) transfer(ctx context.Context, tid *net.UDPConn, client *net.UDPAddr, f *os.File, filename string) {
-	defer tid.Close()
-	s.mu.Lock()
-	delete(s.sessions, tid)
-	s.mu.Unlock()
+// negotiateOptions parses RFC 2348/2349 RRQ options (blksize, tsize, timeout)
+// and returns the effective transfer parameters plus an ordered OACK packet
+// (nil when no supported options were requested).
+func (s *Server) negotiateOptions(opts map[string]string, fileSize int64) (blksize int, timeout time.Duration, oack []byte) {
+	blksize = tftpBlockSize
+	timeout = s.timeout
+	if len(opts) == 0 {
+		return blksize, timeout, nil
+	}
+
+	var pairs []string
+	if v, ok := opts["blksize"]; ok {
+		if n, err := strconv.Atoi(v); err == nil && n >= minTFTPBlockSize && n <= maxTFTPBlockSize {
+			blksize = n
+			pairs = append(pairs, "blksize", strconv.Itoa(blksize))
+		}
+	}
+	if _, ok := opts["tsize"]; ok {
+		pairs = append(pairs, "tsize", strconv.FormatInt(fileSize, 10))
+	}
+	if v, ok := opts["timeout"]; ok {
+		if sec, err := strconv.Atoi(v); err == nil && sec >= 1 && sec <= 255 {
+			timeout = time.Duration(sec) * time.Second
+			pairs = append(pairs, "timeout", strconv.Itoa(sec))
+		}
+	}
+	if len(pairs) == 0 {
+		return blksize, timeout, nil
+	}
+
+	pkt := make([]byte, 0, 64)
+	pkt = append(pkt, 0, byte(opOACK))
+	for _, item := range pairs {
+		pkt = append(pkt, item...)
+		pkt = append(pkt, 0)
+	}
+	return blksize, timeout, pkt
+}
+
+// transfer optionally negotiates RFC 2347 OACK options, then sends the file
+// as DATA blocks of size blksize, waiting for each ACK (retransmitting up to
+// Retries times on timeout). An empty file is a single zero-length DATA block.
+func (s *Server) transfer(ctx context.Context, tid *net.UDPConn, client *net.UDPAddr, f *os.File, fileSize int64, filename string, opts map[string]string) {
+	defer func() {
+		_ = tid.Close()
+		s.mu.Lock()
+		delete(s.sessions, tid)
+		s.mu.Unlock()
+	}()
+
+	blksize, timeout, oack := s.negotiateOptions(opts, fileSize)
+	log.Printf("tftp: RRQ %q from %s (size=%d blksize=%d oack=%v)", filename, client, fileSize, blksize, len(oack) > 0)
+	s.publish(core.EventTFTP, fmt.Sprintf("TFTP RRQ %s from %s (%d bytes)", filename, client.IP, fileSize))
+
+	// RFC 2347 option negotiation: send OACK and await ACK(0) before DATA(1).
+	// UEFI PXE ROMs commonly send a tsize=0 probe RRQ and immediately answer
+	// OACK with ERROR(0) to close the probe before starting the real download;
+	// treat that as a normal probe completion rather than a transfer error.
+	if len(oack) > 0 {
+		for attempt := 0; ; attempt++ {
+			if _, werr := tid.WriteToUDP(oack, client); werr != nil {
+				return
+			}
+			ackBlock, ok, clientErr := s.waitACK(ctx, tid, client, timeout)
+			if clientErr {
+				log.Printf("tftp: client %s closed after OACK for %q (size=%d)", client, filename, fileSize)
+				return
+			}
+			if ok && ackBlock == 0 {
+				break
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			if attempt >= s.retries {
+				s.errored.Add(1)
+				s.recordError("OACK abandoned (no ACK 0) for " + filename + " from " + client.String())
+				return
+			}
+		}
+	}
 
 	block := uint16(1)
-	buf := make([]byte, tftpBlockSize)
+	buf := make([]byte, blksize)
+	var totalBytes int64
 	for {
 		n, rerr := io.ReadFull(f, buf)
 		if rerr != nil && rerr != io.EOF && rerr != io.ErrUnexpectedEOF {
@@ -420,7 +533,11 @@ func (s *Server) transfer(ctx context.Context, tid *net.UDPConn, client *net.UDP
 			if _, werr := tid.WriteToUDP(pkt, client); werr != nil {
 				return // client gone
 			}
-			ackBlock, ok := s.waitACK(ctx, tid, client, block)
+			ackBlock, ok, clientErr := s.waitACK(ctx, tid, client, timeout)
+			if clientErr {
+				log.Printf("tftp: transfer aborted by client %s for %q at block %d", client, filename, block)
+				return
+			}
 			if ok {
 				if ackBlock == block {
 					break
@@ -438,28 +555,30 @@ func (s *Server) transfer(ctx context.Context, tid *net.UDPConn, client *net.UDP
 			}
 			// timeout: loop retransmits the same block
 		}
-		if n < tftpBlockSize {
+		totalBytes += int64(n)
+		if n < blksize {
 			s.served.Add(1) // final ACK received; transfer complete
+			log.Printf("tftp: sent %q (%d bytes) to %s", filename, totalBytes, client)
 			return
 		}
 		block++
 	}
 }
 
-// waitACK waits for ACK(block) from client until the read deadline expires.
-// It reports (blockNumber, true) on a valid ACK, (0, false) on timeout or
-// client ERROR.
-func (s *Server) waitACK(ctx context.Context, tid *net.UDPConn, client *net.UDPAddr, block uint16) (uint16, bool) {
-	buf := make([]byte, 4)
+// waitACK waits for an ACK from client until timeout expires. It reports
+// (blockNumber, true, false) on a valid ACK, (0, false, true) on a client
+// ERROR packet, and (0, false, false) on timeout or context cancellation.
+func (s *Server) waitACK(ctx context.Context, tid *net.UDPConn, client *net.UDPAddr, timeout time.Duration) (uint16, bool, bool) {
+	buf := make([]byte, 512)
 	for {
-		_ = tid.SetReadDeadline(time.Now().Add(s.timeout))
+		_ = tid.SetReadDeadline(time.Now().Add(timeout))
 		n, from, err := tid.ReadFrom(buf)
 		if err != nil {
 			if ctx.Err() != nil {
-				return 0, false
+				return 0, false, false
 			}
-			// Deadline exceeded (or socket closed): retry the DATA block.
-			return 0, false
+			// Deadline exceeded (or socket closed): retry the packet.
+			return 0, false, false
 		}
 		if n < 4 {
 			continue
@@ -469,11 +588,25 @@ func (s *Server) waitACK(ctx context.Context, tid *net.UDPConn, client *net.UDPA
 		}
 		switch binary.BigEndian.Uint16(buf[:2]) {
 		case opACK:
-			return binary.BigEndian.Uint16(buf[2:4]), true
+			return binary.BigEndian.Uint16(buf[2:4]), true, false
 		case opERROR:
-			return 0, false // client gave up
+			return 0, false, true // client aborted
 		}
 	}
+}
+
+// publish emits an event to the optional EventBus.
+func (s *Server) publish(evType core.EventType, msg string) {
+	if s.bus == nil {
+		return
+	}
+	seq := s.evtSeq.Add(1)
+	s.bus.Publish(core.Event{
+		ID:      fmt.Sprintf("tftp-%d-%d", time.Now().UnixNano(), seq),
+		Type:    evType,
+		Time:    time.Now(),
+		Message: msg,
+	})
 }
 
 // sendError emits an RFC 1350 ERROR packet from the well-known port.
@@ -491,13 +624,17 @@ func (s *Server) sendError(raddr *net.UDPAddr, code uint16, msg string) {
 	_, _ = conn.WriteTo(payload, raddr)
 }
 
-// recordError appends to the bounded recent-error ring (newest last).
+// recordError appends to the bounded recent-error ring (newest last), logs
+// to stdlib log (captured by /logs), and emits an EventError when EventBus
+// is wired.
 //
 // Ordering invariant: callers that also emit an ERROR packet to the client
 // MUST call recordError BEFORE sendError, so a client (or health poller)
 // that observes the ERROR packet always observes the recorded error too.
 func (s *Server) recordError(msg string) {
 	s.recordErrorAt(time.Now(), msg)
+	log.Printf("tftp: %s", msg)
+	s.publish(core.EventError, "TFTP: "+msg)
 }
 
 func (s *Server) recordErrorAt(t time.Time, msg string) {

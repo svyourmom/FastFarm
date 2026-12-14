@@ -84,7 +84,7 @@ func run() error {
 	// Embedded TFTP serving the staged bootloaders (undionly.kpxe, ipxe.efi).
 	// A bind conflict (port 69 taken) is reported through the health payload
 	// instead of killing the appliance.
-	tftp := pxe.NewServer(pxe.Config{Addr: pxe.DefaultTFTPAddr, Root: cfg.BootloaderDir})
+	tftp := pxe.NewServer(pxe.Config{Addr: pxe.DefaultTFTPAddr, Root: cfg.BootloaderDir, EventBus: bus})
 	if err := tftp.Listen(); err != nil {
 		log.Printf("fastfarm: warning: TFTP not started: %v", err)
 	} else {

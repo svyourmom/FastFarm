@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -431,5 +432,199 @@ func tftpRRQTolerant(serverAddr *net.UDPAddr, filename, mode string, deadline ti
 		case opERROR:
 			return &res
 		}
+	}
+}
+
+func buildRRQWithOptions(filename, mode string, kv ...string) []byte {
+	pkt := append([]byte{0, byte(opRRQ)}, filename...)
+	pkt = append(pkt, 0)
+	pkt = append(pkt, mode...)
+	pkt = append(pkt, 0)
+	for _, s := range kv {
+		pkt = append(pkt, s...)
+		pkt = append(pkt, 0)
+	}
+	return pkt
+}
+
+func parseOACK(payload []byte) map[string]string {
+	parts := strings.Split(string(payload), "\x00")
+	if len(parts) > 0 && parts[len(parts)-1] == "" {
+		parts = parts[:len(parts)-1]
+	}
+	out := make(map[string]string)
+	for i := 0; i+1 < len(parts); i += 2 {
+		out[strings.ToLower(parts[i])] = parts[i+1]
+	}
+	return out
+}
+
+func TestTFTPOACKBlksizeAndTsize(t *testing.T) {
+	root := t.TempDir()
+	// 3000 bytes: 3 blocks at blksize=1468 (1468 + 1468 + 64).
+	want := bytes.Repeat([]byte("UEFI-PXE-TEST!"), 215)[:3000]
+	if err := os.WriteFile(filepath.Join(root, "ipxe.efi"), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, root)
+	saddr := testServerAddr(t, srv)
+
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	req := buildRRQWithOptions("ipxe.efi", "octet", "blksize", "1468", "tsize", "0")
+	if _, err := conn.WriteTo(req, saddr); err != nil {
+		t.Fatalf("send RRQ: %v", err)
+	}
+
+	buf := make([]byte, 4+1468)
+	n, from, err := conn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read OACK: %v", err)
+	}
+	if op := binary.BigEndian.Uint16(buf[:2]); op != opOACK {
+		t.Fatalf("first response opcode = %d, want OACK (%d)", op, opOACK)
+	}
+	oackOpts := parseOACK(buf[2:n])
+	if oackOpts["blksize"] != "1468" || oackOpts["tsize"] != "3000" {
+		t.Fatalf("OACK options = %v, want blksize=1468 tsize=3000", oackOpts)
+	}
+
+	// Acknowledge OACK with ACK(0).
+	if _, err := conn.WriteTo([]byte{0, byte(opACK), 0, 0}, from); err != nil {
+		t.Fatalf("send ACK(0): %v", err)
+	}
+
+	var got []byte
+	blocks := 0
+	for {
+		n, tid, err := conn.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read DATA: %v", err)
+		}
+		if op := binary.BigEndian.Uint16(buf[:2]); op != opDATA {
+			t.Fatalf("opcode = %d, want DATA (%d)", op, opDATA)
+		}
+		blocks++
+		chunk := buf[4:n]
+		got = append(got, chunk...)
+		if _, err := conn.WriteTo([]byte{0, byte(opACK), buf[2], buf[3]}, tid); err != nil {
+			t.Fatalf("send ACK: %v", err)
+		}
+		if len(chunk) < 1468 {
+			break
+		}
+	}
+	if blocks != 3 {
+		t.Errorf("received %d blocks, want 3 at blksize=1468", blocks)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("reassembled payload mismatch (got %d bytes, want %d)", len(got), len(want))
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return srv.RequestsServed() == 1 }) {
+		t.Fatalf("RequestsServed = %d, want 1", srv.RequestsServed())
+	}
+}
+
+func TestTFTPOACKUEFIProbeAbort(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "ipxe.efi"), []byte("efi-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, root)
+	saddr := testServerAddr(t, srv)
+
+	conn, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	req := buildRRQWithOptions("ipxe.efi", "octet", "tsize", "0")
+	if _, err := conn.WriteTo(req, saddr); err != nil {
+		t.Fatalf("send RRQ: %v", err)
+	}
+	buf := make([]byte, 512)
+	n, from, err := conn.ReadFrom(buf)
+	if err != nil {
+		t.Fatalf("read OACK: %v", err)
+	}
+	if op := binary.BigEndian.Uint16(buf[:2]); op != opOACK {
+		t.Fatalf("opcode = %d, want OACK (%d)", op, opOACK)
+	}
+	if oack := parseOACK(buf[2:n]); oack["tsize"] != "9" {
+		t.Fatalf("OACK tsize = %q, want 9", oack["tsize"])
+	}
+
+	// Classic UEFI PXE probe termination: reply ERROR(0) right after OACK.
+	errPkt := append([]byte{0, byte(opERROR), 0, 0}, "TFTP Aborted\x00"...)
+	if _, err := conn.WriteTo(errPkt, from); err != nil {
+		t.Fatalf("send ERROR: %v", err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if srv.RequestsErrored() != 0 {
+		t.Errorf("RequestsErrored = %d, want 0 for clean UEFI tsize probe abort", srv.RequestsErrored())
+	}
+}
+
+type recordingBus struct {
+	mu     sync.Mutex
+	events []core.Event
+}
+
+func (b *recordingBus) Publish(ev core.Event) {
+	b.mu.Lock()
+	b.events = append(b.events, ev)
+	b.mu.Unlock()
+}
+
+func (b *recordingBus) Subscribe() core.Subscriber { return nil }
+
+func (b *recordingBus) count(t core.EventType) int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	n := 0
+	for _, ev := range b.events {
+		if ev.Type == t {
+			n++
+		}
+	}
+	return n
+}
+
+func TestTFTPPublishesEvents(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "ok.bin"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	bus := &recordingBus{}
+	srv := NewServer(Config{
+		Addr:     "127.0.0.1:0",
+		Root:     root,
+		Timeout:  200 * time.Millisecond,
+		Retries:  2,
+		EventBus: bus,
+	})
+	if err := srv.Listen(); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = srv.Serve() }()
+	t.Cleanup(func() { _ = srv.Close() })
+
+	saddr := testServerAddr(t, srv)
+	if res := tftpRRQ(t, saddr, "ok.bin", "octet", 2*time.Second); !res.complete {
+		t.Fatal("expected ok.bin transfer to complete")
+	}
+	_ = tftpRRQ(t, saddr, "missing.bin", "octet", 2*time.Second)
+
+	if !waitFor(t, 2*time.Second, func() bool {
+		return bus.count(core.EventTFTP) >= 1 && bus.count(core.EventError) >= 1
+	}) {
+		t.Fatalf("events = tftp:%d error:%d, want >=1 each", bus.count(core.EventTFTP), bus.count(core.EventError))
 	}
 }

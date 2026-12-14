@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path"
@@ -127,6 +128,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	} else {
 		msg += ": " + reason
 	}
+	log.Printf("boot: %s (remote=%s)", msg, r.RemoteAddr)
 	s.publish(core.Event{
 		Type:    core.EventCheckin,
 		Time:    s.now(),
@@ -196,6 +198,10 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.readyCallbacks.Add(1)
+	if prev.Status != core.StatusOnline || prev.IPAddress != req.IP || node.LastBootedImageID != prev.LastBootedImageID {
+		log.Printf("boot: ready %s ip=%s image=%s status=%s->%s (remote=%s)",
+			node.MAC, req.IP, req.Image, prev.Status, node.Status, r.RemoteAddr)
+	}
 	if prev.Status != core.StatusOnline {
 		s.publish(core.Event{
 			Type:    core.EventOnline,
@@ -252,6 +258,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		// Unknown MAC: serve the Discovery OS. The node row is created at
 		// checkin (the store's upsert does not rewrite arch/system_uuid on
 		// conflict, and the hardware report is the only source for them).
+		log.Printf("boot: GET /boot/%s -> discovery (unknown MAC %s, remote=%s)", file, mac, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
 			Time:    s.now(),
@@ -292,6 +299,8 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	log.Printf("boot: GET /boot/%s -> %s (mac=%s image=%q reason=%q remote=%s)",
+		file, kind, node.MAC, selectedImageName(sel, selected), reason, r.RemoteAddr)
 	s.publish(core.Event{
 		Type:    core.EventBoot,
 		Time:    s.now(),
@@ -335,9 +344,11 @@ func (s *Server) handleSSHPubkey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(key) == "" {
+		log.Printf("boot: GET /boot/ssh_pubkey -> 404 (unset, remote=%s)", r.RemoteAddr)
 		writeError(w, http.StatusNotFound, "no ssh public key configured")
 		return
 	}
+	log.Printf("boot: GET /boot/ssh_pubkey -> 200 (remote=%s)", r.RemoteAddr)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprint(w, key)
 }
@@ -379,6 +390,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(clean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			log.Printf("boot: GET /assets/%s/%s -> 404 (remote=%s)", imageID, file, r.RemoteAddr)
 			writeError(w, http.StatusNotFound, "asset %s/%s not found", imageID, file)
 			return
 		}
@@ -391,6 +403,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	log.Printf("boot: GET /assets/%s/%s (%d bytes, remote=%s)", imageID, file, st.Size(), r.RemoteAddr)
 	http.ServeContent(w, r, path.Base(clean), st.ModTime(), f)
 }
 
