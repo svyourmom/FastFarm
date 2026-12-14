@@ -78,7 +78,7 @@ RUN set -e; \
 # the key — busybox sed, POSIX classes only — then appends the definitive
 # one, and the trailing greps verify the result.
 RUN set -e; \
-	sed -i "s/^root:[^:]*:/root:*/" /etc/shadow; \
+	sed -i "s/^root:[^:]*:/root:*:/" /etc/shadow; \
 	grep "^root:\*:" /etc/shadow >/dev/null || { \
 		echo "failed to normalize root password field in /etc/shadow" >&2; \
 		exit 1; \
