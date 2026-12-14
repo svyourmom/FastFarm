@@ -40,6 +40,41 @@ func TestParseManifestRepoExample(t *testing.T) {
 	}
 }
 
+// TestParseManifestExamples is the Track C exit gate
+// (docs/PLANS/custom-images-e2e.md): gitsync.ParseManifestFile must succeed
+// on every examples/images/*/image.yaml, and every Containerfile-sourced
+// example must ship the file its manifest points at. This keeps the example
+// recipes importable via Git sync as the repo evolves.
+func TestParseManifestExamples(t *testing.T) {
+	dir := filepath.Join("..", "..", "examples", "images")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read %s: %v", dir, err)
+	}
+	checked := 0
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name(), "image.yaml")
+		m, err := ParseManifestFile(path)
+		if err != nil {
+			t.Errorf("examples/images/%s: %v", e.Name(), err)
+			continue
+		}
+		if m.Containerfile != "" {
+			cf := filepath.Join(dir, e.Name(), m.Containerfile)
+			if _, err := os.Stat(cf); err != nil {
+				t.Errorf("examples/images/%s: manifest points at missing Containerfile: %v", e.Name(), err)
+			}
+		}
+		checked++
+	}
+	if checked == 0 {
+		t.Errorf("no example image manifests found under %s", dir)
+	}
+}
+
 func TestParseManifestValid(t *testing.T) {
 	tests := []struct {
 		name string

@@ -1,0 +1,10 @@
+name: alpine-compute
+arch: x86_64
+priority: 10
+source:
+  containerfile: ./Containerfile
+tags:
+  - "#compute"
+required_tags:
+  - "#compute"
+kernel_args: "console=tty0 console=ttyS0,115200"
