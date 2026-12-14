@@ -873,6 +873,33 @@ func TestServerCounters(t *testing.T) {
 	}
 }
 
+func TestDeleteBuiltinImageRejected(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	srv := newTestServer(t, st, bus)
+	ts := newTestAPIServer(t, srv)
+
+	if _, err := st.CreateImage(context.Background(), core.Image{
+		ID:          "default",
+		Name:        "default",
+		Arch:        "x86_64",
+		BuildStatus: core.BuildReady,
+		IsDefault:   true,
+		Enabled:     true,
+		Source:      core.SourceBuiltin,
+	}); err != nil {
+		t.Fatalf("CreateImage: %v", err)
+	}
+
+	w := request(t, ts, http.MethodDelete, "/api/v1/images/default", nil)
+	if w.Code != http.StatusConflict {
+		t.Fatalf("DELETE builtin status = %d body=%s, want 409", w.Code, w.Body.String())
+	}
+	if _, err := st.GetImageByID(context.Background(), "default"); err != nil {
+		t.Fatalf("builtin image was removed despite 409: %v", err)
+	}
+}
+
 // contains / countOf are small slice helpers.
 func contains(hay []string, needle string) bool {
 	for _, s := range hay {

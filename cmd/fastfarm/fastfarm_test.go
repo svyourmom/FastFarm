@@ -203,6 +203,7 @@ func TestRegisterDefaultImage(t *testing.T) {
 		KernelArgs:  "console=tty0 console=ttyS0,115200",
 		IsDefault:   true,
 		Enabled:     true,
+		Source:      core.SourceBuiltin,
 	}
 
 	// First registration inserts the row; second call is idempotent.
@@ -220,7 +221,7 @@ func TestRegisterDefaultImage(t *testing.T) {
 	if !ok {
 		t.Fatalf("SelectImage found no eligible image (ready=%+v)", ready)
 	}
-	if sel.ID != builder.DefaultImageID || reason != core.ReasonFallbackDefault {
-		t.Errorf("selected = %q (%q), want %q (%q)", sel.ID, reason, builder.DefaultImageID, core.ReasonFallbackDefault)
+	if sel.ID != builder.DefaultImageID || reason != core.ReasonFallbackDefault || sel.Source != core.SourceBuiltin {
+		t.Errorf("selected = %q (%q, source=%q), want %q (%q, source=%q)", sel.ID, reason, sel.Source, builder.DefaultImageID, core.ReasonFallbackDefault, core.SourceBuiltin)
 	}
 }

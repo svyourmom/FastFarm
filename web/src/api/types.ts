@@ -28,7 +28,7 @@ export type NodeStatus =
 export type BuildStatus = 'pending' | 'building' | 'ready' | 'failed';
 
 /** ImageSource — where an image definition came from (images.source). */
-export type ImageSource = 'ui' | 'git';
+export type ImageSource = 'ui' | 'git' | 'builtin';
 
 /** TagSource — auto-derived vs operator-added node tags (node_tags.source). */
 export type TagSource = 'auto' | 'manual';

@@ -143,9 +143,21 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, imageDTO(*updated))
 }
 
-// handleDeleteImage answers DELETE /api/v1/images/{id}.
+// handleDeleteImage answers DELETE /api/v1/images/{id}. Builtin images
+// (source == "builtin", i.e. the default starter image) are protected and
+// rejected with 409 Conflict.
 func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
-	if err := s.st.DeleteImage(r.Context(), r.PathValue("id")); err != nil {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	img, err := s.st.GetImageByID(ctx, id)
+	if notFound(w, err) {
+		return
+	}
+	if img.Source == core.SourceBuiltin {
+		writeError(w, http.StatusConflict, "builtin image %q cannot be deleted", img.Name)
+		return
+	}
+	if err := s.st.DeleteImage(ctx, id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "not found")
 			return

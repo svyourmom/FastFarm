@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS images (
     is_default BOOLEAN NOT NULL DEFAULT 0,
     is_diagnostics BOOLEAN NOT NULL DEFAULT 0, -- Reserved for v2 warning mode
     enabled BOOLEAN NOT NULL DEFAULT 1,
-    source TEXT NOT NULL DEFAULT 'ui', -- ui | git
+    source TEXT NOT NULL DEFAULT 'ui', -- ui | git | builtin
     git_repo_url TEXT,
     git_path TEXT,
     git_commit TEXT,

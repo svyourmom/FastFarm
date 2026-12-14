@@ -2,12 +2,15 @@ package builder
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
 )
@@ -17,11 +20,10 @@ import (
 // on first launch FastFarm prepares /data/images/default/ so nodes can boot
 // immediately, before any operator-defined image exists.
 //
-// Frozen-contract note: core.ImageSource documents that builtin images (the
-// default starter image and the Discovery OS) are NOT rows in the images
-// table and therefore have no source. EnsureDefault consequently never
-// touches the Store — it prepares the artifacts on disk and returns a
-// synthetic *core.Image record describing them.
+// EnsureDefault owns only the artifacts on disk (never mutating the Store
+// directly) and returns a *core.Image descriptor (with Source = SourceBuiltin)
+// that cmd/fastfarm registers idempotently in SQLite so SelectImage, the Images
+// page, and /api/v1/selection/preview see it cleanly.
 
 const (
 	// DefaultImageID is the well-known ID of the built-in starter image.
@@ -31,6 +33,12 @@ const (
 
 	// DefaultImageName is the display name of the built-in starter image.
 	DefaultImageName = "default"
+
+	// defaultSourceStampFile records a digest of the Containerfile content
+	// (or OCI reference) that produced /data/images/default/. When a
+	// FastFarm upgrade ships an updated default Containerfile, a mismatched
+	// or missing stamp invalidates the cache and triggers a clean rebuild.
+	defaultSourceStampFile = ".source-sha256"
 )
 
 // ErrNoDefaultSource is returned by EnsureDefault when the default image
@@ -62,10 +70,17 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	defer b.defaultMu.Unlock()
 
 	finalDir := filepath.Join(b.dataDir, DefaultImageID)
+	wantStamp, err := b.defaultSourceStamp()
+	if err != nil {
+		return nil, err
+	}
 	// Fast path: already prepared on a previous launch (or an earlier
-	// concurrent call) — nothing to do.
+	// concurrent call) from the same default source — nothing to do.
 	if err := validateArtifacts(finalDir); err == nil {
-		return b.defaultRecord(finalDir), nil
+		if wantStamp == "" || defaultStampMatches(finalDir, wantStamp) {
+			return b.defaultRecord(finalDir), nil
+		}
+		log.Printf("default-image: source changed (%s); rebuilding %s", b.defaultSource, finalDir)
 	}
 	if b.defaultSource == "" {
 		return nil, ErrNoDefaultSource
@@ -104,6 +119,11 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	discardRootfs(rootfsDir, lg)
 	if err := validateArtifacts(staging); err != nil {
 		return nil, err
+	}
+	if wantStamp != "" {
+		if err := os.WriteFile(filepath.Join(staging, defaultSourceStampFile), []byte(wantStamp+"\n"), 0o644); err != nil {
+			return nil, fmt.Errorf("builder: write default source stamp: %w", err)
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, fmt.Errorf("builder: prepare default image cancelled: %w", err)
@@ -152,10 +172,39 @@ func defaultHostArch() string {
 	}
 }
 
-// defaultRecord builds the synthetic core.Image record for the prepared
-// default image. Builtin images are not store rows (core.ImageSource), so
-// Source is left empty and everything is derived from the artifacts on
-// disk.
+// defaultSourceStamp computes a stable digest identifying b.defaultSource:
+//   - "" when no defaultSource is configured (fast path accepts any valid dir)
+//   - "file:<sha256>" when defaultSource is a readable file (Containerfile)
+//   - "oci:<sha256>" when defaultSource is an OCI image reference string
+func (b *Builder) defaultSourceStamp() (string, error) {
+	if b.defaultSource == "" {
+		return "", nil
+	}
+	fi, err := os.Stat(b.defaultSource)
+	if err == nil && !fi.IsDir() {
+		data, err := os.ReadFile(b.defaultSource)
+		if err != nil {
+			return "", fmt.Errorf("builder: read default source %s: %w", b.defaultSource, err)
+		}
+		sum := sha256.Sum256(data)
+		return "file:" + hex.EncodeToString(sum[:]), nil
+	}
+	sum := sha256.Sum256([]byte(b.defaultSource))
+	return "oci:" + hex.EncodeToString(sum[:]), nil
+}
+
+// defaultStampMatches reports whether dir contains a .source-sha256 file equal
+// to want.
+func defaultStampMatches(dir, want string) bool {
+	got, err := os.ReadFile(filepath.Join(dir, defaultSourceStampFile))
+	if err != nil {
+		return false
+	}
+	return strings.TrimSpace(string(got)) == want
+}
+
+// defaultRecord builds the core.Image descriptor for the prepared built-in
+// default starter image.
 func (b *Builder) defaultRecord(finalDir string) *core.Image {
 	paths := artifactPaths(finalDir)
 	return &core.Image{
@@ -169,6 +218,7 @@ func (b *Builder) defaultRecord(finalDir string) *core.Image {
 		KernelArgs:  "console=tty0 console=ttyS0,115200",
 		IsDefault:   true,
 		Enabled:     true,
+		Source:      core.SourceBuiltin,
 		UpdatedAt:   b.now(),
 	}
 }

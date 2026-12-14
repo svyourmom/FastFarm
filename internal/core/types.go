@@ -67,13 +67,15 @@ const (
 )
 
 // ImageSource distinguishes where an image definition came from (images.source).
-// Builtin images (the auto-prepared `default` starter image and the Discovery
-// OS) are not rows in the images table and therefore have no source.
+// SourceBuiltin marks the auto-prepared `default` starter image registered in
+// SQLite on startup; the Discovery OS remains a standalone runtime asset and is
+// not a row in the images table.
 type ImageSource string
 
 const (
-	SourceUI  ImageSource = "ui"
-	SourceGit ImageSource = "git"
+	SourceUI      ImageSource = "ui"
+	SourceGit     ImageSource = "git"
+	SourceBuiltin ImageSource = "builtin"
 )
 
 // TagSource distinguishes auto-derived vs operator-added node tags (node_tags.source).

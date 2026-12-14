@@ -274,6 +274,8 @@ export function ImagesPage() {
                         <span className="font-mono text-violet-300" title={`git commit ${img.git_commit}`}>
                           Git@{shortSha(img.git_commit)}
                         </span>
+                      ) : img.source === 'builtin' ? (
+                        <span className="text-cyan-400">Built-in</span>
                       ) : (
                         <span className="text-slate-400">UI</span>
                       )}
@@ -307,8 +309,14 @@ export function ImagesPage() {
                           type="button"
                           className={`${actionBtn} hover:!border-red-500 hover:!text-red-400`}
                           onClick={() => setDeleteTarget(img)}
-                          disabled={img.is_default}
-                          title={img.is_default ? 'The default image cannot be deleted' : 'Delete image'}
+                          disabled={img.is_default || img.source === 'builtin'}
+                          title={
+                            img.source === 'builtin'
+                              ? 'Built-in images cannot be deleted'
+                              : img.is_default
+                                ? 'The default image cannot be deleted'
+                                : 'Delete image'
+                          }
                         >
                           <IconTrash className="!size-3.5" />
                         </button>

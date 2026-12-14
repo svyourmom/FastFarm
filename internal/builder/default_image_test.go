@@ -75,8 +75,8 @@ func TestEnsureDefaultFastPathIdempotent(t *testing.T) {
 		if img.BuildStatus != core.BuildReady {
 			t.Errorf("call %d: BuildStatus = %q, want ready", i+1, img.BuildStatus)
 		}
-		if !img.IsDefault || !img.Enabled {
-			t.Errorf("call %d: IsDefault/Enabled = %v/%v, want true/true", i+1, img.IsDefault, img.Enabled)
+		if !img.IsDefault || !img.Enabled || img.Source != core.SourceBuiltin {
+			t.Errorf("call %d: IsDefault/Enabled/Source = %v/%v/%q, want true/true/builtin", i+1, img.IsDefault, img.Enabled, img.Source)
 		}
 		if img.KernelPath != filepath.Join(finalDir, artifactKernel) ||
 			img.InitrdPath != filepath.Join(finalDir, artifactInitrd) ||
@@ -275,5 +275,113 @@ func TestEnsureDefaultTeesToServerLog(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("server log missing %q:\n%s", want, got)
 		}
+	}
+}
+
+func TestEnsureDefaultRebuildsWhenContainerfileChanges(t *testing.T) {
+	store := &fakeStore{}
+	runner := &fakeRunner{fn: scriptBuildahPull(t)}
+	cfPath := filepath.Join(t.TempDir(), "Containerfile")
+	if err := os.WriteFile(cfPath, []byte("FROM alpine:3.20\nRUN echo v1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := newTestBuilder(t, store, runner, WithDefaultSource(cfPath))
+
+	// 1st call builds and writes .source-sha256.
+	img, err := b.EnsureDefault(context.Background())
+	if err != nil {
+		t.Fatalf("first EnsureDefault: %v", err)
+	}
+	if img.Source != core.SourceBuiltin {
+		t.Errorf("Source = %q, want %q", img.Source, core.SourceBuiltin)
+	}
+	callsAfterFirst := runner.callCount("buildah")
+	if callsAfterFirst == 0 || !runner.hasCall("buildah", "bud") {
+		t.Fatalf("after 1st build: buildah calls = %d, want buildah bud to have run", callsAfterFirst)
+	}
+	stamp1 := readFile(t, filepath.Join(dataDirOf(b), DefaultImageID, defaultSourceStampFile))
+	if !strings.HasPrefix(stamp1, "file:") {
+		t.Fatalf("stamp1 = %q, want file:<sha256>", stamp1)
+	}
+
+	// 2nd call with unchanged Containerfile hits fast path (no new buildah calls).
+	if _, err := b.EnsureDefault(context.Background()); err != nil {
+		t.Fatalf("second EnsureDefault: %v", err)
+	}
+	if got := runner.callCount("buildah"); got != callsAfterFirst {
+		t.Fatalf("after 2nd call (unchanged): buildah calls = %d, want %d", got, callsAfterFirst)
+	}
+
+	// Updating Containerfile invalidates the stamp and triggers a rebuild.
+	if err := os.WriteFile(cfPath, []byte("FROM alpine:3.20\nRUN echo v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.EnsureDefault(context.Background()); err != nil {
+		t.Fatalf("third EnsureDefault: %v", err)
+	}
+	if got := runner.callCount("buildah"); got != callsAfterFirst*2 {
+		t.Fatalf("after Containerfile edit: buildah calls = %d, want %d", got, callsAfterFirst*2)
+	}
+	stamp2 := readFile(t, filepath.Join(dataDirOf(b), DefaultImageID, defaultSourceStampFile))
+	if stamp2 == stamp1 {
+		t.Errorf("stamp did not change after Containerfile update (%q)", stamp2)
+	}
+}
+
+func TestEnsureDefaultRebuildsWhenStampMissing(t *testing.T) {
+	store := &fakeStore{}
+	runner := &fakeRunner{fn: scriptBuildahPull(t)}
+	cfPath := filepath.Join(t.TempDir(), "Containerfile")
+	if err := os.WriteFile(cfPath, []byte("FROM alpine:3.20\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	b := newTestBuilder(t, store, runner, WithDefaultSource(cfPath))
+
+	// Simulate a pre-stamp /data/images/default/ directory from an older release.
+	prepareDefaultArtifacts(t, dataDirOf(b))
+
+	img, err := b.EnsureDefault(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureDefault: %v", err)
+	}
+	if !runner.hasCall("buildah", "bud") {
+		t.Error("missing .source-sha256 did not trigger rebuild")
+	}
+	if got := readFile(t, img.KernelPath); got != "KERNEL-CONTENT" {
+		t.Errorf("vmlinuz = %q, want freshly built kernel", got)
+	}
+}
+
+func TestEnsureDefaultRebuildsWhenOCIRefChanges(t *testing.T) {
+	store := &fakeStore{}
+	dataDir := t.TempDir()
+
+	r1 := &fakeRunner{fn: scriptOCIPull(t)}
+	b1 := New(store, WithDataDir(dataDir), WithCommandRunner(r1), WithDefaultSource("ghcr.io/fastfarm/starter:v1"))
+	if _, err := b1.EnsureDefault(context.Background()); err != nil {
+		t.Fatalf("v1 EnsureDefault: %v", err)
+	}
+	if !r1.hasCall("skopeo", "copy") {
+		t.Fatal("v1 did not run skopeo copy")
+	}
+
+	// Same ref hits fast path.
+	r2 := &fakeRunner{fn: scriptOCIPull(t)}
+	b2 := New(store, WithDataDir(dataDir), WithCommandRunner(r2), WithDefaultSource("ghcr.io/fastfarm/starter:v1"))
+	if _, err := b2.EnsureDefault(context.Background()); err != nil {
+		t.Fatalf("v1 repeat EnsureDefault: %v", err)
+	}
+	if r2.callCount("skopeo") != 0 {
+		t.Errorf("unchanged OCI ref unexpectedly ran skopeo (%d calls)", r2.callCount("skopeo"))
+	}
+
+	// New ref triggers rebuild.
+	r3 := &fakeRunner{fn: scriptOCIPull(t)}
+	b3 := New(store, WithDataDir(dataDir), WithCommandRunner(r3), WithDefaultSource("ghcr.io/fastfarm/starter:v2"))
+	if _, err := b3.EnsureDefault(context.Background()); err != nil {
+		t.Fatalf("v2 EnsureDefault: %v", err)
+	}
+	if !r3.hasCall("skopeo", "copy") {
+		t.Error("updated OCI ref did not trigger rebuild")
 	}
 }
