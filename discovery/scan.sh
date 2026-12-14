@@ -96,8 +96,8 @@ for path in "$SYS_ROOT"/class/net/*; do
 
     # Link state: prefer the carrier flag, fall back to operstate.
     link=0
-    if [ -r "$path/car" ]; then
-        [ "$(read_first_line "$path/car")" = "1" ] && link=1
+    if [ -r "$path/carrier" ]; then
+        [ "$(read_first_line "$path/carrier")" = "1" ] && link=1
     elif [ -r "$path/operstate" ]; then
         st=$(read_first_line "$path/operstate")
         if [ -n "$st" ] && [ "$st" != "down" ]; then

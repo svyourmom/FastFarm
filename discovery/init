@@ -80,6 +80,7 @@ if [ "${FF_SKIP_NET:-0}" != "1" ]; then
         name=${path##*/}
         [ "$name" = "lo" ] && continue
         nic_found=1
+        ifconfig "$name" up 2>/dev/null || ip link set "$name" up 2>/dev/null || true
         echo "fastfarm: trying DHCP on $name" >&2
         # Try each NIC briefly; the first one to get a lease wins.
         if udhcpc -i "$name" -n -q -t 5 \

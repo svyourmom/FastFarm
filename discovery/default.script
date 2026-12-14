@@ -43,7 +43,7 @@ bound | renew)
 	done
 	;;
 deconfig)
-	:
+	ifconfig "$interface" 0.0.0.0 up 2>/dev/null || ip link set "$interface" up 2>/dev/null || true
 	;;
 esac
 exit 0
