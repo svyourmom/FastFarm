@@ -47,12 +47,20 @@ FROM alpine:3.20
 # Runtime packages for the target image plus the build-time tools needed to
 # assemble the netboot initramfs:
 #   linux-lts       kernel + modules (/boot/vmlinuz-lts, /lib/modules/<kver>)
+#   linux-firmware-none + server NIC firmware blobs (rtl_nic, tigon, bnx2/2x):
+#                   prevents linux-lts from pulling ~1 GB of laptop/Wi-Fi/GPU
+#                   firmware while keeping Realtek/Broadcom bare-metal NICs
+#                   working (Intel e1000e/igb/ixgbe and virtio_net need none).
 #   ca-certificates CA bundle for busybox wget over https in /init
 #   cpio, gzip      initramfs packing
 #   iproute2        `ip` used by fastfarm-ready (detect_ip) and /sbin/init
 #   openssh-server  sshd; host keys are generated below at build time
-# mkinitfs is deliberately NOT installed: the initramfs is custom-built.
-RUN apk add --no-cache ca-certificates cpio gzip iproute2 linux-lts openssh-server
+# mkinitfs is still pulled in by linux-lts's trigger (which emits a stock
+# /boot/initramfs-lts); we remove that stock initramfs below so our custom
+# netboot /boot/initramfs-<kver> is the only initramfs extracted.
+RUN apk add --no-cache ca-certificates cpio gzip iproute2 linux-lts \
+	linux-firmware-none linux-firmware-rtl_nic linux-firmware-tigon \
+	linux-firmware-bnx2 linux-firmware-bnx2x openssh-server
 
 # Detect the installed kernel version once (linux-lts installs exactly one
 # /lib/modules/<kver> directory), persist it for the later steps, and
@@ -78,8 +86,10 @@ RUN set -e; \
 # the key — busybox sed, POSIX classes only — then appends the definitive
 # one, and the trailing greps verify the result.
 RUN set -e; \
+	shadow_cols_before="$(awk -F: '$1=="root"{print NF}' /etc/shadow)"; \
 	sed -i "s/^root:[^:]*:/root:*:/" /etc/shadow; \
-	grep "^root:\*:" /etc/shadow >/dev/null || { \
+	shadow_cols_after="$(awk -F: '$1=="root"{print NF}' /etc/shadow)"; \
+	grep -q "^root:\*:" /etc/shadow && [ "$shadow_cols_before" = "$shadow_cols_after" ] || { \
 		echo "failed to normalize root password field in /etc/shadow" >&2; \
 		exit 1; \
 	}; \
@@ -210,7 +220,8 @@ RUN chmod 755 /usr/local/bin/fastfarm-ready
 RUN printf '%s\n' '#!/bin/sh' '# udhcpc event script — FastFarm (bundled in the netboot initramfs and in' '# the default image at /usr/share/udhcpc/default.script; it overwrites the' '# copy shipped by the busybox package).' '#' '# Configures the interface from the lease: address, default route, and' '# resolv.conf nameservers. busybox udhcpc exports interface, ip, subnet' '# (dotted netmask), router, dns, broadcast, mask before invoking this' '# script with the event name as $1.' '# POSIX sh / BusyBox applets only (ifconfig, route). No single-quote' '# characters in this file: the Containerfile embeds it via single-quoted' '# printf arguments.' '#' '# udhcpc exports interface/ip/subnet/router/dns/broadcast/mask before' '# invoking this script, so shellcheck cannot see where they come from.' '# shellcheck disable=SC2154' '' 'PATH=/bin:/sbin:/usr/bin:/usr/sbin' 'export PATH' '' 'case "$1" in' 'bound | renew)' '	[ -n "$ip" ] || exit 0' '	[ -n "$subnet" ] || subnet=255.255.255.0' '	ifconfig "$interface" "$ip" netmask "$subnet" up 2>/dev/null ||' '		ifconfig "$interface" "$ip" up 2>/dev/null ||' '		true' '	if [ -n "$router" ]; then' '		for r in $router; do' '			route add default gw "$r" 2>/dev/null && break' '		done' '	fi' '	: > /etc/resolv.conf' '	for ns in $dns; do' '		printf "nameserver %s\n" "$ns" >> /etc/resolv.conf' '	done' '	;;' 'deconfig)' '	:' '	;;' 'esac' 'exit 0' > /usr/share/udhcpc/default.script
 RUN chmod 755 /usr/share/udhcpc/default.script
 
-# Drop the staging area and intermediates from the final rootfs; keep
-# /boot/vmlinuz-lts + /boot/initramfs-<kver> for the builder to extract.
-RUN rm -rf /stage /tmp/kver /tmp/seeds.lines
+# Drop the staging area, intermediates, and the stock mkinitfs-generated
+# /boot/initramfs-lts so /boot/vmlinuz-lts + our custom /boot/initramfs-<kver>
+# are the only boot artifacts for the builder to extract.
+RUN rm -rf /stage /tmp/kver /tmp/seeds.lines /boot/initramfs-lts
 RUN ls -l /boot
