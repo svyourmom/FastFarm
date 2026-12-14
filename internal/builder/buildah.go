@@ -32,11 +32,13 @@ func (b *Builder) acquireContainerfile(ctx context.Context, img core.Image, stag
 	contextDir := filepath.Dir(cfPath)
 	tag := "localhost/fastfarm-build-" + img.ID
 
-	// --isolation=chroot + --network=host: the FastFarm container typically
-	// runs unprivileged, where buildah's default OCI runtime isolation and
-	// netavark network setup both fail (`could not find "netavark"` at the
-	// first STEP). Chroot isolation with the host network namespace sidesteps
-	// both; the root Dockerfile pins the same defaults in
+	// --isolation=chroot + --network=host: buildah runs as root in the
+	// FastFarm container, so it resolves the rootful netavark backend when
+	// creating build containers; the netavark binary is installed by the root
+	// Dockerfile (the buildah apk does not pull it in). --network=host keeps
+	// the build on the host network namespace so netavark is only located,
+	// never used to set up a bridge, and --isolation=chroot avoids needing an
+	// OCI runtime. The root Dockerfile pins the same defaults in
 	// /etc/containers/containers.conf + BUILDAH_ISOLATION as defense in depth.
 	budArgs := []string{"bud", "--isolation=chroot", "--network=host"}
 	if a, ok := ociArch(img.Arch); ok {
