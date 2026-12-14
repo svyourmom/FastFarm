@@ -184,6 +184,9 @@ FROM alpine:3.20
 #   skopeo          — OCI registry pulls for the image builder
 #   buildah         — Containerfile builds for the image builder (pulls
 #                     oci-runtime/slirp4netns/shadow-subids as dependencies)
+#   netavark        — buildah's rootful network backend; the buildah apk
+#                     does not pull it in, so without it `buildah bud` fails
+#                     at the first STEP with `could not find "netavark"`
 #   squashfs-tools  — mksquashfs -comp zstd (zstd support is built in)
 #   git             — internal/gitsync shells out to the git binary
 #   ca-certificates — TLS for registry/API calls
@@ -191,6 +194,7 @@ RUN apk add --no-cache \
         ca-certificates \
         buildah \
         git \
+        netavark \
         skopeo \
         squashfs-tools
 
@@ -206,12 +210,15 @@ RUN mkdir -p /etc/containers && \
         'graphroot = "/var/lib/containers/storage"' \
         > /etc/containers/storage.conf
 
-# buildah networking: the FastFarm container typically runs unprivileged,
-# where buildah's default netavark network setup fails during `buildah bud`
-# with `could not find "netavark"` at the first STEP. Pin containers to the
-# host network namespace here; internal/builder/buildah.go passes
-# --isolation=chroot --network=host explicitly as well (defense in depth),
-# and BUILDAH_ISOLATION below covers any other buildah invocation.
+# buildah networking: FastFarm runs buildah as root, so buildah resolves the
+# rootful netavark backend when creating build containers — the lookup fails
+# at the first STEP with `could not find "netavark"` if the binary is absent
+# (hence the netavark package above; --network=host does NOT suppress the
+# lookup, it only means netavark is never used to set up a bridge). Pin
+# containers to the host network namespace here;
+# internal/builder/buildah.go passes --isolation=chroot --network=host
+# explicitly as well (defense in depth), and BUILDAH_ISOLATION below covers
+# any other buildah invocation.
 RUN printf '%s\n' \
         '[containers]' \
         'netns = "host"' \
