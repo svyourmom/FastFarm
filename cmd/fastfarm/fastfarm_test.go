@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"os"
 	"path/filepath"
@@ -12,6 +13,20 @@ import (
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/store"
 )
+
+// kernelArgsForArch mirrors builder.defaultKernelArgsForArch (unexported):
+// the per-arch console kernel args the built-in defaults are seeded with.
+func kernelArgsForArch(t *testing.T, arch string) string {
+	t.Helper()
+	switch arch {
+	case core.ArchX86_64:
+		return "console=tty0 console=ttyS0,115200"
+	case core.ArchARM64:
+		return "console=tty0 console=ttyAMA0,115200"
+	}
+	t.Fatalf("unsupported arch %q", arch)
+	return ""
+}
 
 // TestBannerMatchesGettingStartedDoc renders the banner with the doc's own
 // placeholder values and compares it, line for line, against the fenced
@@ -224,4 +239,344 @@ func TestRegisterDefaultImage(t *testing.T) {
 	if sel.ID != builder.DefaultImageID || reason != core.ReasonFallbackDefault || sel.Source != core.SourceBuiltin {
 		t.Errorf("selected = %q (%q, source=%q), want %q (%q, source=%q)", sel.ID, reason, sel.Source, builder.DefaultImageID, core.ReasonFallbackDefault, core.SourceBuiltin)
 	}
+}
+
+// TestRegisterDefaultImagesMultiArch verifies the mixed-arch Track B
+// registration: both per-arch built-in rows (default-x86_64, default-arm64)
+// register idempotently, and each is selected only for a node of its own
+// arch (the selector matches arch exactly — no ArchAny sentinel).
+func TestRegisterDefaultImagesMultiArch(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(filepath.Join(t.TempDir(), "fastfarm.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	for i := 0; i < 2; i++ { // idempotent
+		for _, arch := range core.SupportedArches {
+			id := builder.DefaultImageIDForArch(arch)
+			img := &core.Image{
+				ID:          id,
+				Name:        id,
+				Arch:        arch,
+				BuildStatus: core.BuildReady,
+				KernelPath:  "/data/images/" + id + "/vmlinuz",
+				InitrdPath:  "/data/images/" + id + "/initrd.img",
+				RootfsPath:  "/data/images/" + id + "/rootfs.squashfs",
+				KernelArgs:  kernelArgsForArch(t, arch),
+				IsDefault:   true,
+				Enabled:     true,
+				Source:      core.SourceBuiltin,
+			}
+			if err := registerDefaultImage(ctx, st, img); err != nil {
+				t.Fatalf("call %d: registerDefaultImage(%s): %v", i+1, id, err)
+			}
+		}
+	}
+
+	images, err := st.ListImages(ctx)
+	if err != nil {
+		t.Fatalf("ListImages: %v", err)
+	}
+	if len(images) != len(core.SupportedArches) {
+		t.Fatalf("images = %d, want %d (%+v)", len(images), len(core.SupportedArches), images)
+	}
+	for _, arch := range core.SupportedArches {
+		id := builder.DefaultImageIDForArch(arch)
+		got, err := st.GetImageByID(ctx, id)
+		if err != nil {
+			t.Fatalf("GetImageByID(%s): %v", id, err)
+		}
+		if got.Arch != arch || got.KernelArgs != kernelArgsForArch(t, arch) ||
+			!got.IsDefault || !got.Enabled || got.Source != core.SourceBuiltin {
+			t.Errorf("image %s = %+v, want arch=%s kernel_args=%q default+enabled builtin",
+				id, got, arch, kernelArgsForArch(t, arch))
+		}
+	}
+
+	// Arch-exact selection: each node class picks its own built-in.
+	ready, err := st.ListReadyImages(ctx)
+	if err != nil {
+		t.Fatalf("ListReadyImages: %v", err)
+	}
+	for _, arch := range core.SupportedArches {
+		sel, _, reason, ok := core.SelectImage(nil, arch, ready, "")
+		if !ok {
+			t.Fatalf("SelectImage(arch=%s) found no eligible image", arch)
+		}
+		if sel.ID != builder.DefaultImageIDForArch(arch) || reason != core.ReasonFallbackDefault {
+			t.Errorf("SelectImage(arch=%s) = %q (%q), want %q (%q)",
+				arch, sel.ID, reason, builder.DefaultImageIDForArch(arch), core.ReasonFallbackDefault)
+		}
+	}
+}
+
+// newTestStore opens a fresh SQLite store for a cmd/fastfarm test.
+func newTestStore(t *testing.T) core.Store {
+	t.Helper()
+	st, err := store.Open(filepath.Join(t.TempDir(), "fastfarm.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	return st
+}
+
+// TestMigrateLegacyDefaultImage verifies the mixed-arch Track B migration
+// end to end: operator-editable settings move from the legacy "default"
+// row onto the fresh default-<arch> successor, nodes pinned to or last
+// booted from the legacy row are re-pointed, and the legacy row is deleted.
+func TestMigrateLegacyDefaultImage(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	// Legacy row as pre-mixed-arch EnsureDefault would have registered it,
+	// with operator tweaks on top.
+	legacy, err := st.CreateImage(ctx, core.Image{
+		ID:          builder.DefaultImageID,
+		Name:        builder.DefaultImageName,
+		Arch:        "x86_64",
+		BuildStatus: core.BuildReady,
+		KernelPath:  "/data/images/default/vmlinuz",
+		InitrdPath:  "/data/images/default/initrd.img",
+		RootfsPath:  "/data/images/default/rootfs.squashfs",
+		KernelArgs:  "console=tty0 console=ttyS1,9600", // operator override
+		Priority:    7,
+		IsDefault:   true,
+		Enabled:     true,
+		Source:      core.SourceBuiltin,
+		Tags:        []core.ImageTag{{Tag: "#nvme", Required: true}},
+	})
+	if err != nil {
+		t.Fatalf("CreateImage legacy: %v", err)
+	}
+
+	// Successor exactly as registerDefaultImage creates it fresh.
+	targetID := builder.DefaultImageIDForArch("x86_64")
+	if _, err := st.CreateImage(ctx, core.Image{
+		ID:          targetID,
+		Name:        targetID,
+		Arch:        "x86_64",
+		BuildStatus: core.BuildReady,
+		KernelPath:  "/data/images/" + targetID + "/vmlinuz",
+		InitrdPath:  "/data/images/" + targetID + "/initrd.img",
+		RootfsPath:  "/data/images/" + targetID + "/rootfs.squashfs",
+		KernelArgs:  kernelArgsForArch(t, "x86_64"),
+		IsDefault:   true,
+		Enabled:     true,
+		Source:      core.SourceBuiltin,
+	}); err != nil {
+		t.Fatalf("CreateImage successor: %v", err)
+	}
+
+	// Nodes: one pinned to the legacy row, one that last booted it, one
+	// untouched.
+	pinned, err := st.UpsertDiscoveredNode(ctx, "aa:bb:cc:dd:ee:01", "", "x86_64")
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredNode: %v", err)
+	}
+	legacyID := builder.DefaultImageID
+	if _, err := st.UpdateNode(ctx, pinned.ID, core.NodePatch{PinnedImageID: &legacyID}); err != nil {
+		t.Fatalf("UpdateNode pin: %v", err)
+	}
+	booted, err := st.UpsertDiscoveredNode(ctx, "aa:bb:cc:dd:ee:02", "", "x86_64")
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredNode: %v", err)
+	}
+	if _, err := st.UpdateNode(ctx, booted.ID, core.NodePatch{LastBootedID: &legacyID}); err != nil {
+		t.Fatalf("UpdateNode last-booted: %v", err)
+	}
+	other, err := st.UpsertDiscoveredNode(ctx, "aa:bb:cc:dd:ee:03", "", "arm64")
+	if err != nil {
+		t.Fatalf("UpsertDiscoveredNode: %v", err)
+	}
+
+	if err := migrateLegacyDefaultImage(ctx, st, map[string]bool{}); err != nil {
+		t.Fatalf("migrateLegacyDefaultImage: %v", err)
+	}
+
+	// Legacy row gone (tags cascade with it).
+	if _, err := st.GetImageByID(ctx, legacy.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("legacy row after migration = %v, want sql.ErrNoRows", err)
+	}
+	// Successor inherited the operator settings.
+	got, err := st.GetImageByID(ctx, targetID)
+	if err != nil {
+		t.Fatalf("GetImageByID(%s): %v", targetID, err)
+	}
+	if got.KernelArgs != "console=tty0 console=ttyS1,9600" || got.Priority != 7 ||
+		!got.IsDefault || !got.Enabled {
+		t.Errorf("successor settings = %+v, want legacy operator values", got)
+	}
+	if len(got.Tags) != 1 || got.Tags[0].Tag != "#nvme" || !got.Tags[0].Required {
+		t.Errorf("successor tags = %+v, want [#nvme required]", got.Tags)
+	}
+	// Nodes re-pointed at the successor; the untouched node stays clean.
+	if n, _ := st.GetNodeByID(ctx, pinned.ID); n.PinnedImageID != targetID {
+		t.Errorf("pinned node = %q, want %q", n.PinnedImageID, targetID)
+	}
+	if n, _ := st.GetNodeByID(ctx, booted.ID); n.LastBootedImageID != targetID {
+		t.Errorf("booted node last_booted = %q, want %q", n.LastBootedImageID, targetID)
+	}
+	if n, _ := st.GetNodeByID(ctx, other.ID); n.PinnedImageID != "" || n.LastBootedImageID != "" {
+		t.Errorf("untouched node mutated: %+v", n)
+	}
+}
+
+// TestMigrateLegacyDefaultImageExistingSuccessorWins verifies that when the
+// successor row already existed before this launch (preExisted), operator
+// edits on it are NOT overwritten by the legacy values — but the legacy row
+// is still deleted and nodes are still re-pointed.
+func TestMigrateLegacyDefaultImageExistingSuccessorWins(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+
+	if _, err := st.CreateImage(ctx, core.Image{
+		ID:          builder.DefaultImageID,
+		Name:        builder.DefaultImageName,
+		Arch:        "arm64",
+		BuildStatus: core.BuildReady,
+		KernelArgs:  "console=tty0 console=ttyAMA0,115200 legacy",
+		Priority:    3,
+		IsDefault:   true,
+		Enabled:     true,
+		Source:      core.SourceBuiltin,
+	}); err != nil {
+		t.Fatalf("CreateImage legacy: %v", err)
+	}
+	targetID := builder.DefaultImageIDForArch("arm64")
+	if _, err := st.CreateImage(ctx, core.Image{
+		ID:          targetID,
+		Name:        targetID,
+		Arch:        "arm64",
+		BuildStatus: core.BuildReady,
+		KernelArgs:  kernelArgsForArch(t, "arm64"),
+		Priority:    99,
+		IsDefault:   true,
+		Enabled:     true,
+		Source:      core.SourceBuiltin,
+	}); err != nil {
+		t.Fatalf("CreateImage successor: %v", err)
+	}
+
+	// Successor pre-existed this launch's registration → settings win.
+	if err := migrateLegacyDefaultImage(ctx, st, map[string]bool{targetID: true}); err != nil {
+		t.Fatalf("migrateLegacyDefaultImage: %v", err)
+	}
+	got, err := st.GetImageByID(ctx, targetID)
+	if err != nil {
+		t.Fatalf("GetImageByID(%s): %v", targetID, err)
+	}
+	if got.KernelArgs != kernelArgsForArch(t, "arm64") || got.Priority != 99 {
+		t.Errorf("successor settings overwritten: %+v", got)
+	}
+	if _, err := st.GetImageByID(ctx, builder.DefaultImageID); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("legacy row after migration = %v, want sql.ErrNoRows", err)
+	}
+}
+
+// TestMigrateLegacyDefaultImageNoMigration covers the leave-the-row-alone
+// paths: no legacy row, non-builtin source, unsupported legacy arch, and a
+// legacy row whose successor is not registered. All must be no-ops.
+func TestMigrateLegacyDefaultImageNoMigration(t *testing.T) {
+	ctx := context.Background()
+	tests := []struct {
+		name   string
+		seed   func(t *testing.T, st core.Store)
+		keep   string // image ID that must survive
+		keepID string
+	}{
+		{
+			name: "no legacy row",
+			seed: func(t *testing.T, st core.Store) {},
+			keep: "", keepID: "",
+		},
+		{
+			name: "non-builtin source",
+			seed: func(t *testing.T, st core.Store) {
+				seedImageRow(t, st, core.Image{ID: "default", Name: "default", Arch: "x86_64", Source: core.SourceUI})
+			},
+			keep: "default", keepID: "default",
+		},
+		{
+			name: "unsupported legacy arch",
+			seed: func(t *testing.T, st core.Store) {
+				seedImageRow(t, st, core.Image{ID: "default", Name: "default", Arch: "i386", Source: core.SourceBuiltin})
+			},
+			keep: "default", keepID: "default",
+		},
+		{
+			name: "successor not registered",
+			seed: func(t *testing.T, st core.Store) {
+				seedImageRow(t, st, core.Image{ID: "default", Name: "default", Arch: "x86_64", Source: core.SourceBuiltin})
+			},
+			keep: "default", keepID: "default",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			st := newTestStore(t)
+			tc.seed(t, st)
+			if err := migrateLegacyDefaultImage(ctx, st, map[string]bool{}); err != nil {
+				t.Fatalf("migrateLegacyDefaultImage: %v", err)
+			}
+			if tc.keep != "" {
+				if _, err := st.GetImageByID(ctx, tc.keepID); err != nil {
+					t.Errorf("row %q should have been left in place: %v", tc.keepID, err)
+				}
+			}
+		})
+	}
+}
+
+// seedImageRow inserts a minimal image row for migration edge-case tests.
+func seedImageRow(t *testing.T, st core.Store, img core.Image) {
+	t.Helper()
+	if img.BuildStatus == "" {
+		img.BuildStatus = core.BuildReady
+	}
+	if _, err := st.CreateImage(context.Background(), img); err != nil {
+		t.Fatalf("CreateImage(%s): %v", img.ID, err)
+	}
+}
+
+// TestResolveBundlesDir verifies the FF_BUNDLES_DIR resolution (mixed-arch
+// Track B): an explicit env value wins, the runtime-image default is used
+// when present on disk, and a bare checkout resolves to "" so
+// EnsureDefaults falls back to the host-arch build.
+func TestResolveBundlesDir(t *testing.T) {
+	orig := statDir
+	t.Cleanup(func() { statDir = orig })
+
+	t.Run("env wins over disk default", func(t *testing.T) {
+		statDir = func(string) bool { return true }
+		if got := resolveBundlesDir("/custom/bundles"); got != "/custom/bundles" {
+			t.Errorf("resolveBundlesDir = %q, want /custom/bundles", got)
+		}
+	})
+	t.Run("disk default when env unset", func(t *testing.T) {
+		statDir = func(dir string) bool { return dir == DefaultBundlesDir }
+		if got := resolveBundlesDir(""); got != DefaultBundlesDir {
+			t.Errorf("resolveBundlesDir = %q, want %q", got, DefaultBundlesDir)
+		}
+	})
+	t.Run("empty on bare checkout", func(t *testing.T) {
+		statDir = func(string) bool { return false }
+		if got := resolveBundlesDir(""); got != "" {
+			t.Errorf("resolveBundlesDir = %q, want empty", got)
+		}
+	})
+	t.Run("LoadConfig wires it", func(t *testing.T) {
+		statDir = func(string) bool { return false }
+		cfg := LoadConfig(func(k string) string {
+			if k == "FF_BUNDLES_DIR" {
+				return "/opt/bundles"
+			}
+			return ""
+		})
+		if cfg.BundlesDir != "/opt/bundles" {
+			t.Errorf("cfg.BundlesDir = %q, want /opt/bundles", cfg.BundlesDir)
+		}
+	})
 }

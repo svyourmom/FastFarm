@@ -49,6 +49,13 @@ type Builder struct {
 	// source is configured.
 	defaultSource string
 
+	// bundlesDir points at the prebuilt dual-arch bundle tree shipped with
+	// the runtime image (/opt/fastfarm/bundles): EnsureDefaults seeds
+	// <dataDir>/default-<arch>/ from <bundlesDir>/default/<arch>/ when that
+	// directory holds a complete artifact set, avoiding any buildah/skopeo
+	// run. Empty (or missing bundle dirs) → the host-arch build fallback.
+	bundlesDir string
+
 	// defaultMu serializes EnsureDefault preparation so concurrent first
 	// launches build the default image exactly once.
 	defaultMu sync.Mutex
@@ -86,6 +93,15 @@ func WithEventBus(bus core.EventBus) Option {
 // skopeo).
 func WithDefaultSource(source string) Option {
 	return func(b *Builder) { b.defaultSource = source }
+}
+
+// WithBundlesDir configures the prebuilt dual-arch bundle root used by
+// EnsureDefaults (docs/PLANS/mixed-arch-pxe.md Track B): when
+// <bundlesDir>/default/<arch>/ holds a complete vmlinuz+initrd.img+
+// rootfs.squashfs set, the built-in starter image for that arch is seeded
+// by copying (no buildah/skopeo). Empty disables bundle seeding entirely.
+func WithBundlesDir(dir string) Option {
+	return func(b *Builder) { b.bundlesDir = dir }
 }
 
 // New returns a Builder recording build state in store. bus may be nil

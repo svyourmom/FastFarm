@@ -128,19 +128,22 @@ func run() error {
 		BootloaderDir:   cfg.BootloaderDir,
 		DiscoveryDir:    cfg.DiscoveryDir,
 		DefaultImageDir: cfg.DefaultImgDir,
+		ImageDir:        cfg.ImageDir,
 	})
 
 	// Real image builder (Track 2A): OCI/Containerfile → kernel+initrd
 	// extraction → zstd squashfs → atomic swap, with build-state recording
 	// and EventBuild publishing.
 	//
-	// Default starter image (Wave 3A): the Containerfile + ready agent ship
-	// inside the runtime image at /opt/fastfarm/default-image/ (root
-	// Dockerfile; source in packaging/default-image/). EnsureDefault builds
-	// it with buildah on first launch. Running outside the container (dev
-	// builds) the path is absent, so the source stays unset and
-	// EnsureDefault reports ErrNoDefaultSource — the pre-Wave-3A behavior —
-	// and startup continues.
+	// Default starter image (Wave 3A, mixed-arch Track B): the Containerfile
+	// + ready agent ship inside the runtime image at /opt/fastfarm/default-
+	// image/ (root Dockerfile; source in packaging/default-image/). The
+	// dual-arch prebuilt bundles ship at /opt/fastfarm/bundles/ (FF_BUNDLES_
+	// DIR); EnsureDefaults seeds default-<arch> from those when present and
+	// otherwise falls back to building the host-arch default with buildah on
+	// first launch. Running outside the container (dev builds) both are
+	// absent, so the source stays unset and EnsureDefaults reports
+	// ErrNoDefaultSource — the pre-Wave-3A behavior — and startup continues.
 	defaultImageSource := "/opt/fastfarm/default-image/Containerfile"
 	if _, err := os.Stat(defaultImageSource); err != nil {
 		defaultImageSource = ""
@@ -148,6 +151,7 @@ func run() error {
 	imgBuilder := builder.New(st,
 		builder.WithDataDir(cfg.ImageDir),
 		builder.WithDefaultSource(defaultImageSource),
+		builder.WithBundlesDir(cfg.BundlesDir),
 		builder.WithEventBus(bus),
 	)
 
@@ -186,29 +190,48 @@ func run() error {
 		}
 	}
 
-	// Default starter image prep (Wave 3A): on first launch this builds the
-	// bundled Containerfile with buildah (can take a few minutes on a slow
-	// network). Wave 3.5: the build runs in the background so it never
-	// blocks the HTTP/TFTP services from coming up — nodes can check in
-	// and boot while the default image is still preparing, and the health
-	// payload reports it as missing/preparing meanwhile. Failure is
-	// non-fatal: it is logged and startup continues. The failure is also
-	// recorded on the health provider so the reason shows up in the PXE
-	// page's "Recent errors" ring, not just in the logs (docs/PLANS/logs-page.md
-	// Track B).
+	// Default starter image prep (Wave 3A, mixed-arch Track B): on first
+	// launch this seeds the per-arch built-in defaults (default-<arch>) from
+	// the prebuilt bundles, or builds the host-arch default with buildah
+	// (can take a few minutes on a slow network). Wave 3.5: the work runs in
+	// the background so it never blocks the HTTP/TFTP services from coming
+	// up — nodes can check in and boot while the defaults are still
+	// preparing, and the health payload reports them as missing/preparing
+	// meanwhile. Failure is non-fatal: it is logged and startup continues.
+	// The failure is also recorded on the health provider so the reason
+	// shows up in the PXE page's "Recent errors" ring, not just in the logs
+	// (docs/PLANS/logs-page.md Track B).
 	go func() {
-		img, err := imgBuilder.EnsureDefault(ctx)
+		imgs, err := imgBuilder.EnsureDefaults(ctx)
 		if err != nil {
-			log.Printf("fastfarm: warning: default image: %v", err)
+			log.Printf("fastfarm: warning: default images: %v", err)
 			health.RecordError(fmt.Sprintf("default-image: %v", err))
 			return
 		}
-		if err := registerDefaultImage(ctx, st, img); err != nil {
-			log.Printf("fastfarm: warning: register default image: %v", err)
-			health.RecordError(fmt.Sprintf("default-image: %v", err))
-			return
+		// Snapshot which built-in rows already exist BEFORE registering, so
+		// migration copies operator settings only onto rows this launch
+		// creates fresh (docs/PLANS/mixed-arch-pxe.md Track B).
+		preExisted := make(map[string]bool, len(imgs))
+		for _, img := range imgs {
+			switch _, err := st.GetImageByID(ctx, img.ID); {
+			case err == nil:
+				preExisted[img.ID] = true
+			case !errors.Is(err, sql.ErrNoRows):
+				log.Printf("fastfarm: warning: check existing default image %s: %v", img.ID, err)
+			}
 		}
-		log.Printf("fastfarm: default image %q ready and registered (arch=%s)", img.Name, img.Arch)
+		for _, img := range imgs {
+			if err := registerDefaultImage(ctx, st, img); err != nil {
+				log.Printf("fastfarm: warning: register default image: %v", err)
+				health.RecordError(fmt.Sprintf("default-image: %v", err))
+				continue
+			}
+			log.Printf("fastfarm: default image %q ready and registered (arch=%s)", img.Name, img.Arch)
+		}
+		if err := migrateLegacyDefaultImage(ctx, st, preExisted); err != nil {
+			log.Printf("fastfarm: warning: migrate legacy default image: %v", err)
+			health.RecordError(fmt.Sprintf("default-image: %v", err))
+		}
 	}()
 
 	// Git sync poller + reconcile loop.
@@ -291,6 +314,86 @@ func registerDefaultImage(ctx context.Context, st core.Store, img *core.Image) e
 		RootfsPath: &img.RootfsPath,
 	})
 	return err
+}
+
+// migrateLegacyDefaultImage migrates the pre-mixed-arch built-in "default"
+// row onto its per-arch successor (docs/PLANS/mixed-arch-pxe.md Track B):
+// when a legacy row with source "builtin" exists and default-<arch> is now
+// registered, operator-editable settings (is_default, enabled, priority,
+// kernel_args, tags) are copied onto the successor — but only when this
+// launch created it fresh (preExisted records the rows that already existed
+// before registration, so operator edits on an existing successor win) —
+// nodes pinned to or last booted from the legacy row are re-pointed at it,
+// and the legacy row is deleted from SQLite. The legacy artifacts on disk
+// (<data>/images/default/) are deliberately left in place so a :previous
+// rollback stays instant. Rows this function did not produce (operator-
+// created images, unsupported or empty legacy arch, successor not yet
+// registered) are left untouched.
+func migrateLegacyDefaultImage(ctx context.Context, st core.Store, preExisted map[string]bool) error {
+	legacy, err := st.GetImageByID(ctx, builder.DefaultImageID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if legacy.Source != core.SourceBuiltin {
+		return nil
+	}
+	arch, ok := core.NormalizeArch(legacy.Arch)
+	if !ok {
+		log.Printf("fastfarm: warning: legacy default image arch %q is unsupported; leaving the row in place", legacy.Arch)
+		return nil
+	}
+	targetID := builder.DefaultImageIDForArch(arch)
+	if _, err := st.GetImageByID(ctx, targetID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			log.Printf("fastfarm: warning: legacy default image not migrated: %s is not registered", targetID)
+			return nil
+		}
+		return err
+	}
+	if !preExisted[targetID] {
+		if _, err := st.UpdateImage(ctx, targetID, core.ImagePatch{
+			IsDefault:  &legacy.IsDefault,
+			Enabled:    &legacy.Enabled,
+			Priority:   &legacy.Priority,
+			KernelArgs: &legacy.KernelArgs,
+			Tags:       legacy.Tags,
+		}); err != nil {
+			return fmt.Errorf("store: copy legacy settings to %s: %w", targetID, err)
+		}
+	}
+	// Re-point nodes BEFORE deleting the legacy row: DeleteImage's FK
+	// SET NULL would otherwise wipe the pin instead of migrating it.
+	nodes, err := st.ListNodes(ctx)
+	if err != nil {
+		return err
+	}
+	for _, n := range nodes {
+		patch := core.NodePatch{}
+		changed := false
+		if n.PinnedImageID == builder.DefaultImageID {
+			v := targetID
+			patch.PinnedImageID = &v
+			changed = true
+		}
+		if n.LastBootedImageID == builder.DefaultImageID {
+			v := targetID
+			patch.LastBootedID = &v
+			changed = true
+		}
+		if changed {
+			if _, err := st.UpdateNode(ctx, n.ID, patch); err != nil {
+				return fmt.Errorf("store: re-point node %s: %w", n.ID, err)
+			}
+		}
+	}
+	if err := st.DeleteImage(ctx, builder.DefaultImageID); err != nil {
+		return fmt.Errorf("store: delete legacy default row: %w", err)
+	}
+	log.Printf("fastfarm: migrated legacy default image %q to %q", builder.DefaultImageID, targetID)
+	return nil
 }
 
 // writeAutoexecScript renders the autoexec.ipxe boot-chain script

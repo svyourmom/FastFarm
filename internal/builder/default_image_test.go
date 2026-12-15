@@ -352,6 +352,312 @@ func TestEnsureDefaultRebuildsWhenStampMissing(t *testing.T) {
 	}
 }
 
+// writeDefaultBundle writes a complete prebuilt default bundle for arch at
+// <bundlesDir>/default/<arch>/ (three artifacts + optional .source-sha256,
+// exactly as CI's bundles job ships them) and returns the bundle dir.
+func writeDefaultBundle(t *testing.T, bundlesDir, arch, stamp string) string {
+	t.Helper()
+	dir := filepath.Join(bundlesDir, "default", arch)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, body := range map[string]string{
+		artifactKernel: "KERNEL-" + arch,
+		artifactInitrd: "INITRD-" + arch,
+		artifactRootfs: "ROOTFS-" + arch,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if stamp != "" {
+		if err := os.WriteFile(filepath.Join(dir, defaultSourceStampFile), []byte(stamp+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return dir
+}
+
+// noBuildRunner fails any external command: bundle seeding must be a pure
+// copy, so every fakeRunner call is a test failure.
+func noBuildRunner(t *testing.T) *fakeRunner {
+	t.Helper()
+	return &fakeRunner{fn: func(_ context.Context, name string, _ []string) ([]byte, error) {
+		t.Errorf("bundle seeding unexpectedly ran external command %s", name)
+		return nil, fmt.Errorf("unexpected %s", name)
+	}}
+}
+
+// TestEnsureDefaultsSeedsBothArchBundles verifies the mixed-arch Track B
+// happy path: complete bundles for both supported arches seed one record
+// each (copy-only, no buildah/skopeo/mksquashfs), in core.SupportedArches
+// order, with per-arch IDs, kernel args, and artifacts on disk.
+func TestEnsureDefaultsSeedsBothArchBundles(t *testing.T) {
+	store := &fakeStore{}
+	runner := noBuildRunner(t)
+	bundlesDir := t.TempDir()
+	writeDefaultBundle(t, bundlesDir, core.ArchX86_64, "ci:x86_64-v1")
+	writeDefaultBundle(t, bundlesDir, core.ArchARM64, "ci:arm64-v1")
+
+	b := newTestBuilder(t, store, runner, WithBundlesDir(bundlesDir))
+
+	imgs, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureDefaults: %v", err)
+	}
+	if len(imgs) != len(core.SupportedArches) {
+		t.Fatalf("got %d records, want %d", len(imgs), len(core.SupportedArches))
+	}
+	for i, arch := range core.SupportedArches {
+		img := imgs[i]
+		id := DefaultImageIDForArch(arch)
+		if img.ID != id || img.Name != id {
+			t.Errorf("record %d ID/Name = %q/%q, want %q/%q", i, img.ID, img.Name, id, id)
+		}
+		if img.Arch != arch {
+			t.Errorf("record %d Arch = %q, want %q", i, img.Arch, arch)
+		}
+		if want := defaultKernelArgsForArch(arch); img.KernelArgs != want {
+			t.Errorf("record %d KernelArgs = %q, want %q", i, img.KernelArgs, want)
+		}
+		if img.BuildStatus != core.BuildReady || !img.IsDefault || !img.Enabled || img.Source != core.SourceBuiltin {
+			t.Errorf("record %d status/default/enabled/source = %q/%v/%v/%q", i, img.BuildStatus, img.IsDefault, img.Enabled, img.Source)
+		}
+		// Artifacts copied verbatim from the bundle, plus the bundle stamp.
+		finalDir := filepath.Join(dataDirOf(b), id)
+		if got := readFile(t, filepath.Join(finalDir, artifactKernel)); got != "KERNEL-"+arch {
+			t.Errorf("%s vmlinuz = %q, want bundle content", id, got)
+		}
+		if got := readFile(t, filepath.Join(finalDir, defaultSourceStampFile)); strings.TrimSpace(got) != "ci:"+arch+"-v1" {
+			t.Errorf("%s stamp = %q, want the bundle's shipped stamp", id, got)
+		}
+		assertDefaultArtifacts(t, img)
+	}
+	if len(store.patches) != 0 {
+		t.Errorf("EnsureDefaults touched the store: %d patches", len(store.patches))
+	}
+	if runner.callCount("skopeo")+runner.callCount("buildah")+runner.callCount("mksquashfs") != 0 {
+		t.Error("bundle seeding ran external build commands")
+	}
+}
+
+// TestEnsureDefaultsFastPathZeroCopy verifies the bundle stamp short-circuit:
+// a second launch with an unchanged bundle copies nothing (the published dir
+// keeps its content even if the bundle files change under the same stamp).
+func TestEnsureDefaultsFastPathZeroCopy(t *testing.T) {
+	store := &fakeStore{}
+	runner := noBuildRunner(t)
+	bundlesDir := t.TempDir()
+	writeDefaultBundle(t, bundlesDir, core.ArchARM64, "ci:arm64-v1")
+
+	b := newTestBuilder(t, store, runner, WithBundlesDir(bundlesDir))
+	imgs, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("first EnsureDefaults: %v", err)
+	}
+	finalDir := filepath.Join(dataDirOf(b), imgs[0].ID)
+
+	// Mutate the bundle artifacts but keep the shipped stamp: the stamp
+	// match must win and nothing be recopied.
+	if err := os.WriteFile(filepath.Join(bundlesDir, "default", core.ArchARM64, artifactKernel),
+		[]byte("MUTATED"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	imgs2, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("second EnsureDefaults: %v", err)
+	}
+	if len(imgs2) != 1 || imgs2[0].ID != imgs[0].ID {
+		t.Fatalf("second call records = %+v, want the same single record", imgs2)
+	}
+	if got := readFile(t, filepath.Join(finalDir, artifactKernel)); got != "KERNEL-"+core.ArchARM64 {
+		t.Errorf("vmlinuz = %q, want the originally copied bundle content (zero-copy fast path)", got)
+	}
+}
+
+// TestEnsureDefaultsStampChangeReseeds verifies that a changed bundle stamp
+// (e.g. CI rebuilt the bundle with a new recipe input digest) invalidates
+// the seeded dir and triggers a fresh copy.
+func TestEnsureDefaultsStampChangeReseeds(t *testing.T) {
+	store := &fakeStore{}
+	runner := noBuildRunner(t)
+	bundlesDir := t.TempDir()
+	bundleDir := writeDefaultBundle(t, bundlesDir, core.ArchX86_64, "ci:x86_64-v1")
+
+	b := newTestBuilder(t, store, runner, WithBundlesDir(bundlesDir))
+	imgs, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("first EnsureDefaults: %v", err)
+	}
+	finalDir := filepath.Join(dataDirOf(b), imgs[0].ID)
+
+	// CI ships an updated bundle: new stamp + new artifact content.
+	if err := os.WriteFile(filepath.Join(bundleDir, defaultSourceStampFile), []byte("ci:x86_64-v2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, artifactKernel), []byte("KERNEL-V2"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := b.EnsureDefaults(context.Background()); err != nil {
+		t.Fatalf("second EnsureDefaults: %v", err)
+	}
+	if got := readFile(t, filepath.Join(finalDir, artifactKernel)); got != "KERNEL-V2" {
+		t.Errorf("vmlinuz = %q, want the re-seeded bundle content", got)
+	}
+	if got := readFile(t, filepath.Join(finalDir, defaultSourceStampFile)); strings.TrimSpace(got) != "ci:x86_64-v2" {
+		t.Errorf("stamp = %q, want ci:x86_64-v2", got)
+	}
+}
+
+// TestEnsureDefaultsBundleWithoutStamp verifies the digest fallback stamp:
+// a bundle shipped without .source-sha256 is stamped "bundle:<sha256>" over
+// its three artifacts.
+func TestEnsureDefaultsBundleWithoutStamp(t *testing.T) {
+	store := &fakeStore{}
+	runner := noBuildRunner(t)
+	bundlesDir := t.TempDir()
+	writeDefaultBundle(t, bundlesDir, core.ArchX86_64, "") // no shipped stamp
+
+	b := newTestBuilder(t, store, runner, WithBundlesDir(bundlesDir))
+	imgs, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureDefaults: %v", err)
+	}
+	got := readFile(t, filepath.Join(dataDirOf(b), imgs[0].ID, defaultSourceStampFile))
+	if !strings.HasPrefix(strings.TrimSpace(got), "bundle:") {
+		t.Errorf("stamp = %q, want bundle:<sha256>", got)
+	}
+	// Second launch: digest unchanged → zero-copy fast path, no error.
+	if _, err := b.EnsureDefaults(context.Background()); err != nil {
+		t.Fatalf("second EnsureDefaults: %v", err)
+	}
+}
+
+// TestEnsureDefaultsSkipsIncompleteBundle verifies that a partial bundle
+// (e.g. an interrupted CI copy) is skipped without failing the other arch.
+func TestEnsureDefaultsSkipsIncompleteBundle(t *testing.T) {
+	store := &fakeStore{}
+	runner := noBuildRunner(t)
+	bundlesDir := t.TempDir()
+	writeDefaultBundle(t, bundlesDir, core.ArchARM64, "ci:arm64-v1")
+	// Partial x86_64 bundle: initrd missing.
+	partial := filepath.Join(bundlesDir, "default", core.ArchX86_64)
+	if err := os.MkdirAll(partial, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(partial, artifactKernel), []byte("K"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	b := newTestBuilder(t, store, runner, WithBundlesDir(bundlesDir))
+	imgs, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureDefaults: %v", err)
+	}
+	if len(imgs) != 1 || imgs[0].ID != DefaultImageIDForArch(core.ArchARM64) {
+		t.Fatalf("records = %+v, want only the arm64 record", imgs)
+	}
+	if _, err := os.Lstat(filepath.Join(dataDirOf(b), DefaultImageIDForArch(core.ArchX86_64))); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("partial bundle published a default dir: %v", err)
+	}
+}
+
+// TestEnsureDefaultsFallbackNoSource verifies that with no usable bundles
+// and no configured source, EnsureDefaults reports ErrNoDefaultSource (the
+// pre-Track-B behavior for bare checkouts and dev runs).
+func TestEnsureDefaultsFallbackNoSource(t *testing.T) {
+	store := &fakeStore{}
+	runner := &fakeRunner{}
+	b := newTestBuilder(t, store, runner, WithBundlesDir(t.TempDir())) // empty bundle tree
+
+	_, err := b.EnsureDefaults(context.Background())
+	if !errors.Is(err, ErrNoDefaultSource) {
+		t.Fatalf("err = %v, want ErrNoDefaultSource", err)
+	}
+	if len(store.patches) != 0 {
+		t.Errorf("failed EnsureDefaults touched the store: %d patches", len(store.patches))
+	}
+	if entries := dataDirEntries(t, dataDirOf(b)); len(entries) != 0 {
+		t.Errorf("data dir not clean: %v", entries)
+	}
+}
+
+// TestEnsureDefaultsFallbackBuildsHostArch verifies the bundle-less
+// fallback: the host-arch default is built (never the legacy "default" ID)
+// and stamped with the per-arch kernel args.
+func TestEnsureDefaultsFallbackBuildsHostArch(t *testing.T) {
+	store := &fakeStore{}
+	runner := &fakeRunner{fn: scriptOCIPull(t)}
+	b := newTestBuilder(t, store, runner,
+		WithDefaultSource("alpine:latest"),
+		WithBundlesDir(t.TempDir()), // configured but empty
+	)
+
+	hostArch := defaultHostArch()
+	imgs, err := b.EnsureDefaults(context.Background())
+	if err != nil {
+		t.Fatalf("EnsureDefaults: %v", err)
+	}
+	if len(imgs) != 1 {
+		t.Fatalf("got %d records, want 1", len(imgs))
+	}
+	img := imgs[0]
+	id := DefaultImageIDForArch(hostArch)
+	if img.ID != id || img.Name != id {
+		t.Errorf("record ID/Name = %q/%q, want %q/%q", img.ID, img.Name, id, id)
+	}
+	if img.ID == DefaultImageID {
+		t.Error("fallback built the legacy default ID; want default-<hostArch>")
+	}
+	if img.Arch != hostArch || img.KernelArgs != defaultKernelArgsForArch(hostArch) {
+		t.Errorf("record arch/args = %q/%q, want %q/%q", img.Arch, img.KernelArgs, hostArch, defaultKernelArgsForArch(hostArch))
+	}
+	if got := readFile(t, img.KernelPath); got != "KERNEL-CONTENT" {
+		t.Errorf("vmlinuz = %q, want the freshly built kernel", got)
+	}
+	assertDefaultArtifacts(t, img)
+}
+
+// TestEnsureDefaultsConcurrent verifies defaultMu serialises EnsureDefaults:
+// eight concurrent calls build the fallback image exactly once.
+func TestEnsureDefaultsConcurrent(t *testing.T) {
+	store := &fakeStore{}
+	var buildCalls int
+	runner := &fakeRunner{fn: func(ctx context.Context, name string, args []string) ([]byte, error) {
+		if name == "skopeo" && len(args) > 0 && args[0] == "copy" {
+			// Only reached while the defaultMu serialisation holds, so this
+			// counter needs no extra lock.
+			buildCalls++
+		}
+		return scriptOCIPull(t)(ctx, name, args)
+	}}
+	b := newTestBuilder(t, store, runner,
+		WithDefaultSource("alpine:latest"),
+		WithBundlesDir(t.TempDir()), // empty → fallback path
+	)
+
+	const n = 8
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		go func() {
+			imgs, err := b.EnsureDefaults(context.Background())
+			if err == nil && len(imgs) != 1 {
+				err = fmt.Errorf("EnsureDefaults returned %d records, want 1", len(imgs))
+			}
+			errs <- err
+		}()
+	}
+	for i := 0; i < n; i++ {
+		if err := <-errs; err != nil {
+			t.Fatalf("concurrent EnsureDefaults: %v", err)
+		}
+	}
+	if buildCalls != 1 {
+		t.Errorf("skopeo copy ran %d times, want exactly 1", buildCalls)
+	}
+}
+
 func TestEnsureDefaultRebuildsWhenOCIRefChanges(t *testing.T) {
 	store := &fakeStore{}
 	dataDir := t.TempDir()

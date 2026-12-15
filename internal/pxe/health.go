@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -22,14 +23,20 @@ import (
 
 const (
 	// Default data-dir locations (docs/DESIGN_SPEC.md §8).
-	DefaultBootloaderDir   = "/data/bootloaders"
-	DefaultDiscoveryDir    = "/data/discovery"
-	DefaultImageDir        = "/data/images/default"
-	BootloaderBIOSName     = "undionly.kpxe"
-	BootloaderUEFIName     = "ipxe.efi"
-	discoveryKernelName    = "vmlinuz"
-	discoveryInitrdName    = "initrd.img"
-	defaultImageRootfsName = "rootfs.squashfs"
+	DefaultBootloaderDir = "/data/bootloaders"
+	DefaultDiscoveryDir  = "/data/discovery"
+	DefaultImageDir      = "/data/images/default"
+	// DefaultImagesRoot is the parent of every image artifact directory
+	// (<root>/default-<arch>/…); per-arch DefaultImageByArch readiness
+	// checks look here (mixed-arch Track B).
+	DefaultImagesRoot        = "/data/images"
+	BootloaderBIOSName       = "undionly.kpxe"
+	BootloaderUEFIName       = "ipxe.efi"
+	BootloaderUEFIX86_64Name = "ipxe-x86_64.efi" // Option 93 = 7 or 9
+	BootloaderUEFIARM64Name  = "ipxe-arm64.efi"  // Option 93 = 11
+	discoveryKernelName      = "vmlinuz"
+	discoveryInitrdName      = "initrd.img"
+	defaultImageRootfsName   = "rootfs.squashfs"
 
 	// maxHealthErrors bounds the merged recent-error list in the payload.
 	maxHealthErrors = 20
@@ -70,6 +77,10 @@ type HealthConfig struct {
 	// DefaultImageDir holds the default starter image artifacts
 	// (default /data/images/default).
 	DefaultImageDir string
+	// ImageDir is the root of all per-arch default image directories
+	// (<ImageDir>/default-<arch>/…). Per-arch DefaultImageByArch
+	// readiness checks look here (default DefaultImagesRoot).
+	ImageDir string
 
 	// Counters provides the non-TFTP counters (iPXE scripts served,
 	// checkins, ready callbacks) from the API track. TFTPRequests is
@@ -102,6 +113,9 @@ func NewHealthProvider(cfg HealthConfig) *HealthProvider {
 	if cfg.DefaultImageDir == "" {
 		cfg.DefaultImageDir = DefaultImageDir
 	}
+	if cfg.ImageDir == "" {
+		cfg.ImageDir = DefaultImagesRoot
+	}
 	return &HealthProvider{cfg: cfg, now: time.Now}
 }
 
@@ -126,19 +140,27 @@ func (h *HealthProvider) Health(ctx context.Context) (*core.PXEHealth, error) {
 	}
 
 	hp := &core.PXEHealth{
-		Interface:       h.cfg.Interface,
-		IPAddress:       h.cfg.IPAddress,
-		TFTP:            h.tftpStatus(),
-		HTTP:            h.httpStatus(),
-		BootloadersBIOS: stagedStatus(h.cfg.BootloaderDir, BootloaderBIOSName),
-		BootloadersUEFI: stagedStatus(h.cfg.BootloaderDir, BootloaderUEFIName),
-		DiscoveryOS:     dirReadiness(h.cfg.DiscoveryDir, discoveryKernelName, discoveryInitrdName),
-		DefaultImage:    imageReadiness(h.cfg.DefaultImageDir),
-		Option66:        h.cfg.IPAddress,
-		Option67UEFI:    BootloaderUEFIName,
-		Option67BIOS:    BootloaderBIOSName,
-		RecentErrors:    []core.RecentError{},
+		Interface:             h.cfg.Interface,
+		IPAddress:             h.cfg.IPAddress,
+		TFTP:                  h.tftpStatus(),
+		HTTP:                  h.httpStatus(),
+		BootloadersBIOS:       stagedStatus(h.cfg.BootloaderDir, BootloaderBIOSName),
+		BootloadersUEFI:       stagedStatus(h.cfg.BootloaderDir, BootloaderUEFIName),
+		Option66:              h.cfg.IPAddress,
+		Option67UEFI:          BootloaderUEFIName,
+		Option67BIOS:          BootloaderBIOSName,
+		Option67UEFIX86_64:    BootloaderUEFIX86_64Name,
+		Option67UEFIARM64:     BootloaderUEFIARM64Name,
+		BootloadersUEFIX86_64: stagedStatus(h.cfg.BootloaderDir, BootloaderUEFIX86_64Name),
+		BootloadersUEFIARM64:  stagedStatus(h.cfg.BootloaderDir, BootloaderUEFIARM64Name),
+		RecentErrors:          []core.RecentError{},
 	}
+	// Mixed-arch aggregates (docs/PLANS/mixed-arch-pxe.md Track B): the
+	// legacy discovery_os / default_image fields stay accurate across the
+	// per-arch dirs — ready when at least one arch is ready, preparing
+	// when any dir is mid-flight, missing when none is.
+	hp.DiscoveryOSByArch, hp.DiscoveryOS = h.discoveryByArch()
+	hp.DefaultImageByArch, hp.DefaultImage = h.defaultImageByArch()
 
 	hp.Counters = h.counters()
 	hp.RecentErrors = h.recentErrors()
@@ -204,42 +226,124 @@ func stagedStatus(dir, name string) string {
 	return "missing"
 }
 
-// dirReadiness reports AssetReady when every named file exists under dir.
-// A missing directory is AssetMissing; a partially staged directory is also
-// reported as AssetMissing (Discovery OS staging is a one-shot startup step;
-// the "preparing" state is reserved for the default image below).
-func dirReadiness(dir string, names ...string) core.AssetReadiness {
+// dirState classifies one asset directory for the mixed-arch readiness
+// aggregation: missing (no directory, or none of the named files), partial
+// (the directory exists but only some named files are — staging in
+// flight), or ready (every named file present). The constant order is
+// load-bearing: bestDirState picks the most advanced state.
+type dirState int
+
+const (
+	dirMissing dirState = iota
+	dirPartial
+	dirReady
+)
+
+// dirStateOf classifies dir against the named artifact files: ready when
+// all are present, partial when the directory exists but fewer are (an
+// existing-but-empty directory counts as partial — prep is in flight),
+// missing when the directory itself is absent.
+func dirStateOf(dir string, names ...string) dirState {
 	if !dirExists(dir) {
-		return core.AssetMissing
+		return dirMissing
 	}
+	present := 0
 	for _, n := range names {
-		if !fileExists(filepath.Join(dir, n)) {
-			return core.AssetMissing
+		if fileExists(filepath.Join(dir, n)) {
+			present++
 		}
 	}
-	return core.AssetReady
+	switch {
+	case present == len(names):
+		return dirReady
+	default:
+		return dirPartial
+	}
 }
 
-// imageReadiness reports the default starter image state: ready when all
-// artifacts (vmlinuz, initrd.img, rootfs.squashfs) are present, preparing
-// while the first-launch prep is mid-flight (directory exists, artifacts
-// incomplete), missing when the directory does not exist at all.
-func imageReadiness(dir string) core.AssetReadiness {
-	if !dirExists(dir) {
+// readinessFromDirState maps a dirState onto the wire AssetReadiness value.
+func readinessFromDirState(s dirState) core.AssetReadiness {
+	switch s {
+	case dirReady:
+		return core.AssetReady
+	case dirPartial:
+		return core.AssetPreparing
+	default:
 		return core.AssetMissing
 	}
-	all := []string{discoveryKernelName, discoveryInitrdName, defaultImageRootfsName}
-	complete := true
-	for _, n := range all {
-		if !fileExists(filepath.Join(dir, n)) {
-			complete = false
-			break
+}
+
+// bestDirState returns the most advanced state among its arguments
+// (ready > partial > missing) — the mixed-arch aggregate rule: ready if at
+// least one arch is ready, preparing if any dir is mid-flight, missing if
+// none is (docs/PLANS/mixed-arch-pxe.md Track B).
+func bestDirState(states ...dirState) dirState {
+	best := dirMissing
+	for _, s := range states {
+		if s > best {
+			best = s
 		}
 	}
-	if complete {
-		return core.AssetReady
+	return best
+}
+
+// discoveryByArch reports the Discovery OS readiness per supported arch
+// plus the aggregate. Per-arch assets live in <DiscoveryDir>/<arch>/
+// (staged by packaging/entrypoint.sh); the host arch additionally falls
+// back to the flat legacy alias <DiscoveryDir>/{vmlinuz,initrd.img} (the
+// empty-?arch= boot path and pre-mixed-arch staging), so a ready host
+// never reports missing. Non-host archs never inherit the flat alias — it
+// may hold a wrong-arch kernel.
+func (h *HealthProvider) discoveryByArch() (map[string]core.AssetReadiness, core.AssetReadiness) {
+	byArch := make(map[string]core.AssetReadiness, len(core.SupportedArches))
+	host := hostArch()
+	states := make([]dirState, 0, len(core.SupportedArches))
+	for _, arch := range core.SupportedArches {
+		st := dirStateOf(filepath.Join(h.cfg.DiscoveryDir, arch), discoveryKernelName, discoveryInitrdName)
+		if st == dirMissing && arch == host {
+			st = dirStateOf(h.cfg.DiscoveryDir, discoveryKernelName, discoveryInitrdName)
+		}
+		byArch[arch] = readinessFromDirState(st)
+		states = append(states, st)
 	}
-	return core.AssetPreparing
+	return byArch, readinessFromDirState(bestDirState(states...))
+}
+
+// defaultImageByArch reports the default starter image readiness per
+// supported arch plus the aggregate. Per-arch artifacts live in
+// <ImageDir>/default-<arch>/ (the builder.DefaultImageIDForArch naming);
+// the host arch additionally falls back to the legacy flat directory
+// (cfg.DefaultImageDir, default /data/images/default), which stays on
+// disk after the Track B migration for :previous rollback. Non-host
+// archs never inherit the legacy directory.
+func (h *HealthProvider) defaultImageByArch() (map[string]core.AssetReadiness, core.AssetReadiness) {
+	byArch := make(map[string]core.AssetReadiness, len(core.SupportedArches))
+	host := hostArch()
+	artifacts := []string{discoveryKernelName, discoveryInitrdName, defaultImageRootfsName}
+	states := make([]dirState, 0, len(core.SupportedArches))
+	for _, arch := range core.SupportedArches {
+		st := dirStateOf(filepath.Join(h.cfg.ImageDir, "default-"+arch), artifacts...)
+		if st == dirMissing && arch == host {
+			st = dirStateOf(h.cfg.DefaultImageDir, artifacts...)
+		}
+		byArch[arch] = readinessFromDirState(st)
+		states = append(states, st)
+	}
+	return byArch, readinessFromDirState(bestDirState(states...))
+}
+
+// hostArch returns the normalized node architecture string matching the
+// running binary ("x86_64" on amd64, "arm64" on arm64) — mirrors
+// builder.defaultHostArch and api.hostArch.
+func hostArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return core.ArchX86_64
+	case "arm64":
+		return core.ArchARM64
+	default:
+		return runtime.GOARCH
+	}
 }
 
 func fileExists(p string) bool {

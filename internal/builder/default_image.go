@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -39,6 +40,11 @@ const (
 	// FastFarm upgrade ships an updated default Containerfile, a mismatched
 	// or missing stamp invalidates the cache and triggers a clean rebuild.
 	defaultSourceStampFile = ".source-sha256"
+
+	// legacyDefaultKernelArgs are the console args of the pre-mixed-arch
+	// single-arch built-in default image (EnsureDefault). Kept verbatim so
+	// the legacy record does not change on any host architecture.
+	legacyDefaultKernelArgs = "console=tty0 console=ttyS0,115200"
 )
 
 // ErrNoDefaultSource is returned by EnsureDefault when the default image
@@ -47,6 +53,24 @@ const (
 // Containerfile (or a prebuilt OCI reference) shipped with the runtime
 // image.
 var ErrNoDefaultSource = errors.New("builder: no default image source configured (use WithDefaultSource)")
+
+// DefaultImageIDForArch returns the well-known ID (and display name) of the
+// built-in starter image for arch: "default-x86_64", "default-arm64"
+// (docs/PLANS/mixed-arch-pxe.md Track B). Their artifacts live at
+// <dataDir>/default-<arch>/ alongside the legacy <dataDir>/default/.
+func DefaultImageIDForArch(arch string) string {
+	return "default-" + arch
+}
+
+// defaultKernelArgsForArch returns the console kernel arguments recorded on
+// a built-in default image of arch: arm64 boards expose their serial console
+// on ttyAMA0, x86_64 on ttyS0 (both keep the primary VGA/tty0 console).
+func defaultKernelArgsForArch(arch string) string {
+	if arch == core.ArchARM64 {
+		return "console=tty0 console=ttyAMA0,115200"
+	}
+	return legacyDefaultKernelArgs
+}
 
 // EnsureDefault implements core.ImageBuilder.EnsureDefault: it idempotently
 // prepares the built-in `default` starter image into <dataDir>/default/ on
@@ -69,7 +93,56 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	b.defaultMu.Lock()
 	defer b.defaultMu.Unlock()
 
-	finalDir := filepath.Join(b.dataDir, DefaultImageID)
+	return b.ensureDefaultBuilt(ctx, DefaultImageID, defaultHostArch(), legacyDefaultKernelArgs)
+}
+
+// EnsureDefaults prepares the built-in starter image for the mixed-arch boot
+// chain (docs/PLANS/mixed-arch-pxe.md Track B): one record per architecture,
+// ID/Name "default-<arch>", artifacts at <dataDir>/default-<arch>/.
+//
+// Complete prebuilt bundles under <bundlesDir>/default/<arch>/ are seeded by
+// copying — no buildah/skopeo/mksquashfs runs. When no complete bundle
+// exists for any supported arch, the host-arch build fallback runs instead
+// (ErrNoDefaultSource when no source is configured), so bare checkouts and
+// dev runs behave exactly as before Track B.
+//
+// The legacy <dataDir>/default/ row and directory are left untouched;
+// migrating an existing legacy row is cmd/fastfarm's job.
+func (b *Builder) EnsureDefaults(ctx context.Context) ([]*core.Image, error) {
+	b.defaultMu.Lock()
+	defer b.defaultMu.Unlock()
+
+	if arches := b.bundledDefaultArches(); len(arches) > 0 {
+		imgs := make([]*core.Image, 0, len(arches))
+		for _, arch := range arches {
+			img, err := b.ensureBundledDefault(ctx, arch)
+			if err != nil {
+				log.Printf("default-image: seeding %s from bundle failed: %v", arch, err)
+				continue
+			}
+			imgs = append(imgs, img)
+		}
+		if len(imgs) > 0 {
+			return imgs, nil
+		}
+	}
+	// No usable bundle: fall back to building the host-arch default.
+	arch := defaultHostArch()
+	img, err := b.ensureDefaultBuilt(ctx, DefaultImageIDForArch(arch), arch, defaultKernelArgsForArch(arch))
+	if err != nil {
+		return nil, err
+	}
+	return []*core.Image{img}, nil
+}
+
+// ensureDefaultBuilt is the shared acquisition engine behind EnsureDefault
+// and the bundle-less EnsureDefaults fallback: it idempotently prepares
+// <dataDir>/<id>/ from b.defaultSource (existing file path → Containerfile
+// via buildah, anything else → OCI reference via skopeo) and returns a
+// synthetic record stamped with the given arch/kernelArgs. Callers serialize
+// via b.defaultMu.
+func (b *Builder) ensureDefaultBuilt(ctx context.Context, id, arch, kernelArgs string) (*core.Image, error) {
+	finalDir := filepath.Join(b.dataDir, id)
 	wantStamp, err := b.defaultSourceStamp()
 	if err != nil {
 		return nil, err
@@ -78,7 +151,7 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	// concurrent call) from the same default source — nothing to do.
 	if err := validateArtifacts(finalDir); err == nil {
 		if wantStamp == "" || defaultStampMatches(finalDir, wantStamp) {
-			return b.defaultRecord(finalDir), nil
+			return b.defaultRecordFor(id, arch, kernelArgs, finalDir), nil
 		}
 		log.Printf("default-image: source changed (%s); rebuilding %s", b.defaultSource, finalDir)
 	}
@@ -93,7 +166,7 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	// (e.g. buildah exit 125) shows the tool's actual output instead of
 	// dying with the error.
 	lg := newBuildLog(func(line string) { log.Printf("default-image: %s", line) })
-	staging, err := newStagingDir(b.dataDir, DefaultImageID)
+	staging, err := newStagingDir(b.dataDir, id)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +178,7 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	}()
 
 	rootfsDir := filepath.Join(staging, "rootfs")
-	if err := b.acquireDefaultRootfs(ctx, staging, rootfsDir, lg); err != nil {
+	if err := b.acquireDefaultRootfs(ctx, staging, rootfsDir, id, lg); err != nil {
 		return nil, err
 	}
 	if err := extractBootArtifacts(rootfsDir, staging, lg); err != nil {
@@ -133,26 +206,27 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	}
 	published = true
 
-	b.publish(core.Image{ID: DefaultImageID, Name: DefaultImageName},
+	b.publish(core.Image{ID: id, Name: id},
 		fmt.Sprintf("default image prepared: %s", finalDir))
-	return b.defaultRecord(finalDir), nil
+	return b.defaultRecordFor(id, arch, kernelArgs, finalDir), nil
 }
 
 // acquireDefaultRootfs prepares the default image rootfs from the
 // configured source: an existing file path is a Containerfile (buildah),
-// anything else is an OCI reference (skopeo).
-func (b *Builder) acquireDefaultRootfs(ctx context.Context, stagingDir, rootfsDir string, lg *buildLog) error {
+// anything else is an OCI reference (skopeo). id is the image ID (used for
+// the buildah tag); the display name matches the ID.
+func (b *Builder) acquireDefaultRootfs(ctx context.Context, stagingDir, rootfsDir, id string, lg *buildLog) error {
 	if _, err := os.Stat(b.defaultSource); err == nil {
 		img := core.Image{
-			ID:                DefaultImageID,
-			Name:              DefaultImageName,
+			ID:                id,
+			Name:              id,
 			ContainerfilePath: b.defaultSource,
 		}
 		return b.acquireContainerfile(ctx, img, stagingDir, rootfsDir, lg)
 	}
 	img := core.Image{
-		ID:     DefaultImageID,
-		Name:   DefaultImageName,
+		ID:     id,
+		Name:   id,
 		OCIRef: b.defaultSource,
 	}
 	_, err := b.acquireOCI(ctx, img, stagingDir, rootfsDir, lg)
@@ -203,22 +277,116 @@ func defaultStampMatches(dir, want string) bool {
 	return strings.TrimSpace(string(got)) == want
 }
 
-// defaultRecord builds the core.Image descriptor for the prepared built-in
-// default starter image.
-func (b *Builder) defaultRecord(finalDir string) *core.Image {
+// defaultRecordFor builds the core.Image descriptor for a prepared built-in
+// default starter image: synthetic (not a store row; see the frozen
+// ImageSource contract), with ID == Name, artifacts pointing at finalDir.
+func (b *Builder) defaultRecordFor(id, arch, kernelArgs, finalDir string) *core.Image {
 	paths := artifactPaths(finalDir)
 	return &core.Image{
-		ID:          DefaultImageID,
-		Name:        DefaultImageName,
-		Arch:        defaultHostArch(),
+		ID:          id,
+		Name:        id,
+		Arch:        arch,
 		BuildStatus: core.BuildReady,
 		KernelPath:  paths.kernel,
 		InitrdPath:  paths.initrd,
 		RootfsPath:  paths.rootfs,
-		KernelArgs:  "console=tty0 console=ttyS0,115200",
+		KernelArgs:  kernelArgs,
 		IsDefault:   true,
 		Enabled:     true,
 		Source:      core.SourceBuiltin,
 		UpdatedAt:   b.now(),
 	}
+}
+
+// bundledDefaultArches returns the supported architectures (in
+// core.SupportedArches order) that have a complete prebuilt default bundle
+// under <bundlesDir>/default/<arch>/: all three artifacts present and
+// non-empty. Empty when no bundles dir is configured or no bundle is
+// complete.
+func (b *Builder) bundledDefaultArches() []string {
+	if b.bundlesDir == "" {
+		return nil
+	}
+	var out []string
+	for _, arch := range core.SupportedArches {
+		if validateArtifacts(filepath.Join(b.bundlesDir, "default", arch)) == nil {
+			out = append(out, arch)
+		}
+	}
+	return out
+}
+
+// ensureBundledDefault seeds <dataDir>/default-<arch>/ from the prebuilt
+// bundle at <bundlesDir>/default/<arch>/ — a pure copy, running no
+// buildah/skopeo/mksquashfs. The bundle's own .source-sha256 (when shipped)
+// or a digest over the three artifacts acts as the cache stamp: a matching
+// stamp plus valid artifacts short-circuits with zero copying.
+func (b *Builder) ensureBundledDefault(ctx context.Context, arch string) (*core.Image, error) {
+	id := DefaultImageIDForArch(arch)
+	bundleDir := filepath.Join(b.bundlesDir, "default", arch)
+	finalDir := filepath.Join(b.dataDir, id)
+
+	stamp, err := bundleStamp(bundleDir)
+	if err != nil {
+		return nil, err
+	}
+	// Fast path: already seeded from this exact bundle on a previous launch.
+	if err := validateArtifacts(finalDir); err == nil && defaultStampMatches(finalDir, stamp) {
+		return b.defaultRecordFor(id, arch, defaultKernelArgsForArch(arch), finalDir), nil
+	}
+
+	staging, err := newStagingDir(b.dataDir, id)
+	if err != nil {
+		return nil, err
+	}
+	published := false
+	defer func() {
+		if !published {
+			_ = os.RemoveAll(staging)
+		}
+	}()
+	for _, name := range []string{artifactKernel, artifactInitrd, artifactRootfs} {
+		if err := copyFile(filepath.Join(bundleDir, name), filepath.Join(staging, name)); err != nil {
+			return nil, fmt.Errorf("builder: seed %s from bundle: %w", id, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(staging, defaultSourceStampFile), []byte(stamp+"\n"), 0o644); err != nil {
+		return nil, fmt.Errorf("builder: write bundle stamp: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, fmt.Errorf("builder: seed default image cancelled: %w", err)
+	}
+	if err := swapIntoPlace(staging, finalDir); err != nil {
+		return nil, err
+	}
+	published = true
+
+	b.publish(core.Image{ID: id, Name: id},
+		fmt.Sprintf("default image seeded from bundle: %s", finalDir))
+	return b.defaultRecordFor(id, arch, defaultKernelArgsForArch(arch), finalDir), nil
+}
+
+// bundleStamp computes the cache stamp of a prebuilt bundle: the bundle's
+// own .source-sha256 content when shipped (CI stamps the recipe input
+// digest there), otherwise "bundle:<sha256>" over the three artifact files
+// in fixed order.
+func bundleStamp(bundleDir string) (string, error) {
+	if data, err := os.ReadFile(filepath.Join(bundleDir, defaultSourceStampFile)); err == nil {
+		if s := strings.TrimSpace(string(data)); s != "" {
+			return s, nil
+		}
+	}
+	h := sha256.New()
+	for _, name := range []string{artifactKernel, artifactInitrd, artifactRootfs} {
+		f, err := os.Open(filepath.Join(bundleDir, name))
+		if err != nil {
+			return "", err
+		}
+		if _, err := io.Copy(h, f); err != nil {
+			_ = f.Close()
+			return "", err
+		}
+		_ = f.Close()
+	}
+	return "bundle:" + hex.EncodeToString(h.Sum(nil)), nil
 }
