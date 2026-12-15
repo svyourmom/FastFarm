@@ -59,7 +59,10 @@ Every custom image receives these parameters on `/proc/cmdline` (and as PID 1 en
 
 ## 3. Image Runtime Contracts (Required for Every Custom Image)
 
-A custom image conforms to FastFarm when it fulfills all four contracts below. See [`packaging/default-image/Containerfile`](../packaging/default-image/Containerfile) and [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh) for the canonical working reference implementation.
+A custom image conforms to FastFarm when it fulfills all four contracts below. Working, live-verified reference recipes are available in:
+- [`packaging/default-image/Containerfile`](../packaging/default-image/Containerfile) & [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh) (built-in Alpine 3.20 starter image)
+- [`examples/images/alpine-compute/`](../examples/images/alpine-compute/) (in-repo Alpine 3.20 compute recipe)
+- **[svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)** (ready-to-connect Git repository shipping live-verified `alpine-compute`, **`ubuntu-24.04`** LTS with `linux-image-generic` + real `systemd`, and direct-framebuffer `doom` recipes)
 
 ### 3.1 Netboot Initramfs Contract (`/boot/initramfs-*` or `/boot/initrd*`)
 The initramfs extracted into `initrd.img` MUST:
@@ -190,4 +193,5 @@ Common auto-derived node tags you can target: `#x86_64`, `#arm64`, `#nvidia`, `#
 - **Build fails pulling an `oci_ref`**: Confirm the registry image is public (or accessible from the FastFarm host) and has a manifest matching the image's `arch`.
 - **Node boots kernel but drops to `(initramfs)` or hangs before `switch_root`**: The initramfs in `/boot/` did not handle `rootfs=<url>` (for example, a stock distro `initramfs-tools` or `mkinitfs` image was extracted instead of a FastFarm netboot initramfs). Check `/boot` in your image and verify Section 3.1.
 - **Initramfs fails with `AF_PACKET: Address family not supported by protocol`**: Stage and `modprobe af_packet` inside the initramfs before calling `udhcpc`.
-- **Node boots and responds to `ping`/`ssh`, but stays `Booting` (Amber) in FastFarm**: The target OS is not calling `POST $FF_SERVER/api/v1/nodes/$FF_MAC/ready`. Verify `fastfarm-ready` is running and can reach `FF_SERVER` (see Section 3.3 and check `/logs`).
+- **Node boots and responds to `ping`/`ssh`, but stays `Booting` (Amber) in FastFarm**: The target OS is not calling `POST $FF_SERVER/api/v1/nodes/$FF_MAC/ready`. Verify `fastfarm-ready` is running and can reach `FF_SERVER` (see Section 3.3 and check `/logs`). Note that `systemd` does not pass kernel cmdline `FF_*` tokens into service environments, so `fastfarm-ready` on `systemd` distros (e.g. Ubuntu 24.04) must read `FF_SERVER`, `FF_MAC`, and `FF_IMAGE` from `/proc/cmdline`.
+- **Ubuntu/Debian `.ko.zst` modules fail to load in `busybox-static` initramfs**: Decompress staged `.ko.zst` modules to plain `.ko` (`zstd -d`) and run `depmod -b /stage "$kv"` at build time, and guard storage `modprobe` calls with `/proc/filesystems` / `/sys/module` checks for built-in (`=y`) kernel features (see `ubuntu-24.04/Containerfile` in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).

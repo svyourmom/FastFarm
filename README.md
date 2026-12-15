@@ -2,10 +2,10 @@
 
 [![CI](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml/badge.svg)](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml)
 
-> **🚀 Alpha / Early Testing — End-to-End Netboot Verified (`x86_64` UEFI)**
-> All MVP waves (0–3 + hardening & live Logs page) are merged on `main`, CI publishes multi-arch container images to `ghcr.io/svyourmom/fastfarm:latest`, and the full UEFI PXE → Discovery OS → `default` image → `switch_root` → `sshd` lifecycle has been verified on live `x86_64` infrastructure.
+> **🚀 Alpha / Early Testing — End-to-End Netboot & Custom Git Images Verified (`x86_64` UEFI)**
+> All MVP waves (0–3 + real-boot hardening, live Logs page, and end-to-end custom images) are merged on `main`, and CI publishes multi-arch container images to `ghcr.io/svyourmom/fastfarm:latest`. Verified live on `x86_64` UEFI infrastructure: PXE → Discovery OS → built-in `default` image → SSH key injection (`Online` + `ssh root@<ip>`), inline Web UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, full **Ubuntu 24.04 LTS + `systemd`**, and direct-framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).
 >
-> **Current scope & caveats**: PXE booting is currently **same-architecture only** (`x86_64` host boots `x86_64` nodes; `arm64` host boots `arm64` nodes — mixed-arch PXE is the next priority). Legacy BIOS (`undionly.kpxe`), `arm64` bare-metal netboot, and custom OCI/Git image netbooting are implemented and unit/E2E-tested but still pending live-hardware verification. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for current milestone status and the post-MVP queue.
+> **Current scope & caveats**: PXE booting is currently **same-architecture only** (`x86_64` host boots `x86_64` nodes; `arm64` host boots `arm64` nodes — mixed-arch PXE is the next priority). Legacy BIOS (`undionly.kpxe`) and `arm64` bare-metal netboot are implemented and unit/E2E-tested, pending live-hardware verification. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for current milestone status and the post-MVP queue.
 
 **FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single container image via Docker Compose (`network_mode: host`).
 
@@ -29,7 +29,7 @@ Open `http://<host-ip>:8080` in your browser, check the **PXE** page for health 
 
 *(Note: `docker-compose.yml` sets `privileged: true` so the bundled `buildah` image builder can assemble rootfs images inside the container.)*
 
-See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the step-by-step first-boot workflow, [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md) for authoring and booting custom images, and [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) for the architecture, API, data model, and roadmap.
+See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the step-by-step first-boot workflow, [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md) for authoring and booting custom images, and [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) for the architecture, API, data model, and roadmap. Ready-to-sync example images (`alpine-compute`, `ubuntu-24.04` LTS + `systemd`, and `doom`) are available in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images).
 
 ## Documentation-Driven Development
 

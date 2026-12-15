@@ -2,7 +2,7 @@
 
 > **Purpose**: Defines *how* FastFarm is decomposed into conflict-free workstreams, documents the repository and package layout, tracks milestone/wave status, and specifies the verification gates required before merging each slice.
 >
-> **Current Status**: ✅ **MVP Waves 0–3 + Real-Boot Hardening (3.5–3.7) & Logs Page Complete.** First end-to-end UEFI PXE netboot (`TFTP OACK` → `ipxe.efi` → `autoexec.ipxe` → Discovery OS → `checkin` → `default` image → `switch_root` → `sshd`) verified on live `x86_64` infrastructure. Execution now follows **Plan-First Feature Slices** (`docs/PLANS/<feature>.md`, see Section 5–6).
+> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, and End-to-End Custom Images (`aff7977`) Complete.** Verified live on `x86_64` UEFI: Discovery OS, built-in `default` image, SSH key injection + **Online** heartbeats, inline UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)). Execution follows **Plan-First Feature Slices** (`docs/PLANS/<feature>.md`, see Section 5–6).
 
 ---
 
@@ -153,6 +153,7 @@ All MVP waves (`M1`–`M4`) plus real-hardware boot hardening (`Waves 3.5–3.7`
 | **Wave 2 (2A–2C)** | Image builder (`buildah`/`skopeo`/`mksquashfs`), Git sync, API + `cmd/fastfarm` wiring | ✅ Merged |
 | **Wave 3 (3A–3B)** | Multi-stage `Dockerfile`, iPXE bootloaders, default starter image, E2E suite (`test/e2e/`) | ✅ Merged |
 | **Waves 3.5–3.7** | Production wiring, `autoexec.ipxe`, `/boot/ssh_pubkey`, Logs page (`/logs`), RFC 2347 TFTP `OACK`, real-hardware initramfs (`ld-musl`, NIC/NVMe/`af_packet` module closure, `ttyS0` console, `deconfig` link-up), SQLite `default` image registration | ✅ Merged & `x86_64` UEFI Netboot Verified |
+| **Custom Images E2E** | [docs/PLANS/custom-images-e2e.md](./PLANS/custom-images-e2e.md): `/data/sources` inline Containerfile staging, `SourceBuiltin` + `.source-sha256` stamp, `skopeo --dest-decompress`, `DELETE /api/v1/git/repos/{id}`, image form polish, `examples/images/alpine-compute/` | ✅ Merged (`aff7977`) & Live-Verified (`alpine-compute`, `ubuntu-24.04`, `doom`) |
 
 ### Wave 0 — Contract Freeze & Repo Scaffold *(Serial, 1 PR — ✅ Done)*
 - **Owns**: `go.mod`, `Makefile`, `internal/core/types.go`, `internal/core/ports.go`, `internal/store/migrations/001_init.sql`
@@ -222,22 +223,22 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
    - Automated: `gofmt`, `go vet ./...`, `go test -race ./...`, `./packaging/check-discovery-drift.sh`, and `npm run typecheck && npm run build` (when `web/` changes).
    - **Live Hardware / VM Smoke Gate** *(required for any TFTP, iPXE, Discovery OS, initramfs, or default-image change)*:
      - [x] `x86_64` UEFI: TFTP `OACK` → `ipxe.efi` → `autoexec.ipxe` → Discovery OS → `checkin` → `default` image → `switch_root` → `sshd` reachable
-     - [ ] `x86_64` UEFI: SSH public key injection (`HealthBar` → `/boot/ssh_pubkey` → `ssh root@<ip>`) + green **Online** status verified
+     - [x] `x86_64` UEFI: SSH public key injection (`HealthBar` → `/boot/ssh_pubkey` → `ssh root@<ip>`) + green **Online** status verified
      - [ ] `x86_64` Legacy BIOS (`undionly.kpxe`): full Discovery → `default` → **Online**
      - [ ] `arm64` UEFI: full Discovery → `default` → **Online**
-     - [ ] Custom OCI / Git image build → tag match → boot → **Online**
+     - [x] Custom Containerfile / Git-synced image build → tag match → boot → **Online** (verified with `alpine-compute`, `ubuntu-24.04` LTS + `systemd`, and framebuffer `doom` via [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images))
 
 ---
 
 ## 6. Post-MVP Execution Queue
 
-### Immediate — v1.0 Stabilization & End-to-End Custom Images (Option A)
-- **Plan**: [docs/PLANS/custom-images-e2e.md](./PLANS/custom-images-e2e.md) (fixes inline Containerfile staging across rebuilds, builtin `default` build guard, `skopeo --dest-decompress`, `NewImageModal` Arch/Required controls, Git repo delete, and ships a boot-tested `examples/images/alpine-compute/` recipe conforming to [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)).
-- **Live-verification pass**: Complete the remaining hardware/VM smoke checklist items above (SSH key login, custom image build + boot, BIOS, `arm64`).
-
 ### Priority 1 (Next Up) — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host)
 - Author `docs/PLANS/mixed-arch-pxe.md` before implementation.
 - Decouple target node architecture from the FastFarm host architecture via CI-prebuilt multi-arch Discovery OS & `default` bundles, architecture-aware `autoexec.ipxe` (`?arch=${buildarch}`), per-arch `default` selection, and optional ProxyDHCP / DHCP Option 67 architecture guidance.
+
+### Small v1.0 Remaining Checks & QoL
+- Complete the remaining two Smoke Gate checks: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** live boot.
+- Add a brief backoff in `discovery/init` when `POST /api/v1/checkin` succeeds with no assigned image (`No eligible image`), avoiding tight bootloops while `default` builds on first launch.
 
 ### v2+ Roadmap Slices (from [DESIGN_SPEC.md §9](./DESIGN_SPEC.md#9-future-roadmap-v2))
 1. **Time Management (`/time`)** — Cluster time source of truth, per-node skew telemetry, stateless NTP config, opt-in hardware RTC sync.

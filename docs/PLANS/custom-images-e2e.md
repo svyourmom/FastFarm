@@ -1,6 +1,6 @@
 # Plan: End-to-End Custom Images (Option A — Contract + Bug Fixes + Working Recipe)
 
-> **Status**: Draft — ready for review before implementation.
+> **Status**: ✅ **Completed** — implemented and merged to `main` at `aff7977`; live-verified on `x86_64` UEFI with inline `alpine-compute` and Git-synced `alpine-compute`, `ubuntu-24.04` LTS (`systemd`), and `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images).
 > **Normative Contract**: [docs/CUSTOM_IMAGES.md](../CUSTOM_IMAGES.md) · [docs/DESIGN_SPEC.md §4](../DESIGN_SPEC.md#4-image-management--tag-based-selection) · [docs/UI_LAYOUT.md §4.2](../UI_LAYOUT.md#42-image-management-images)
 
 ---
