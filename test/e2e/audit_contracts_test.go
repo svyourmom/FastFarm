@@ -33,7 +33,7 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 	}{
 		{core.NodeDTO{}, "NodeDTO", 19},
 		{core.HardwareReport{}, "HardwareReport", 13},
-		{core.PXEHealth{}, "PXEHealth", 13},
+		{core.PXEHealth{}, "PXEHealth", 19},
 		{core.NodeListResponse{}, "NodeListResponse", 1},
 		{core.GitRepoListResponse{}, "GitRepoListResponse", 1},
 		{core.ErrorResponse{}, "ErrorResponse", 1},

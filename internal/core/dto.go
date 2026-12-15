@@ -261,6 +261,15 @@ type PXEHealth struct {
 	Option66        string         `json:"option_66"`      // router next-server value (host IP)
 	Option67UEFI    string         `json:"option_67_uefi"` // "ipxe.efi"
 	Option67BIOS    string         `json:"option_67_bios"` // "undionly.kpxe"
+
+	// Mixed-arch additions (docs/PLANS/mixed-arch-pxe.md Track 0). All
+	// additive and omitempty so pre-mixed-arch clients ignore them.
+	Option67UEFIX86_64    string                    `json:"option_67_uefi_x86_64,omitempty"`   // "ipxe-x86_64.efi" (Option 93 = 7 or 9)
+	Option67UEFIARM64     string                    `json:"option_67_uefi_arm64,omitempty"`    // "ipxe-arm64.efi" (Option 93 = 11)
+	BootloadersUEFIX86_64 string                    `json:"bootloaders_uefi_x86_64,omitempty"` // ipxe-x86_64.efi: ready | missing
+	BootloadersUEFIARM64  string                    `json:"bootloaders_uefi_arm64,omitempty"`  // ipxe-arm64.efi: ready | missing
+	DiscoveryOSByArch     map[string]AssetReadiness `json:"discovery_os_by_arch,omitempty"`    // x86_64 / arm64 → readiness
+	DefaultImageByArch    map[string]AssetReadiness `json:"default_image_by_arch,omitempty"`   // x86_64 / arm64 → readiness
 }
 
 // PXEHealthDTO is the frozen contract name for the health payload.

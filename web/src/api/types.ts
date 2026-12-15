@@ -404,6 +404,19 @@ export interface PXEHealth {
   option_67_uefi: string;
   /** "undionly.kpxe" */
   option_67_bios: string;
+  /** Mixed-arch additions (dto.go PXEHealth) — all optional/omitempty. */
+  /** "ipxe-x86_64.efi" (Option 93 = 7 or 9) */
+  option_67_uefi_x86_64?: string;
+  /** "ipxe-arm64.efi" (Option 93 = 11) */
+  option_67_uefi_arm64?: string;
+  /** ipxe-x86_64.efi: ready | missing */
+  bootloaders_uefi_x86_64?: string;
+  /** ipxe-arm64.efi: ready | missing */
+  bootloaders_uefi_arm64?: string;
+  /** per-arch Discovery OS readiness (x86_64 / arm64) */
+  discovery_os_by_arch?: Record<string, AssetReadiness>;
+  /** per-arch built-in default starter image readiness */
+  default_image_by_arch?: Record<string, AssetReadiness>;
 }
 
 /** PXEHealthDTO is the frozen contract alias of PXEHealth. */

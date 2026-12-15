@@ -11,7 +11,10 @@
 // docs/UI_LAYOUT.md, docs/WORK_PLAN.md.
 package core
 
-import "time"
+import (
+	"strings"
+	"time"
+)
 
 // NodeStatus is the boot-lifecycle state of a node (nodes.status column).
 //
@@ -107,6 +110,42 @@ const (
 	// booting the default starter image. Falls back to FF_SSH_PUBKEY env var.
 	SettingSSHPubkey = "ssh_pubkey"
 )
+
+// --- Architecture -----------------------------------------------------------------
+
+// Supported architectures for node and image records (nodes.arch,
+// images.arch, node_reports.arch). FastFarm builds and boots 64-bit OS
+// images only; true 32-bit x86 (i386), arm32, and other architectures
+// receive a diagnostic iPXE error script (ScriptArchMissing) instead of a
+// wrong-arch kernel hang (docs/PLANS/mixed-arch-pxe.md D4/D5).
+const (
+	ArchX86_64 = "x86_64"
+	ArchARM64  = "arm64"
+)
+
+// SupportedArches lists every architecture FastFarm serves, canonical order.
+var SupportedArches = []string{ArchX86_64, ArchARM64}
+
+// archAliases maps accepted buildarch / uname -m style spellings onto the
+// canonical constants. Keys must be lowercase (NormalizeArch lowercases).
+var archAliases = map[string]string{
+	"x86":     ArchX86_64,
+	"x86_64":  ArchX86_64,
+	"amd64":   ArchX86_64,
+	"arm64":   ArchARM64,
+	"aarch64": ArchARM64,
+}
+
+// NormalizeArch maps a client-reported architecture string (iPXE
+// ${buildarch}, `uname -m`, or an operator-typed value) to a canonical
+// supported arch: trimmed and case-insensitive, {x86, x86_64, amd64} →
+// "x86_64" and {arm64, aarch64} → "arm64". Everything else — "", "i386",
+// "arm32", "armv7l", garbage — returns ("", false) so callers serve the
+// ScriptArchMissing diagnostic instead of guessing a host-arch kernel.
+func NormalizeArch(s string) (string, bool) {
+	a, ok := archAliases[strings.ToLower(strings.TrimSpace(s))]
+	return a, ok
+}
 
 // Node is a managed bare-metal node (nodes table).
 type Node struct {

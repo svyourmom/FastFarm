@@ -23,6 +23,13 @@ web/node_modules/
 web/dist/*
 !web/dist/index.html
 
+# Mixed-arch CI bundle outputs (docs/PLANS/mixed-arch-pxe.md Track 0):
+# populated by packaging/build-{discovery,default}.sh / the CI `bundles`
+# job; only the .keep placeholder is tracked so `COPY bundles/` works on a
+# clean checkout.
+bundles/*
+!bundles/.keep
+
 # Environment & OS
 .env
 .env.local
