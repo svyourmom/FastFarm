@@ -26,6 +26,12 @@ const AutoexecName = "autoexec.ipxe"
 // is NOT baked in — ${next-server} comes from the DHCP offer at boot
 // time, so the script survives the appliance changing its IP.
 //
+// The chain URL carries ?arch=${arch} so the server can pick the right
+// Discovery bundle and kernel args for the client's architecture
+// (docs/PLANS/mixed-arch-pxe.md D4): ${buildarch} by default, promoted
+// from i386 to x86_64 via "cpuid --ext 29" when a Legacy BIOS node with
+// a 64-bit CPU boots the 32-bit undionly.kpxe stub.
+//
 // Fallback behaviour: if the DHCP offer carries no next-server the chain
 // URL cannot be built, so the script exits with status 1 and iPXE
 // continues its normal boot path (the documented behaviour for a script
@@ -42,8 +48,22 @@ func RenderAutoexec(httpPort string) string {
 # renew DHCP, then chain to the per-MAC FastFarm boot script served
 # over HTTP by the API (docs/DESIGN_SPEC.md §7).
 #
+# The client architecture is reported to the server as ?arch=${arch}.
+# ${buildarch} is the architecture the iPXE binary was compiled for
+# (i386, x86_64, arm32 or arm64 — https://ipxe.org/cfg/buildarch).
+# Legacy BIOS nodes boot the 32-bit undionly.kpxe stub (buildarch=i386)
+# even on 64-bit x86 hardware, so an i386 build is promoted to x86_64
+# with "cpuid --ext 29" (the documented long-mode check). The trailing
+# "||" runs an empty command — "do nothing, successfully" — whenever
+# the check fails or is skipped, so a failed iseq/cpuid can never
+# abort this script and the chain line below always runs. The server
+# turns an unsupported arch (true 32-bit x86, arm32, unknown) into a
+# diagnostic script instead of a silent hang.
+#
 set fastfarm-port %[1]s
 dhcp
 isset ${next-server} || exit 1
-chain http://${next-server}:${fastfarm-port}/boot/${mac:hexraw}.ipxe`, httpPort)
+set arch ${buildarch}
+iseq ${buildarch} i386 && cpuid --ext 29 && set arch x86_64 ||
+chain http://${next-server}:${fastfarm-port}/boot/${mac:hexraw}.ipxe?arch=${arch}`, httpPort)
 }

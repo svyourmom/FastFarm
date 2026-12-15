@@ -95,6 +95,50 @@ func TestRenderExitExact(t *testing.T) {
 	}
 }
 
+func TestScriptArchMissingKind(t *testing.T) {
+	if ScriptArchMissing != "arch_missing" {
+		t.Errorf("ScriptArchMissing = %q, want %q", ScriptArchMissing, "arch_missing")
+	}
+}
+
+func TestRenderArchMissing(t *testing.T) {
+	got := RenderArchMissing("i386", []string{"x86_64"})
+	want := "#!ipxe\n" +
+		"echo FastFarm: no bootable image for architecture \"i386\"\n" +
+		"echo Supported architectures: x86_64, arm64\n" +
+		"echo Discovery images staged: x86_64\n" +
+		"exit 1"
+	if got != want {
+		t.Fatalf("arch-missing script mismatch\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if strings.HasSuffix(got, "\n") {
+		t.Fatal("arch-missing script must not have a trailing newline")
+	}
+}
+
+func TestRenderArchMissingAllStaged(t *testing.T) {
+	got := RenderArchMissing("arm32", []string{"x86_64", "arm64"})
+	for _, want := range []string{
+		"echo FastFarm: no bootable image for architecture \"arm32\"\n",
+		"echo Discovery images staged: x86_64, arm64\n",
+		"exit 1",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("arch-missing script missing %q:\n%s", want, got)
+		}
+	}
+}
+
+func TestRenderArchMissingNothingStaged(t *testing.T) {
+	got := RenderArchMissing("arm64", nil)
+	if !strings.Contains(got, "echo No Discovery images are staged on this server\n") {
+		t.Errorf("empty-staged diagnostic line not rendered:\n%s", got)
+	}
+	if !strings.HasSuffix(got, "exit 1") {
+		t.Errorf("arch-missing script must end with exit 1:\n%s", got)
+	}
+}
+
 func TestRenderScriptDispatch(t *testing.T) {
 	disc := DiscoveryParams{BaseURL: "http://b:8080", KernelPath: "/d/k", InitrdPath: "/d/i"}
 	img := ImageParams{KernelURL: "http://b:8080/k", InitrdURL: "http://b:8080/i", RootfsURL: "http://b:8080/r"}

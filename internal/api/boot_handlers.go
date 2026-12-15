@@ -10,15 +10,17 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/pxe"
 )
 
-// Discovery asset paths served under /assets/discovery/ (the Discovery OS
-// vmlinuz + initrd staged in /data/discovery; pxe.HealthConfig uses the same
-// names).
+// Discovery asset paths served under /assets/discovery/ (legacy flat
+// host-arch bundle), /assets/discovery-x86_64/ and /assets/discovery-arm64/
+// (per-arch bundles staged in /data/discovery/<arch>; pxe.HealthConfig uses
+// the same names).
 const (
 	discoveryAssetKernel = "vmlinuz"
 	discoveryAssetInitrd = "initrd.img"
@@ -241,24 +243,24 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx := r.Context()
 	base := s.baseURLFor(r)
-	// FF_* boot params (Wave 3.5 boot-chain): the Discovery OS and the
-	// target-image agents read these off the kernel command line (both
-	// accept the http:// scheme optionally). FF_SERVER tells the booted OS
-	// where to call back; the image script additionally names the image
-	// and the node (FF_IMAGE/FF_MAC) so the ready agent needs no probing.
-	disc := pxe.DiscoveryParams{
-		BaseURL:    base,
-		KernelPath: "/assets/discovery/" + discoveryAssetKernel,
-		InitrdPath: "/assets/discovery/" + discoveryAssetInitrd,
-		KernelArgs: "console=tty0 console=ttyS0,115200 earlyprintk=efi FF_SERVER=" + base,
-	}
+	// ?arch= carries the client architecture reported by autoexec.ipxe
+	// (${buildarch}, promoted from i386 under Legacy BIOS — see
+	// pxe.RenderAutoexec). It is empty on legacy autoexec scripts and
+	// direct requests, which keep the pre-mixed-arch flat-bundle
+	// fallback (resolveDiscovery).
+	requestedArch := r.URL.Query().Get("arch")
 
 	node, err := s.st.GetNodeByMAC(ctx, mac)
 	if errors.Is(err, sql.ErrNoRows) {
 		// Unknown MAC: serve the Discovery OS. The node row is created at
 		// checkin (the store's upsert does not rewrite arch/system_uuid on
 		// conflict, and the hardware report is the only source for them).
-		log.Printf("boot: GET /boot/%s -> discovery (unknown MAC %s, remote=%s)", file, mac, r.RemoteAddr)
+		disc, ok := s.resolveDiscovery(requestedArch, base)
+		if !ok {
+			s.serveArchMissing(w, r, mac, requestedArch)
+			return
+		}
+		log.Printf("boot: GET /boot/%s -> discovery (unknown MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
 			Time:    s.now(),
@@ -299,6 +301,19 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Known node falling back to Discovery: resolve the bundle against
+	// the node's own architecture (the hardware report is authoritative
+	// for registered nodes, so ?arch= is ignored here).
+	var disc pxe.DiscoveryParams
+	if kind == pxe.ScriptDiscovery {
+		var ok bool
+		disc, ok = s.resolveDiscovery(node.Arch, base)
+		if !ok {
+			s.serveArchMissing(w, r, mac, node.Arch)
+			return
+		}
+	}
+
 	log.Printf("boot: GET /boot/%s -> %s (mac=%s image=%q reason=%q remote=%s)",
 		file, kind, node.MAC, selectedImageName(sel, selected), reason, r.RemoteAddr)
 	s.publish(core.Event{
@@ -317,6 +332,151 @@ func (s *Server) serveIPXEScript(w http.ResponseWriter, script string) {
 	s.ipxeServed.Add(1)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprint(w, script)
+}
+
+// serveArchMissing serves the unsupported/unstaged-architecture diagnostic
+// (pxe.RenderArchMissing) and publishes EventError (mixed-arch PXE D4): the
+// client either reported an arch FastFarm cannot boot (true 32-bit x86,
+// arm32, unknown) or a supported arch with no Discovery bundle staged on
+// this host.
+func (s *Server) serveArchMissing(w http.ResponseWriter, r *http.Request, mac, requestedArch string) {
+	staged := s.availableDiscoveryArches()
+	log.Printf("boot: GET /boot/%s -> arch_missing (arch=%q staged=[%s] remote=%s)",
+		strings.TrimSuffix(r.PathValue("file"), ".ipxe"), requestedArch, strings.Join(staged, ","), r.RemoteAddr)
+	s.publish(core.Event{
+		Type:    core.EventError,
+		Time:    s.now(),
+		MAC:     mac,
+		Message: fmt.Sprintf("no bootable image for architecture %q; staged discovery arches: [%s]", requestedArch, strings.Join(staged, ", ")),
+	})
+	s.serveIPXEScript(w, pxe.RenderArchMissing(requestedArch, staged))
+}
+
+// hostArch returns the normalized node architecture string matching the
+// running binary ("x86_64" on amd64, "arm64" on arm64) — mirrors
+// builder.defaultHostArch.
+func hostArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return core.ArchX86_64
+	case "arm64":
+		return core.ArchARM64
+	default:
+		return runtime.GOARCH
+	}
+}
+
+// discoveryKernelArgs returns the Discovery OS kernel command line for an
+// arch. x86_64 keeps the serial console + earlyprintk=efi of the original
+// single-arch release; arm64 uses PL011 (ttyAMA0) — the console every
+// supported arm64 board exposes — and no earlyprintk (x86-only). FF_SERVER
+// tells the booted Discovery OS where to call back (Wave 3.5 boot chain).
+func discoveryKernelArgs(arch, baseURL string) string {
+	if arch == core.ArchARM64 {
+		return "console=tty0 console=ttyAMA0,115200 FF_SERVER=" + baseURL
+	}
+	return "console=tty0 console=ttyS0,115200 earlyprintk=efi FF_SERVER=" + baseURL
+}
+
+// resolveDiscovery picks the Discovery OS bundle and kernel args for a
+// client that requested requestedArch (docs/PLANS/mixed-arch-pxe.md D4):
+//
+//   - empty (legacy autoexec.ipxe, curl, the E2E harness): the flat
+//     /assets/discovery/ bundle with the x86_64 kernel args — exactly the
+//     pre-mixed-arch behavior;
+//   - unsupported arch (core.NormalizeArch rejects: true 32-bit x86,
+//     arm32, unknown): ok=false, the caller serves pxe.RenderArchMissing;
+//   - supported arch: the per-arch bundle /assets/discovery-<arch>/ when
+//     staged; else the legacy flat bundle when the arch matches this host's
+//     (local docker builds, pre-Track-B upgrades); else ok=false.
+//
+// The flat-bundle existence is NOT checked for the empty-arch fallback:
+// legacy clients always got the flat paths (a missing bundle 404s at asset
+// fetch time, as before).
+func (s *Server) resolveDiscovery(requestedArch, base string) (pxe.DiscoveryParams, bool) {
+	arch, supported := core.NormalizeArch(requestedArch)
+	if !supported {
+		if requestedArch != "" {
+			return pxe.DiscoveryParams{}, false
+		}
+		// Legacy fallback: no ?arch= at all. Serve the flat bundle
+		// exactly as before, with the x86_64 kernel args (test/e2e pins
+		// that literal; legacy autoexec clients are overwhelmingly
+		// x86_64).
+		log.Printf("boot: boot request without ?arch=; serving legacy flat Discovery bundle (x86_64 kernel args)")
+		return pxe.DiscoveryParams{
+			BaseURL:    base,
+			KernelPath: "/assets/discovery/" + discoveryAssetKernel,
+			InitrdPath: "/assets/discovery/" + discoveryAssetInitrd,
+			KernelArgs: discoveryKernelArgs(core.ArchX86_64, base),
+		}, true
+	}
+	// Per-arch bundle staged by the entrypoint.
+	if s.discoveryBundleReady(arch) {
+		return pxe.DiscoveryParams{
+			BaseURL:    base,
+			KernelPath: "/assets/discovery-" + arch + "/" + discoveryAssetKernel,
+			InitrdPath: "/assets/discovery-" + arch + "/" + discoveryAssetInitrd,
+			KernelArgs: discoveryKernelArgs(arch, base),
+		}, true
+	}
+	// Legacy flat bundle on a host-arch match (pre-Track-B hosts, local
+	// docker builds, the E2E harness): the flat bundle on this host IS
+	// the host-arch bundle.
+	if arch == hostArch() && s.legacyDiscoveryReady() {
+		return pxe.DiscoveryParams{
+			BaseURL:    base,
+			KernelPath: "/assets/discovery/" + discoveryAssetKernel,
+			InitrdPath: "/assets/discovery/" + discoveryAssetInitrd,
+			KernelArgs: discoveryKernelArgs(arch, base),
+		}, true
+	}
+	return pxe.DiscoveryParams{}, false
+}
+
+// discoveryBundleReady reports whether a complete Discovery bundle for the
+// arch is staged under <discoveryDir>/<arch>/.
+func (s *Server) discoveryBundleReady(arch string) bool {
+	return s.discoveryFileExists(filepath.Join(s.discoveryDir, arch, discoveryAssetKernel)) &&
+		s.discoveryFileExists(filepath.Join(s.discoveryDir, arch, discoveryAssetInitrd))
+}
+
+// legacyDiscoveryReady reports whether the pre-mixed-arch flat Discovery
+// bundle is staged under <discoveryDir>/.
+func (s *Server) legacyDiscoveryReady() bool {
+	return s.discoveryFileExists(filepath.Join(s.discoveryDir, discoveryAssetKernel)) &&
+		s.discoveryFileExists(filepath.Join(s.discoveryDir, discoveryAssetInitrd))
+}
+
+func (s *Server) discoveryFileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// availableDiscoveryArches lists the architectures with a complete
+// Discovery bundle staged on this host — per-arch directories plus the
+// legacy flat bundle's host arch — in core.SupportedArches order. Drives
+// the arch-missing diagnostic.
+func (s *Server) availableDiscoveryArches() []string {
+	seen := make(map[string]bool, len(core.SupportedArches))
+	var out []string
+	add := func(arch string) {
+		if !seen[arch] {
+			seen[arch] = true
+			out = append(out, arch)
+		}
+	}
+	for _, arch := range core.SupportedArches {
+		if s.discoveryBundleReady(arch) {
+			add(arch)
+		}
+	}
+	if s.legacyDiscoveryReady() {
+		if host, ok := core.NormalizeArch(hostArch()); ok {
+			add(host)
+		}
+	}
+	return out
 }
 
 // joinKernelArgs joins non-empty kernel-argument fragments into one
@@ -354,9 +514,11 @@ func (s *Server) handleSSHPubkey(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleAsset streams image build artifacts (vmlinuz, initrd.img,
-// rootfs.squashfs) and the Discovery OS bundle over HTTP with full Range
+// rootfs.squashfs) and the Discovery OS bundles over HTTP with full Range
 // support (http.ServeContent answers 206 Partial Content for Range requests
-// and plain 200 otherwise).
+// and plain 200 otherwise). The Discovery roots are "discovery" (legacy
+// flat host-arch bundle), "discovery-x86_64" and "discovery-arm64" (the
+// per-arch bundles staged under <discoveryDir>/<arch>/).
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	imageID := r.PathValue("image_id")
 	file := r.PathValue("file")
@@ -366,21 +528,24 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var filePath string
-	if imageID == "discovery" {
+	var root string
+	switch imageID {
+	case "discovery":
 		filePath = filepath.Join(s.discoveryDir, file)
-	} else {
+		root = s.discoveryDir
+	case "discovery-" + core.ArchX86_64, "discovery-" + core.ArchARM64:
+		filePath = filepath.Join(s.discoveryDir, strings.TrimPrefix(imageID, "discovery-"), file)
+		root = s.discoveryDir
+	default:
 		img, err := s.st.GetImageByID(r.Context(), imageID)
 		if notFound(w, err) {
 			return
 		}
 		filePath = s.imagePath(img, file)
+		root = s.imageDir
 	}
 
 	// Traversal guard: the cleaned target must stay under its expected root.
-	root := s.discoveryDir
-	if imageID != "discovery" {
-		root = s.imageDir
-	}
 	clean := filepath.Clean(filePath)
 	if !strings.HasPrefix(clean, filepath.Clean(root)+string(os.PathSeparator)) {
 		writeError(w, http.StatusNotFound, "not found")

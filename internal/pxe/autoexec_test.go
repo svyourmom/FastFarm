@@ -22,9 +22,36 @@ func TestRenderAutoexec(t *testing.T) {
 		"set fastfarm-port 8080\n" +
 		"dhcp\n" +
 		"isset ${next-server} || exit 1\n" +
-		"chain http://${next-server}:${fastfarm-port}/boot/${mac:hexraw}.ipxe"
+		"set arch ${buildarch}\n" +
+		"iseq ${buildarch} i386 && cpuid --ext 29 && set arch x86_64 ||\n" +
+		"chain http://${next-server}:${fastfarm-port}/boot/${mac:hexraw}.ipxe?arch=${arch}"
 	if cmds := commandLines(got); cmds != want {
 		t.Fatalf("autoexec command block mismatch\ngot:\n%s\nwant:\n%s", cmds, want)
+	}
+}
+
+// TestRenderAutoexecArchPromotion pins the mixed-arch boot chain
+// (docs/PLANS/mixed-arch-pxe.md D4): the arch is seeded from ${buildarch},
+// the i386 (Legacy BIOS) build is promoted with the documented
+// "cpuid --ext 29" long-mode check, and the chain line — which always
+// runs, carrying ?arch=${arch} — is the final command. The trailing "||"
+// on the promotion line runs an empty command ("do nothing,
+// successfully") whenever iseq/cpuid fails or is skipped, so a failed
+// check can never abort the script before the chain line.
+func TestRenderAutoexecArchPromotion(t *testing.T) {
+	got := RenderAutoexec("8080")
+	for _, want := range []string{
+		"set arch ${buildarch}\n",
+		"iseq ${buildarch} i386 && cpuid --ext 29 && set arch x86_64 ||\n",
+		".ipxe?arch=${arch}",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("autoexec missing %q:\n%s", want, got)
+		}
+	}
+	cmds := strings.Split(strings.TrimRight(commandLines(got), "\n"), "\n")
+	if last := cmds[len(cmds)-1]; !strings.HasPrefix(last, "chain ") {
+		t.Errorf("chain line must be the last command, got %q", last)
 	}
 }
 

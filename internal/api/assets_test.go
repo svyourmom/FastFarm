@@ -145,6 +145,55 @@ func TestDiscoveryAssets(t *testing.T) {
 	}
 }
 
+// TestDiscoveryAssetsPerArch covers the per-arch Discovery roots
+// /assets/discovery-x86_64/ and /assets/discovery-arm64/ (the bundles the
+// entrypoint stages under /data/discovery/<arch>/).
+func TestDiscoveryAssetsPerArch(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	srv := newTestServer(t, st, bus)
+	ts := newTestAPIServer(t, srv)
+
+	writeAsset(t, srv.discoveryDir, "x86_64", "vmlinuz", "X86-KERNEL")
+	writeAsset(t, srv.discoveryDir, "x86_64", "initrd.img", "X86-INITRD")
+	writeAsset(t, srv.discoveryDir, "arm64", "vmlinuz", "ARM-KERNEL")
+	// arm64/initrd.img intentionally missing → 404.
+
+	w := request(t, ts, http.MethodGet, "/assets/discovery-x86_64/vmlinuz", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("x86_64 vmlinuz: %d %s", w.Code, w.Body.String())
+	}
+	if w.Body.String() != "X86-KERNEL" {
+		t.Errorf("body = %q, want %q", w.Body.String(), "X86-KERNEL")
+	}
+
+	w = requestHeader(t, ts, http.MethodGet, "/assets/discovery-arm64/vmlinuz", map[string]string{
+		"Range": "bytes=0-2",
+	})
+	if w.Code != http.StatusPartialContent || w.Body.String() != "ARM" {
+		t.Errorf("arm64 range: %d %q", w.Code, w.Body.String())
+	}
+
+	// Missing artifact under a staged arch → 404.
+	w = request(t, ts, http.MethodGet, "/assets/discovery-arm64/initrd.img", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("missing arm64 initrd: %d, want 404", w.Code)
+	}
+
+	// Unknown arch root falls through to the image lookup → 404 (no such
+	// image row).
+	w = request(t, ts, http.MethodGet, "/assets/discovery-riscv/vmlinuz", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown arch root: %d, want 404", w.Code)
+	}
+
+	// The file whitelist still applies under per-arch roots.
+	w = request(t, ts, http.MethodGet, "/assets/discovery-x86_64/shadow.txt", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("non-asset per-arch file: %d, want 404", w.Code)
+	}
+}
+
 // TestAssetTraversalGuard verifies that encoded path traversal never serves
 // file content: the mux cleans/redirects such paths and the handler keeps the
 // resolved target under its root, so the response is never 200 with the
@@ -162,6 +211,8 @@ func TestAssetTraversalGuard(t *testing.T) {
 	for _, p := range []string{
 		"/assets/discovery/..%2f..%2fescape.txt",
 		"/assets/discovery/../../image/escape.txt",
+		"/assets/discovery-x86_64/..%2f..%2f..%2fescape.txt",
+		"/assets/discovery-arm64/../../image/escape.txt",
 		"/assets/%2e%2e/vmlinuz",
 	} {
 		w := request(t, ts, http.MethodGet, p, nil)

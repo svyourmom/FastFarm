@@ -29,6 +29,10 @@ import (
 //
 //	disabled (state override, DESIGN_SPEC §4): exactly "#!ipxe\nexit" —
 //	iPXE exits and the firmware falls through to local disk.
+//
+//	arch_missing (unsupported/unstaged arch, mixed-arch PXE D4): echo
+//	diagnostics naming the requested arch + staged arches, then "exit 1"
+//	(RenderArchMissing).
 
 // ipxeHeader is the mandatory first line of every iPXE script.
 const ipxeHeader = "#!ipxe"
@@ -44,6 +48,12 @@ const (
 	// ScriptExit is the disabled-node override: exit iPXE, fall through to
 	// local disk.
 	ScriptExit ScriptKind = "exit"
+	// ScriptArchMissing is the unsupported-architecture diagnostic: the
+	// client reported an arch FastFarm cannot boot (true 32-bit x86,
+	// arm32, unknown — anything core.NormalizeArch rejects) or a
+	// supported arch with no matching Discovery bundle staged on this
+	// host. Rendered by RenderArchMissing, not RenderScript.
+	ScriptArchMissing ScriptKind = "arch_missing"
 )
 
 // DiscoveryParams describes the Discovery OS artifacts. BaseURL is the
@@ -109,6 +119,32 @@ func RenderImage(p ImageParams) string {
 // newline.
 func RenderExit() string {
 	return ipxeHeader + "\nexit"
+}
+
+// RenderArchMissing renders the diagnostic script served when a client's
+// requested architecture cannot be booted: either an unsupported arch
+// string (anything core.NormalizeArch rejects, e.g. true 32-bit x86 or
+// arm32) or a supported arch with no matching Discovery bundle staged on
+// this host. It names the requested arch, the arches FastFarm supports,
+// and the Discovery arches currently staged, then exits with status 1 so
+// iPXE falls through to local disk rather than hanging (D4). No trailing
+// newline.
+func RenderArchMissing(requestedArch string, availableArches []string) string {
+	var b strings.Builder
+	b.WriteString(ipxeHeader)
+	b.WriteByte('\n')
+	writeLine(&b, "echo FastFarm: no bootable image for architecture \""+requestedArch+"\"")
+	b.WriteByte('\n')
+	writeLine(&b, "echo Supported architectures: "+strings.Join(core.SupportedArches, ", "))
+	b.WriteByte('\n')
+	if len(availableArches) == 0 {
+		writeLine(&b, "echo No Discovery images are staged on this server")
+	} else {
+		writeLine(&b, "echo Discovery images staged: "+strings.Join(availableArches, ", "))
+	}
+	b.WriteByte('\n')
+	b.WriteString("exit 1")
+	return b.String()
 }
 
 // RenderScript dispatches on kind. ScriptDiscovery (and any unrecognized
