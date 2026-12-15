@@ -233,8 +233,8 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 ## 6. Post-MVP Execution Queue
 
 ### Priority 1 (Next Up) — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host)
-- Author `docs/PLANS/mixed-arch-pxe.md` before implementation.
-- Decouple target node architecture from the FastFarm host architecture via CI-prebuilt multi-arch Discovery OS & `default` bundles, architecture-aware `autoexec.ipxe` (`?arch=${buildarch}`), per-arch `default` selection, and optional ProxyDHCP / DHCP Option 67 architecture guidance.
+- Execution plan: [docs/PLANS/mixed-arch-pxe.md](./PLANS/mixed-arch-pxe.md) (Rev 3, ready for `feat/mixed-arch-pxe`).
+- Decouple target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93 per-arch DHCP guidance.
 
 ### Small v1.0 Remaining Checks & QoL
 - Complete the remaining two Smoke Gate checks: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** live boot.
