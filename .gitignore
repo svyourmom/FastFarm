@@ -35,3 +35,6 @@ bundles/*
 .env.local
 .DS_Store
 Thumbs.db
+
+# Agent memory (local-only, intentionally not committed)
+AGENTS.md
