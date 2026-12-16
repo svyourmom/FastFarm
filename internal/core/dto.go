@@ -45,6 +45,13 @@ type ReadyRequest struct {
 	IP        string `json:"ip"`
 	Image     string `json:"image"` // booted image name
 	UptimeSec int64  `json:"uptime_sec,omitempty"`
+
+	// Kubernetes state reported by cluster nodes (k8s image agents only;
+	// additive + omitempty so pre-clustering agents are unaffected —
+	// docs/PLANS/kubernetes-clustering.md). K8sNode is the k3s node name;
+	// K8sReady is true once the node has joined the cluster.
+	K8sNode  string `json:"k8s_node,omitempty"`
+	K8sReady bool   `json:"k8s_ready,omitempty"`
 }
 
 // --- Nodes (management API) -------------------------------------------------
@@ -55,25 +62,37 @@ type ReadyRequest struct {
 // endpoints when the caller omits it (GET /api/v1/nodes returns summaries,
 // GET /api/v1/nodes/{id} returns the full report).
 type NodeDTO struct {
-	ID                  string          `json:"id"`
-	MAC                 string          `json:"mac"`
-	Hostname            string          `json:"hostname,omitempty"`
-	Status              NodeStatus      `json:"status"`
-	Arch                string          `json:"arch"`
-	IPAddress           string          `json:"ip_address,omitempty"`
-	SystemUUID          string          `json:"system_uuid,omitempty"`
-	Manufacturer        string          `json:"manufacturer,omitempty"` // from latest report
-	ProductName         string          `json:"product_name,omitempty"` // from latest report
-	Tags                []string        `json:"tags"`
-	AutoTags            []string        `json:"auto_tags"`
-	ManualTags          []string        `json:"manual_tags"`
-	PinnedImageID       string          `json:"pinned_image_id,omitempty"`
-	PinnedImageName     string          `json:"pinned_image_name,omitempty"`
-	LastBootedImageID   string          `json:"last_booted_image_id,omitempty"`
-	LastBootedImageName string          `json:"last_booted_image_name,omitempty"`
-	LastSeenAt          *time.Time      `json:"last_seen_at,omitempty"`
-	CreatedAt           time.Time       `json:"created_at"`
-	Hardware            *HardwareReport `json:"hardware,omitempty"`
+	ID                  string     `json:"id"`
+	MAC                 string     `json:"mac"`
+	Hostname            string     `json:"hostname,omitempty"`
+	Status              NodeStatus `json:"status"`
+	Arch                string     `json:"arch"`
+	IPAddress           string     `json:"ip_address,omitempty"`
+	SystemUUID          string     `json:"system_uuid,omitempty"`
+	Manufacturer        string     `json:"manufacturer,omitempty"` // from latest report
+	ProductName         string     `json:"product_name,omitempty"` // from latest report
+	Tags                []string   `json:"tags"`
+	AutoTags            []string   `json:"auto_tags"`
+	ManualTags          []string   `json:"manual_tags"`
+	PinnedImageID       string     `json:"pinned_image_id,omitempty"`
+	PinnedImageName     string     `json:"pinned_image_name,omitempty"`
+	LastBootedImageID   string     `json:"last_booted_image_id,omitempty"`
+	LastBootedImageName string     `json:"last_booted_image_name,omitempty"`
+
+	// Cluster membership (docs/PLANS/kubernetes-clustering.md); empty when
+	// the node is not assigned to a cluster.
+	ClusterID   string      `json:"cluster_id,omitempty"`
+	ClusterRole ClusterRole `json:"cluster_role,omitempty"`
+
+	// K8s state reported by the node's ready heartbeat (k8s images only):
+	// K8sNode is the k3s node name, K8sReady true once the node has joined
+	// the cluster. Distinguishes "OS up" from "joined cluster" in the UI.
+	K8sNode  string `json:"k8s_node,omitempty"`
+	K8sReady bool   `json:"k8s_ready,omitempty"`
+
+	LastSeenAt *time.Time      `json:"last_seen_at,omitempty"`
+	CreatedAt  time.Time       `json:"created_at"`
+	Hardware   *HardwareReport `json:"hardware,omitempty"`
 }
 
 // PatchNodeRequest is the PATCH /api/v1/nodes/{id} body. Nil fields are left
@@ -88,6 +107,78 @@ type PatchNodeRequest struct {
 // NodeListResponse wraps GET /api/v1/nodes.
 type NodeListResponse struct {
 	Nodes []NodeDTO `json:"nodes"`
+}
+
+// --- Clustering (docs/PLANS/kubernetes-clustering.md Slice A) -------------------
+
+// ClusterDTO is the Web UI representation of a cluster. Status is computed on
+// read (D6), never stored; TokenPrefix is the last 4 chars of the join token
+// for operator identification — the full token is only ever served to the
+// assigned nodes' MACs via ClusterAssignmentDTO (D3).
+type ClusterDTO struct {
+	ID            string        `json:"id"`
+	Name          string        `json:"name"`
+	Status        ClusterStatus `json:"status"` // computed (D6)
+	ImageID       string        `json:"image_id,omitempty"`
+	ImageName     string        `json:"image_name,omitempty"`
+	TokenPrefix   string        `json:"token_prefix,omitempty"` // last 4 chars, for UI identification
+	NodeCount     int           `json:"node_count"`
+	CPOnline      bool          `json:"cp_online"`
+	WorkerReady   int           `json:"worker_ready"` // online workers
+	HasKubeconfig bool          `json:"has_kubeconfig"`
+	CreatedAt     time.Time     `json:"created_at"`
+}
+
+// ClusterNodeDTO is one membership row: the node's MAC, its cluster role, and
+// an optional liveness/hardware summary.
+type ClusterNodeDTO struct {
+	MAC  string      `json:"mac"`
+	Role ClusterRole `json:"role"`
+	Node *NodeDTO    `json:"node,omitempty"` // liveness/hardware summary
+}
+
+// CreateClusterRequest is the POST /api/v1/clusters body. The join token is
+// generated server-side (D3), never accepted from clients.
+type CreateClusterRequest struct {
+	Name    string `json:"name"`
+	ImageID string `json:"image_id"`
+}
+
+// UpdateClusterRequest is the PATCH /api/v1/clusters/{id} body. Nil fields
+// are left unchanged; RotateToken true regenerates the join token (D3).
+type UpdateClusterRequest struct {
+	Name        *string `json:"name,omitempty"`
+	ImageID     *string `json:"image_id,omitempty"`
+	RotateToken *bool   `json:"rotate_token,omitempty"`
+}
+
+// ClusterNodeRequest is the POST /api/v1/clusters/{id}/nodes body: assign a
+// node to the cluster with an explicit role (D4).
+type ClusterNodeRequest struct {
+	MAC  string      `json:"mac"`
+	Role ClusterRole `json:"role"`
+}
+
+// ClusterAssignmentDTO is the node-facing cluster config (D2), served at
+// GET /api/v1/nodes/{mac}/cluster-config. Unlike ClusterDTO it carries the
+// full join token — only assigned nodes fetch it, MAC-keyed like
+// /boot/ssh_pubkey.
+type ClusterAssignmentDTO struct {
+	ID         string      `json:"id"`
+	Name       string      `json:"name"`
+	Role       ClusterRole `json:"role"`
+	Token      string      `json:"token"`
+	CPEndpoint string      `json:"cp_endpoint,omitempty"` // https://<cp-ip>:6443, once the CP has heartbeated
+}
+
+// ClusterListResponse wraps GET /api/v1/clusters (envelope convention).
+type ClusterListResponse struct {
+	Clusters []ClusterDTO `json:"clusters"`
+}
+
+// ClusterNodesResponse wraps GET /api/v1/clusters/{id}/nodes (envelope convention).
+type ClusterNodesResponse struct {
+	Nodes []ClusterNodeDTO `json:"nodes"`
 }
 
 // --- Images (management API) ---------------------------------------------------

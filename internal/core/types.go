@@ -12,6 +12,7 @@
 package core
 
 import (
+	"errors"
 	"strings"
 	"time"
 )
@@ -111,6 +112,95 @@ const (
 	SettingSSHPubkey = "ssh_pubkey"
 )
 
+// --- Clustering (docs/PLANS/kubernetes-clustering.md, migration 002) ----------------
+
+// ClusterRole distinguishes the two membership roles a node can hold in a
+// Kubernetes cluster (nodes.cluster_role). Slice A is a single-control-plane
+// k3s cluster (plan D1/D4); HA control planes are Slice C+.
+type ClusterRole string
+
+const (
+	// RoleControlPlane runs `k3s server`. Exactly one per cluster is allowed
+	// (enforced by the store layer via ErrControlPlaneExists).
+	RoleControlPlane ClusterRole = "control-plane"
+	// RoleWorker runs `k3s agent` against the cluster's control plane.
+	RoleWorker ClusterRole = "worker"
+)
+
+// Valid reports whether r is a recognized cluster role.
+func (r ClusterRole) Valid() bool {
+	switch r {
+	case RoleControlPlane, RoleWorker:
+		return true
+	}
+	return false
+}
+
+// ClusterStatus is the computed health state of a cluster. It is derived on
+// read from member-node liveness and never stored (plan D6), so it always
+// agrees with the 90s offline sweeper.
+type ClusterStatus string
+
+const (
+	// ClusterProvisioning: no control-plane heartbeat yet (or no members).
+	ClusterProvisioning ClusterStatus = "provisioning"
+	// ClusterForming: the control plane is online but not every assigned
+	// worker is online yet.
+	ClusterForming ClusterStatus = "forming"
+	// ClusterReady: the control plane and every assigned worker are online.
+	ClusterReady ClusterStatus = "ready"
+)
+
+// Valid reports whether s is a recognized cluster status.
+func (s ClusterStatus) Valid() bool {
+	switch s {
+	case ClusterProvisioning, ClusterForming, ClusterReady:
+		return true
+	}
+	return false
+}
+
+// Cluster is a Kubernetes cluster definition (clusters table): a named set of
+// nodes with control-plane/worker roles that PXE-boot into a shared k3s image
+// (docs/PLANS/kubernetes-clustering.md). Cluster status is computed on read
+// (D6) and is not a column.
+type Cluster struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"` // unique
+	ImageID   string    `json:"image_id"`
+	Token     string    `json:"-"` // k3s join secret (32 random bytes, hex; D3) — never on the wire
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// ClusterMember is one node's membership in a cluster: the node row plus its
+// role (nodes.cluster_role joined with the nodes row).
+type ClusterMember struct {
+	Node Node
+	Role ClusterRole
+}
+
+// ClusterLiveness is the live liveness summary of a cluster, computed on read
+// (D6) from member-node status.
+type ClusterLiveness struct {
+	NodeCount   int           // all assigned members
+	CPOnline    bool          // the control-plane member is online
+	WorkerReady int           // workers currently online
+	Status      ClusterStatus // computed: provisioning → forming → ready
+}
+
+// Cluster sentinel errors. The API layer maps them to HTTP 409; the store
+// layer wraps them with context via %w.
+var (
+	// ErrControlPlaneExists is returned when a second control-plane node is
+	// assigned to a cluster that already has one (D4: MVP is
+	// single-control-plane; HA is Slice C+).
+	ErrControlPlaneExists = errors.New("core: cluster already has a control-plane node")
+
+	// ErrClusterNameTaken is returned when a cluster name is already in use
+	// (clusters.name is UNIQUE).
+	ErrClusterNameTaken = errors.New("core: cluster name already in use")
+)
+
 // --- Architecture -----------------------------------------------------------------
 
 // Supported architectures for node and image records (nodes.arch,
@@ -158,8 +248,20 @@ type Node struct {
 	IPAddress         string     `json:"ip_address,omitempty"`
 	PinnedImageID     string     `json:"pinned_image_id,omitempty"`
 	LastBootedImageID string     `json:"last_booted_image_id,omitempty"`
-	LastSeenAt        *time.Time `json:"last_seen_at,omitempty"`
-	CreatedAt         time.Time  `json:"created_at"`
+
+	// Cluster membership (migration 002, docs/PLANS/kubernetes-clustering.md);
+	// empty when the node is not assigned to a cluster.
+	ClusterID   string      `json:"cluster_id,omitempty"`
+	ClusterRole ClusterRole `json:"cluster_role,omitempty"`
+
+	// K8s state reported by cluster nodes' ready heartbeats
+	// (ReadyRequest.k8s_node/.k8s_ready). K8sReady is true once the node has
+	// joined the cluster; both stay empty on non-k8s images.
+	K8sNode  string `json:"k8s_node,omitempty"`
+	K8sReady bool   `json:"k8s_ready,omitempty"`
+
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	CreatedAt  time.Time  `json:"created_at"`
 }
 
 // NodeTag is a single tag attached to a node (node_tags table).

@@ -50,6 +50,12 @@ export type ServiceState = 'listening' | 'conflict' | 'stopped' | 'reachable';
 /** AssetReadiness — Discovery OS / Default Image staging state (dto.go). */
 export type AssetReadiness = 'ready' | 'preparing' | 'missing';
 
+/** ClusterRole — membership role in a Kubernetes cluster (nodes.cluster_role). */
+export type ClusterRole = 'control-plane' | 'worker';
+
+/** ClusterStatus — computed cluster health (D6); derived on read, never stored. */
+export type ClusterStatus = 'provisioning' | 'forming' | 'ready';
+
 // ---------------------------------------------------------------------------
 // Boot & discovery (node-facing) — dto.go
 // ---------------------------------------------------------------------------
@@ -84,6 +90,10 @@ export interface ReadyRequest {
   image: string;
   /** uptime_sec,omitempty */
   uptime_sec?: number;
+  /** k8s_node,omitempty — k3s node name (cluster nodes only; additive) */
+  k8s_node?: string;
+  /** k8s_ready,omitempty — true once the node has joined the cluster */
+  k8s_ready?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -181,6 +191,14 @@ export interface NodeDTO {
   last_booted_image_id?: string;
   /** last_booted_image_name,omitempty */
   last_booted_image_name?: string;
+  /** cluster_id,omitempty — empty when not assigned to a cluster */
+  cluster_id?: string;
+  /** cluster_role,omitempty */
+  cluster_role?: ClusterRole;
+  /** k8s_node,omitempty — k3s node name (cluster nodes only) */
+  k8s_node?: string;
+  /** k8s_ready,omitempty — true once the node has joined the cluster */
+  k8s_ready?: boolean;
   /** last_seen_at,omitempty (*time.Time) */
   last_seen_at?: string;
   created_at: string;
@@ -203,6 +221,78 @@ export interface PatchNodeRequest {
 /** NodeListResponse — wraps GET /api/v1/nodes. */
 export interface NodeListResponse {
   nodes: NodeDTO[];
+}
+
+// ---------------------------------------------------------------------------
+// Clustering (management + node-facing) — dto.go, docs/PLANS/kubernetes-clustering.md
+// ---------------------------------------------------------------------------
+
+/** ClusterDTO — Web UI representation of a cluster. Status is computed (D6); token_prefix is the last 4 chars of the join token (D3). */
+export interface ClusterDTO {
+  id: string;
+  name: string;
+  /** computed (D6), never stored */
+  status: ClusterStatus;
+  /** image_id,omitempty */
+  image_id?: string;
+  /** image_name,omitempty */
+  image_name?: string;
+  /** token_prefix,omitempty — last 4 chars, for UI identification */
+  token_prefix?: string;
+  node_count: number;
+  cp_online: boolean;
+  /** online workers */
+  worker_ready: number;
+  has_kubeconfig: boolean;
+  created_at: string;
+}
+
+/** ClusterNodeDTO — one membership row: MAC, role, optional liveness/hardware summary. */
+export interface ClusterNodeDTO {
+  mac: string;
+  role: ClusterRole;
+  /** node,omitempty — liveness/hardware summary */
+  node?: NodeDTO;
+}
+
+/** CreateClusterRequest — POST /api/v1/clusters body. The join token is generated server-side (D3), never accepted from clients. */
+export interface CreateClusterRequest {
+  name: string;
+  image_id: string;
+}
+
+/** UpdateClusterRequest — PATCH /api/v1/clusters/{id} body. Nil fields left unchanged. */
+export interface UpdateClusterRequest {
+  name?: string;
+  image_id?: string;
+  /** rotate_token — true regenerates the join token (D3) */
+  rotate_token?: boolean;
+}
+
+/** ClusterNodeRequest — POST /api/v1/clusters/{id}/nodes body (D4). */
+export interface ClusterNodeRequest {
+  mac: string;
+  role: ClusterRole;
+}
+
+/** ClusterAssignmentDTO — node-facing cluster config (D2), GET /api/v1/nodes/{mac}/cluster-config. Carries the full join token — only assigned nodes fetch it, MAC-keyed. */
+export interface ClusterAssignmentDTO {
+  id: string;
+  name: string;
+  role: ClusterRole;
+  token: string;
+  /** cp_endpoint,omitempty — https://<cp-ip>:6443, once the CP has heartbeated */
+  cp_endpoint?: string;
+}
+
+/** ClusterListResponse — wraps GET /api/v1/clusters. */
+export interface ClusterListResponse {
+  clusters: ClusterDTO[];
+}
+
+/** ClusterNodesResponse — wraps GET /api/v1/clusters/{id}/nodes. */
+export interface ClusterNodesResponse {
+  nodes: ClusterNodeDTO[];
 }
 
 // ---------------------------------------------------------------------------

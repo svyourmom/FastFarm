@@ -31,12 +31,21 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		tsName     string
 		wantFields int // sanity: catches vacuous parses
 	}{
-		{core.NodeDTO{}, "NodeDTO", 19},
+		{core.NodeDTO{}, "NodeDTO", 23},
 		{core.HardwareReport{}, "HardwareReport", 13},
 		{core.PXEHealth{}, "PXEHealth", 19},
 		{core.NodeListResponse{}, "NodeListResponse", 1},
 		{core.GitRepoListResponse{}, "GitRepoListResponse", 1},
 		{core.ErrorResponse{}, "ErrorResponse", 1},
+		// Clustering Slice A (docs/PLANS/kubernetes-clustering.md Track 0).
+		{core.ClusterDTO{}, "ClusterDTO", 11},
+		{core.ClusterNodeDTO{}, "ClusterNodeDTO", 3},
+		{core.CreateClusterRequest{}, "CreateClusterRequest", 2},
+		{core.UpdateClusterRequest{}, "UpdateClusterRequest", 3},
+		{core.ClusterNodeRequest{}, "ClusterNodeRequest", 2},
+		{core.ClusterAssignmentDTO{}, "ClusterAssignmentDTO", 5},
+		{core.ClusterListResponse{}, "ClusterListResponse", 1},
+		{core.ClusterNodesResponse{}, "ClusterNodesResponse", 1},
 	}
 	for _, c := range cases {
 		goFields := goJSONFields(c.goValue)
