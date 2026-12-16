@@ -8,11 +8,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
 	"github.com/svyourmom/fastfarm/internal/core"
 )
+
+// Default checkin reply: the server registers the node AND assigns an image
+// (CheckinResponse.image is only omitted when nothing eligible was found).
+const defaultCheckinBody = `{"node_id":"n1","mac":"m","status":"booting","tags":[],"image":{"id":"default-x86_64","name":"default-x86_64","kernel_url":"http://10.0.0.2:8080/assets/default-x86_64/vmlinuz","initrd_url":"http://10.0.0.2:8080/assets/default-x86_64/initrd.img","rootfs_url":"http://10.0.0.2:8080/assets/default-x86_64/rootfs.squashfs"}}`
+
+// noImageCheckinBody mirrors a real server reply for a node that checked in
+// successfully but has no eligible image yet (e.g. default image still
+// building on first launch): status stays discovering and "image" is omitted.
+const noImageCheckinBody = `{"node_id":"n1","mac":"m","status":"discovering","tags":[]}`
 
 // recordedPost is one request the test servers captured.
 type recordedPost struct {
@@ -20,15 +30,17 @@ type recordedPost struct {
 	Body []byte
 }
 
-// postServer captures POST bodies and replies with the scripted status codes.
+// postServer captures POST bodies and replies with the scripted status codes
+// and response bodies.
 // GETs of /boot/ssh_pubkey (the Wave 3.5 key fetch) are recorded separately
 // and answered from pubkey, so the scripted statuses keep indexing POSTs only.
 type postServer struct {
 	mu       sync.Mutex
 	posts    []recordedPost
 	gets     []recordedPost
-	pubkey   string // served at GET /boot/ssh_pubkey; empty → 404
-	statuses []int  // per-POST response codes; last value repeats
+	pubkey   string   // served at GET /boot/ssh_pubkey; empty → 404
+	statuses []int    // per-POST response codes; last value repeats
+	bodies   []string // per-POST response bodies; last value repeats; empty → defaultCheckinBody
 	srv      *httptest.Server
 }
 
@@ -54,12 +66,27 @@ func newPostServer(t *testing.T, statuses ...int) *postServer {
 		if len(ps.posts) <= len(ps.statuses) {
 			code = ps.statuses[len(ps.posts)-1]
 		}
+		respBody := defaultCheckinBody
+		if len(ps.bodies) > 0 {
+			respBody = ps.bodies[len(ps.bodies)-1]
+			if len(ps.posts) <= len(ps.bodies) {
+				respBody = ps.bodies[len(ps.posts)-1]
+			}
+		}
 		ps.mu.Unlock()
 		w.WriteHeader(code)
-		_, _ = w.Write([]byte(`{"node_id":"n1","mac":"m","status":"booting","tags":[]}`))
+		_, _ = w.Write([]byte(respBody))
 	}))
 	t.Cleanup(ps.srv.Close)
 	return ps
+}
+
+// setBodies scripts the response bodies returned for POSTs (the last value
+// repeats once the slice is exhausted, mirroring the statuses behavior).
+func (ps *postServer) setBodies(bodies ...string) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.bodies = bodies
 }
 
 // setPubkey scripts the key served at GET /boot/ssh_pubkey ("" = 404).
@@ -163,6 +190,57 @@ func TestInitGivesUpAfterMaxAttempts(t *testing.T) {
 
 	if ps.count() != 3 {
 		t.Fatalf("checkin attempts = %d, want 3", ps.count())
+	}
+}
+
+func TestInitWaitsForImageAssignment(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	// First checkin succeeds but assigns no image (default image still
+	// building); the polling checkin assigns one. init must re-poll and exit
+	// 0 (FF_NO_REBOOT=1) instead of rebooting into a bootloop.
+	ps := newPostServer(t, http.StatusOK)
+	ps.setBodies(noImageCheckinBody, defaultCheckinBody)
+
+	runScript(t, "init",
+		"FIXTURE_ROOT="+root,
+		"FF_SERVER="+ps.srv.URL,
+		"FF_SKIP_NET=1",
+		"FF_NO_REBOOT=1",
+		"FF_DELAY_BASE=0",
+		"FF_NO_IMAGE_WAIT=10",
+		"FF_NO_IMAGE_RETRY_DELAY=1",
+	)
+
+	if ps.count() != 2 {
+		t.Fatalf("checkin requests = %d, want 2 (initial + 1 poll)", ps.count())
+	}
+}
+
+func TestInitNoImageWaitGivesUp(t *testing.T) {
+	root := t.TempDir()
+	writeFixture(t, root)
+	// The server keeps accepting checkins but never assigns an image: init
+	// must stop polling once FF_NO_IMAGE_WAIT elapses (2 polls at 1s each)
+	// and exit without rebooting into a bootloop (FF_NO_REBOOT=1).
+	ps := newPostServer(t, http.StatusOK)
+	ps.setBodies(noImageCheckinBody) // repeats: never assigned
+
+	_, out := runScript(t, "init",
+		"FIXTURE_ROOT="+root,
+		"FF_SERVER="+ps.srv.URL,
+		"FF_SKIP_NET=1",
+		"FF_NO_REBOOT=1",
+		"FF_DELAY_BASE=0",
+		"FF_NO_IMAGE_WAIT=2",
+		"FF_NO_IMAGE_RETRY_DELAY=1",
+	)
+
+	if ps.count() != 3 {
+		t.Fatalf("checkin requests = %d, want 3 (initial + 2 polls)", ps.count())
+	}
+	if !strings.Contains(string(out), "still no image") {
+		t.Errorf("output missing give-up message: %s", out)
 	}
 }
 

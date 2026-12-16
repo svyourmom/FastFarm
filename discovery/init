@@ -9,7 +9,10 @@
 #      resolv.conf from the lease)
 #   3. run scan.sh and POST the JSON to /api/v1/checkin with exponential
 #      backoff until the FastFarm server answers 2xx
-#   4. reboot into the assigned image (the server's iPXE flow takes over)
+#   4. if the reply carries no image assignment (e.g. the built-in default
+#      image is still building on first launch), keep polling checkin with a
+#      capped backoff instead of rebooting into a tight Discovery bootloop
+#   5. reboot into the assigned image (the server's iPXE flow takes over)
 #
 # POSIX sh / BusyBox ash only. Every step degrades gracefully so a node with
 # no network still drops to a debug shell instead of panicking.
@@ -20,6 +23,12 @@
 #   FF_NO_REBOOT=1   exit after checkin instead of rebooting (tests)
 #   FF_MAX_ATTEMPTS  checkin attempts before giving up (default 6)
 #   FF_DELAY_BASE    first backoff delay in seconds (default 1; tests use 0)
+#   FF_NO_IMAGE_WAIT seconds to keep polling checkin after a successful
+#                    checkin that assigned no image (default 300; 0 disables
+#                    the wait and reboots immediately — old behavior)
+#   FF_NO_IMAGE_RETRY_DELAY
+#                    first poll delay while waiting for an image assignment
+#                    in seconds (default 5; doubles each poll, capped at 30)
 #   FIXTURE_ROOT     passed through to scan.sh (test hook)
 
 set -u
@@ -108,13 +117,21 @@ is_num_delay() {
 }
 is_num_delay || delay=1
 
+# The checkin reply body is kept so we can inspect the assigned image (the
+# server omits "image" when no eligible image exists — e.g. while the built-in
+# default image is still building on first launch).
+checkin_body=/tmp/ff-checkin.json
+has_assigned_image() {
+    [ -s "$checkin_body" ] && grep -q '"image"[[:space:]]*:' "$checkin_body" 2>/dev/null
+}
+
 checkin_ok=0
 while :; do
     if [ -n "$base" ] && [ -n "$json" ]; then
         echo "fastfarm: POST $base/api/v1/checkin (attempt $((attempt + 1)))" >&2
         # busybox wget and GNU wget both support --post-data; -T bounds each
         # attempt so a black-holed server cannot stall the boot forever.
-        if wget -T 10 -O /dev/null \
+        if wget -T 10 -O "$checkin_body" \
             --header 'Content-Type: application/json' \
             --post-data "$json" \
             "$base/api/v1/checkin"; then
@@ -136,13 +153,58 @@ else
     echo "fastfarm: checkin FAILED after $attempt attempt(s) — dropping to shell" >&2
 fi
 
-# ------------------------------------------------------------- 4. reboot
+# --------------------------------------------- 4. wait for image assignment
+
+# A 2xx checkin with no image in the reply means the node is registered but
+# has nothing to boot yet. Rebooting now would tight-loop
+# Discovery → checkin → reboot until an image exists, so poll checkin with a
+# capped backoff instead. Only a node with an assigned image reboots; after
+# FF_NO_IMAGE_WAIT seconds without one we drop to the debug shell.
+# FF_NO_IMAGE_WAIT=0 disables the wait and restores the legacy behavior
+# (reboot on any accepted checkin).
+no_image_wait="${FF_NO_IMAGE_WAIT:-300}"
+case "$no_image_wait" in '' | *[!0-9]*) no_image_wait=300 ;; esac
+
+reboot=0
+if [ "$checkin_ok" = "1" ]; then
+    if has_assigned_image; then
+        reboot=1
+    elif [ "$no_image_wait" -eq 0 ]; then
+        reboot=1
+    else
+        echo "fastfarm: no image assigned yet (image may still be building) — polling checkin for up to ${no_image_wait}s" >&2
+        wait_delay="${FF_NO_IMAGE_RETRY_DELAY:-5}"
+        case "$wait_delay" in '' | *[!0-9]* | 0) wait_delay=5 ;; esac
+        waited=0
+        while [ "$waited" -lt "$no_image_wait" ]; do
+            sleep "$wait_delay"
+            waited=$((waited + wait_delay))
+            if [ -n "$base" ] && [ -n "$json" ] &&
+                wget -T 10 -O "$checkin_body" \
+                    --header 'Content-Type: application/json' \
+                    --post-data "$json" \
+                    "$base/api/v1/checkin"; then
+                if has_assigned_image; then
+                    reboot=1
+                    echo "fastfarm: image assigned after ${waited}s — rebooting into it" >&2
+                    break
+                fi
+            fi
+            [ "$wait_delay" -lt 30 ] && wait_delay=$((wait_delay * 2))
+        done
+        if [ "$reboot" = "0" ]; then
+            echo "fastfarm: still no image after ${waited}s — dropping to debug shell (check the FastFarm UI /images page for build status)" >&2
+        fi
+    fi
+fi
+
+# ------------------------------------------------------------- 5. reboot
 
 if [ "${FF_NO_REBOOT:-0}" = "1" ]; then
     exit 0
 fi
 
-if [ "$checkin_ok" = "1" ]; then
+if [ "$reboot" = "1" ]; then
     sync 2>/dev/null || true
     # FastFarm's iPXE flow re-boots the node into the assigned image; the
     # firmware PXE path re-runs this same initramfs, which now sees a known
