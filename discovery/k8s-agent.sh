@@ -25,9 +25,9 @@
 #                       launch k3s agent --server ... --token ... (k3s
 #                       retries natively from there on)
 #
-# POSIX sh / BusyBox ash only. This file is embedded into
-# examples/images/k8s/Containerfile via single-quoted printf chunks, so it
-# must contain ZERO single-quote characters.
+# POSIX sh / BusyBox ash only. This file is embedded into a k8s image
+# Containerfile via single-quoted printf chunks, so it must contain ZERO
+# single-quote characters.
 #
 # Env overrides (also settable as kernel args):
 #   FF_SERVER              FastFarm host[:port] (scheme optional)

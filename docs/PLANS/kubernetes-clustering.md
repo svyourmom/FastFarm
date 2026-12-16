@@ -47,7 +47,7 @@ Boot bare-metal nodes straight into a working **Kubernetes cluster**: the operat
 | **P0** | Web UI (`ClusteringPage.tsx`) | `/clustering` is a non-interactive WIP placeholder (UI_LAYOUT §4.5): nav slot exists, nothing works. | Functional page: cluster list/create, node assignment table (MAC + role, tag bulk-add), status cards (CP/workers online counts), kubeconfig download. |
 | **P0** | Core/store/API | No cluster concept anywhere: no membership, roles, join secret, or kubeconfig storage. | Migration `002_clusters.sql`, `internal/store/clusters.go`, `Cluster*` DTOs in `internal/core/dto.go`, `/api/v1/clusters*` CRUD + assignment routes. |
 | **P0** | Node-facing contract | Target images have no way to learn cluster role/token/CP endpoint post-boot (checkin reply is pre-boot only). | `GET /api/v1/nodes/{mac}/cluster-config` (D2) + `k8s-agent.sh` poll loop. |
-| **P1** | Images | No Kubernetes-capable recipe exists; `examples/images/` has CPU/GPU compute only. | `examples/images/k8s/` (`image.yaml` + `Containerfile`, `#k8s` tag, pinned k3s) built through the standard builder. |
+| **P1** | Images | No Kubernetes-capable recipe exists; the example recipes are CPU/GPU compute only. | A `k8s` recipe (`image.yaml` + `Containerfile`, `#k8s` tag, pinned k3s) built through the standard builder. |
 | **P1** | Heartbeat contract | `ReadyRequest` cannot report k8s state, so the UI can't distinguish "OS up" from "joined cluster". | Additive optional `k8s_node`/`k8s_ready` fields on `ReadyRequest` (omitempty; old agents unaffected); surfaced on `NodeDTO`. |
 | **P2** | Docs | DESIGN_SPEC §9.2 / UI_LAYOUT §4.5 describe clustering as future; no user guide. | `docs/KUBERNETES.md` user guide; sync §9.2, §4.5, WORK_PLAN §6 in the same slice (CONTRIBUTING Rule 1). |
 
@@ -135,7 +135,7 @@ Freezes every shared wire/storage contract so the parallel tracks compile withou
 
 ### Track C — k3s Image Recipe & Node Agent
 
-- **Owned paths**: `examples/images/k8s/image.yaml` *(new)*, `examples/images/k8s/Containerfile` *(new)*, `discovery/k8s-agent.sh` *(new)*, `discovery/agents_test.go` (new tests only), `docs/CUSTOM_IMAGES.md` (example list only).
+- **Owned paths**: `discovery/k8s-agent.sh` *(new)*, `discovery/agents_test.go` (new tests only), `docs/CUSTOM_IMAGES.md` (example list only).
 - **Deliverables**:
   1. `image.yaml`: name `k8s`, `arch: x86_64`, tag `#k8s` (required), priority below compute defaults, kernel args matching the default image.
   2. `Containerfile` (mirrors `alpine-compute` structure: embedded helper scripts, netboot initramfs with the same storage seeds): installs the **pinned** k3s release (tarball + SHA-256), bakes `k8s-agent.sh` + `fastfarm-ready.sh`, and the init hook runs the k8s agent instead of the plain ready agent.
@@ -186,6 +186,6 @@ Required before marking Slice A complete (mirrors the WORK_PLAN §5 smoke-gate c
 
 ## 6. Follow-On Slices (Out of Scope for Rev 1)
 
-- **Slice B — Day-1 add-ons & GPU operators**: after cluster `ready`, FastFarm applies the **NVIDIA GPU Operator** or **AMD ROCm Operator** manifest matched to discovered PCI hardware (`scan.sh` already reports vendor IDs; `#nvidia`/`#amd` auto-tags already exist — see `examples/images/gpu-cuda`); optional Helm values passthrough; `kubectl` via stored kubeconfig (shell-out; no client-go dependency yet).
+- **Slice B — Day-1 add-ons & GPU operators**: after cluster `ready`, FastFarm applies the **NVIDIA GPU Operator** or **AMD ROCm Operator** manifest matched to discovered PCI hardware (`scan.sh` already reports vendor IDs; `#nvidia`/`#amd` auto-tags already exist); optional Helm values passthrough; `kubectl` via stored kubeconfig (shell-out; no client-go dependency yet).
 - **Slice C — Lifecycle**: node remove/cordon-and-drain (FastFarm re-provision is the natural drain), cluster teardown, k3s version upgrades via re-provision with a new image, HA control plane exploration, `arm64` k3s image row via the mixed-arch pipeline.
 - **Slice D — Alternative flavors**: Talos-style immutable image or kubeadm-based recipe as drop-in `#k8s` images (the cluster-config contract in D2 is flavor-agnostic by design).

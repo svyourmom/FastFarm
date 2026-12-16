@@ -153,7 +153,7 @@ All MVP waves (`M1`–`M4`) plus real-hardware boot hardening (`Waves 3.5–3.7`
 | **Wave 2 (2A–2C)** | Image builder (`buildah`/`skopeo`/`mksquashfs`), Git sync, API + `cmd/fastfarm` wiring | ✅ Merged |
 | **Wave 3 (3A–3B)** | Multi-stage `Dockerfile`, iPXE bootloaders, default starter image, E2E suite (`test/e2e/`) | ✅ Merged |
 | **Waves 3.5–3.7** | Production wiring, `autoexec.ipxe`, `/boot/ssh_pubkey`, Logs page (`/logs`), RFC 2347 TFTP `OACK`, real-hardware initramfs (`ld-musl`, NIC/NVMe/`af_packet` module closure, `ttyS0` console, `deconfig` link-up), SQLite `default` image registration | ✅ Merged & `x86_64` UEFI Netboot Verified |
-| **Custom Images E2E** | [docs/PLANS/custom-images-e2e.md](./PLANS/custom-images-e2e.md): `/data/sources` inline Containerfile staging, `SourceBuiltin` + `.source-sha256` stamp, `skopeo --dest-decompress`, `DELETE /api/v1/git/repos/{id}`, image form polish, `examples/images/alpine-compute/` | ✅ Merged (`aff7977`) & Live-Verified (`alpine-compute`, `ubuntu-24.04`, `doom`) |
+| **Custom Images E2E** | [docs/PLANS/custom-images-e2e.md](./PLANS/custom-images-e2e.md): `/data/sources` inline Containerfile staging, `SourceBuiltin` + `.source-sha256` stamp, `skopeo --dest-decompress`, `DELETE /api/v1/git/repos/{id}`, image form polish | ✅ Merged (`aff7977`) & Live-Verified (`alpine-compute`, `ubuntu-24.04`, `doom`) |
 
 ### Wave 0 — Contract Freeze & Repo Scaffold *(Serial, 1 PR — ✅ Done)*
 - **Owns**: `go.mod`, `Makefile`, `internal/core/types.go`, `internal/core/ports.go`, `internal/store/migrations/001_init.sql`
@@ -183,7 +183,7 @@ All MVP waves (`M1`–`M4`) plus real-hardware boot hardening (`Waves 3.5–3.7`
 | Track | Milestone | Owned Paths | Key Deliverables | Exit Verification Gate |
 | :--- | :--- | :--- | :--- | :--- |
 | **2A: Image Builder** | M3 | `internal/builder/` | Default starter image preparation into `/data/images/default/` on first boot, OCI pull (`skopeo`) & `Containerfile` build (`buildah`), `/boot/vmlinuz*` + `initrd*` extraction, `mksquashfs` (zstd), atomic swap, live build log capture + SSE event publishing. | `go test -race -v ./internal/builder/...` with fake command executor verifying atomic swap & failure rollback. |
-| **2B: Git Sync** | M3 | `internal/gitsync/` | `image.yaml` parser (validated against `examples/images/gpu-cuda/image.yaml`), shallow git clone/pull poller, manual/webhook sync trigger updating `images` + `image_tags` and queueing builds on commit change. | `go test -race -v ./internal/gitsync/...` against local temp bare git repo with commit updates. |
+| **2B: Git Sync** | M3 | `internal/gitsync/` | `image.yaml` parser (validated against an example recipe manifest), shallow git clone/pull poller, manual/webhook sync trigger updating `images` + `image_tags` and queueing builds on commit change. | `go test -race -v ./internal/gitsync/...` against local temp bare git repo with commit updates. |
 | **2C: API & Main Wiring** | M1–M4 | `internal/api/`, `cmd/fastfarm/` | All node-facing & management HTTP routes, SSE `/api/v1/events`, asset streaming with Range support, 90s offline heartbeat sweeper, startup banner matching `GETTING_STARTED.md` verbatim, embedded `web/dist/` serving. | `go test -race -v ./internal/api/... ./cmd/...` exercising full HTTP lifecycle via `httptest`. |
 
 ---

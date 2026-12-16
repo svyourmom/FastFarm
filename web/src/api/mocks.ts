@@ -419,7 +419,7 @@ const seedImages: ImageDTO[] = [
     name: 'k8s',
     arch: 'x86_64',
     source: 'ui',
-    containerfile_path: 'examples/images/k8s/Containerfile',
+    containerfile_path: 'images/k8s/Containerfile',
     build_status: 'ready',
     tags: [{ tag: '#k8s', required: true }],
     priority: 5,

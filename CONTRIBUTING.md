@@ -11,7 +11,7 @@ Thank you for helping build FastFarm. We follow a **Documentation-Driven Develop
 ## Ways to Contribute
 
 ### 1. Community Image Recipes (No Go Required)
-Add a new folder under `examples/images/<name>/` conforming to [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md), containing:
+Author an image recipe in a Git repository — your own, or a community one like [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) connected via the Images page's Git sync — conforming to [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md), containing:
 - `image.yaml` — Image name, arch, `#tags`, optional `required_tags`, priority, and kernel args.
 - `Containerfile` — Reproducible OCI build that satisfies the netboot initramfs, `fastfarm-ready`, and SSH contracts in `docs/CUSTOM_IMAGES.md`.
 

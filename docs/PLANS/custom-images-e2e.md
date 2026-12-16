@@ -23,7 +23,7 @@ Make creating, building, rebuilding, previewing, and netbooting a custom tagged 
 | **P1** | API (`git_handlers.go`) | `Store.DeleteGitRepo` exists in `core.Store`, but no `DELETE /api/v1/git/repos/{id}` route or UI control exists to remove a mistyped repository. | Register `DELETE /api/v1/git/repos/{id}` in `internal/api/server.go` + `git_handlers.go` and add a remove button in `web/src/components/GitRepos.tsx`. |
 | **P1** | API (`image_handlers.go`) | `PATCH /api/v1/images/{id}` allows setting both `oci_ref` and `containerfile` simultaneously (violating the mutually-exclusive source rule in `CUSTOM_IMAGES.md §1`). | Validate the resulting `(oci_ref, containerfile_path)` pair on `PATCH` and return `400 Bad Request` if both are non-empty. |
 | **P1** | Web UI (`ImagesPage.tsx`, `GitRepos.tsx`) | `NewImageModal` lacks the **Arch** selector (always defaults to `x86_64`), lacks a source-mode toggle (OCI Ref vs. Containerfile per `UI_LAYOUT.md §4.2`), and lacks per-tag **Required** toggles (`required: false` hardcoded). `GitRepos.tsx` displays stale `"live here in v1.1+"` copy. | Add Arch selector (`x86_64` / `arm64`), source-mode toggle, and per-tag Required chip editor to `NewImageModal`; clean up `GitRepos.tsx` empty-state text and wire repo delete; disable Build on `source === 'builtin'`. |
-| **P0** | Examples (`examples/images/`) | `examples/images/gpu-cuda/Containerfile` installs stock Ubuntu `initramfs-tools` with no `rootfs=<url>` handler and no `fastfarm-ready`, so it cannot netboot; no CPU-only working example exists to test custom-image booting on a standard VM. | Add a minimal, boot-tested `examples/images/alpine-compute/` (`image.yaml` + `Containerfile` conforming to `CUSTOM_IMAGES.md §3`, targeting `#x86_64` / optional manual tag `#compute`) and clearly document or update `examples/images/gpu-cuda/` so no example contradicts `CUSTOM_IMAGES.md`. |
+| **P0** | Example recipes | The `gpu-cuda` example `Containerfile` installs stock Ubuntu `initramfs-tools` with no `rootfs=<url>` handler and no `fastfarm-ready`, so it cannot netboot; no CPU-only working example exists to test custom-image booting on a standard VM. | Add a minimal, boot-tested `alpine-compute` recipe (`image.yaml` + `Containerfile` conforming to `CUSTOM_IMAGES.md §3`, targeting `#x86_64` / optional manual tag `#compute`) and clearly document or update `gpu-cuda` so no example contradicts `CUSTOM_IMAGES.md`. |
 
 ---
 
@@ -61,17 +61,17 @@ Tracks have strictly disjoint ownership so they can execute in parallel worktree
   5. Update `GitRepos.tsx`: replace stale `"live here in v1.1+"` text with a concise `image.yaml` hint, add a Delete repo button with `ConfirmDialog`.
 - **Exit Gate**: `cd web && npm run typecheck && npm run build`.
 
-### Track C — Working Custom Image Examples (`examples/images/`)
+### Track C — Working Custom Image Examples
 - **Owned paths**:
-  - `examples/images/alpine-compute/image.yaml`
-  - `examples/images/alpine-compute/Containerfile`
-  - `examples/images/gpu-cuda/Containerfile` (and `examples/images/gpu-cuda/README.md` if needed)
+  - `alpine-compute/image.yaml`
+  - `alpine-compute/Containerfile`
+  - `gpu-cuda/Containerfile` (and `gpu-cuda/README.md` if needed)
 - **Deliverables**:
-  1. Create `examples/images/alpine-compute/` conforming to [docs/CUSTOM_IMAGES.md](../CUSTOM_IMAGES.md):
+  1. Create the `alpine-compute` recipe conforming to [docs/CUSTOM_IMAGES.md](../CUSTOM_IMAGES.md):
      - `image.yaml`: `name: alpine-compute`, `arch: x86_64`, `priority: 10`, `source.containerfile: ./Containerfile`, `tags: ["#compute"]`, `required_tags: ["#compute"]`, `kernel_args: "console=tty0 console=ttyS0,115200"`. *(Using `#compute` as a required manual tag means nodes won't switch automatically until an operator adds `#compute` to a node in Node Inventory or pins it!)*
      - `Containerfile`: Alpine 3.20 + `linux-lts` + `linux-firmware-none` + NIC firmware + custom netboot initramfs (`af_packet`, `loop`, `squashfs`, `overlay`, `virtio_net`, NIC drivers, `ld-musl`, `udhcpc` + `default.script` + `/init`) + `openssh-server` + `fastfarm-ready` + sample compute utilities (e.g., `htop`, `stress-ng` or `python3`, `iperf3`) + marker `/etc/motd` identifying `alpine-compute`.
-  2. Update `examples/images/gpu-cuda/Containerfile` (or clearly add the FastFarm netboot initramfs + `fastfarm-ready` contract note/hooks) so no file under `examples/images/` silently violates `CUSTOM_IMAGES.md`.
-- **Exit Gate**: `gitsync.ParseManifestFile` succeeds on every `examples/images/*/image.yaml`; `sh -n` passes on all embedded scripts; zero single-quote violations if using `printf` embedding.
+  2. Update the `gpu-cuda` Containerfile (or clearly add the FastFarm netboot initramfs + `fastfarm-ready` contract note/hooks) so no example recipe silently violates `CUSTOM_IMAGES.md`.
+- **Exit Gate**: `gitsync.ParseManifestFile` succeeds on every example `image.yaml`; `sh -n` passes on all embedded scripts; zero single-quote violations if using `printf` embedding.
 
 ---
 
@@ -80,7 +80,7 @@ Tracks have strictly disjoint ownership so they can execute in parallel worktree
 Run on the `x86_64` host + KubeVirt UEFI VM (`92:31:90:c7:20:43`):
 
 1. **Inline Containerfile Build & Rebuild**:
-   - Create `alpine-compute` via Web UI **`+ Add Image`** (pasting `examples/images/alpine-compute/Containerfile`, tag `#compute` marked **Required**, arch `x86_64`).
+   - Create `alpine-compute` via Web UI **`+ Add Image`** (pasting the `alpine-compute` Containerfile, tag `#compute` marked **Required**, arch `x86_64`).
    - Click **Build** → confirm status turns **Ready** and logs appear in the Logs modal.
    - Click **Build** a **second time** → confirm rebuild succeeds (verifying inline `Containerfile` survived `swapIntoPlace`!).
 2. **Tag Selection & Preview**:

@@ -36,7 +36,7 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 ## 3. Prerequisites
 
 - **x86_64 nodes** — Slice A ships an x86_64-only k3s image (the plan pins this scope).
-- **The `k8s` image built and enabled**: recipe at `examples/images/k8s/` (`image.yaml` + `Containerfile`). Register it via the Images page (Containerfile path) or a synced Git repo. The Containerfile installs the **pinned** k3s release (`v1.37.3+k3s1`, SHA-256 verified at build time) — see §7 for airgap mirroring and version bumps.
+- **The `k8s` image built and enabled**: author the recipe (`image.yaml` + `Containerfile` per [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)) in a Git repo or paste the Containerfile inline. Register it via the Images page or a synced Git repo. The Containerfile installs the **pinned** k3s release (`v1.37.3+k3s1`, SHA-256 verified at build time) — see §7 for airgap mirroring and version bumps.
 - **`#k8s` tag on candidate nodes** (manual tag): not strictly required to assign, but it drives the Clustering page's bulk "Add all #k8s nodes" action and matches the image's required-tag convention (mirrors `#compute` on alpine-compute).
 
 ---
@@ -127,7 +127,7 @@ ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec
 
   ```console
   buildah bud --build-arg FF_K3S_MIRROR=https://mirror.internal/k3s \
-    -t fastfarm-k8s examples/images/k8s/
+    -t fastfarm-k8s <recipe-dir>/
   ```
 
 - **Version bump**: fetch the new release's amd64 SHA-256 from the [k3s releases](https://github.com/k3s-io/k3s/releases), then update **both** `FF_K3S_VERSION` (note the `%2B` encoding for `+`) and `FF_K3S_SHA256` in the same commit. A mismatched pair fails the build loudly — by design.
@@ -139,4 +139,4 @@ ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec
 - Execution plan & decisions D1–D7: [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md)
 - Clustering page spec: [UI_LAYOUT.md §4.5](./UI_LAYOUT.md)
 - Image contract (build/pin rules): [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)
-- Recipe: `examples/images/k8s/image.yaml` + `examples/images/k8s/Containerfile`; agent: `discovery/k8s-agent.sh`
+- Join agent: `discovery/k8s-agent.sh` (bake into your k8s recipe's Containerfile; see §2)
