@@ -2,7 +2,7 @@
 
 > **Purpose**: Defines *how* FastFarm is decomposed into conflict-free workstreams, documents the repository and package layout, tracks milestone/wave status, and specifies the verification gates required before merging each slice.
 >
-> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, and End-to-End Custom Images (`aff7977`) Complete.** Verified live on `x86_64` UEFI: Discovery OS, built-in `default` image, SSH key injection + **Online** heartbeats, inline UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)). Execution follows **Plan-First Feature Slices** (`docs/PLANS/<feature>.md`, see Section 5–6).
+> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, End-to-End Custom Images (`aff7977`), and Mixed-Arch PXE (Tracks 0–D + review fixes) Complete.** Verified live on `x86_64` UEFI: Discovery OS, built-in `default` image, SSH key injection + **Online** heartbeats, inline UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)). Mixed-arch (`x86_64` + `arm64`) code is merged with CI green; its Legacy BIOS / `arm64` UEFI live smoke gates are still pending. Execution follows **Plan-First Feature Slices** (`docs/PLANS/<feature>.md`, see Section 5–6).
 
 ---
 
@@ -233,12 +233,13 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 ## 6. Post-MVP Execution Queue
 
 ### Priority 1 (Next Up) — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host)
-- Execution plan: [docs/PLANS/mixed-arch-pxe.md](./PLANS/mixed-arch-pxe.md) (Rev 3, ready for `feat/mixed-arch-pxe`).
-- Decouple target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93 per-arch DHCP guidance.
+- Execution plan: [docs/PLANS/mixed-arch-pxe.md](./PLANS/mixed-arch-pxe.md) — ✅ **implemented & merged to `main`** (Tracks 0–D + review fixes `e16afdc`/`3fb2688`, CI green); user guide: [docs/MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md).
+- Decouples target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93 per-arch DHCP guidance.
+- **Remaining**: run the plan's §4 end-to-end live verification gates on real hardware/VMs (upgrade/migration, `x86_64` UEFI regression, Legacy BIOS, `arm64` UEFI cross-arch, unsupported-arch failure path, cache reuse/rollback).
 
 ### Small v1.0 Remaining Checks & QoL
 - Complete the remaining two Smoke Gate checks: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** live boot.
-- Add a brief backoff in `discovery/init` when `POST /api/v1/checkin` succeeds with no assigned image (`No eligible image`), avoiding tight bootloops while `default` builds on first launch.
+- ✅ Done: `discovery/init` now polls `POST /api/v1/checkin` with a capped backoff (`FF_NO_IMAGE_WAIT`, default 300 s) when the checkin succeeds but no image is assigned yet, avoiding tight bootloops while `default` builds on first launch.
 
 ### v2+ Roadmap Slices (from [DESIGN_SPEC.md §9](./DESIGN_SPEC.md#9-future-roadmap-v2))
 1. **Time Management (`/time`)** — Cluster time source of truth, per-node skew telemetry, stateless NTP config, opt-in hardware RTC sync.

@@ -1,6 +1,6 @@
 # Plan: Mixed-Architecture PXE (Dual-Arch Discovery + `default` Bundles, Arch-Aware Boot Chain)
 
-> **Status**: 📝 **Planned (Rev 3)** — ready for implementation on branch `feat/mixed-arch-pxe`.
+> **Status**: ✅ **Implemented** — Tracks 0–D merged to `main` (`6526b4c`…`92b34bf`) plus review fixes (`e16afdc`, `3fb2688`); CI green. **Pending**: the §4 end-to-end live verification gates (Legacy BIOS + `arm64` UEFI smoke checks) on real hardware/VMs.
 > **Scope**: [docs/WORK_PLAN.md](../WORK_PLAN.md#priority-1-next-up--mixed-arch-pxe-x86_64--arm64-from-any-host) · [docs/DESIGN_SPEC.md §4 & §7](../DESIGN_SPEC.md#7-api-surface-mvp) · [docs/CUSTOM_IMAGES.md](../CUSTOM_IMAGES.md) · [docs/PLANS/custom-images-e2e.md](custom-images-e2e.md) (house plan pattern).
 
 ---

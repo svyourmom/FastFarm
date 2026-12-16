@@ -120,7 +120,7 @@ sequenceDiagram
   - `memory_mib`
   - `pci_devices` (vendor ID, device ID, class, human-readable summary — e.g., NVIDIA/AMD GPUs, Mellanox/InfiniBand NICs)
   - `block_devices` (name, size, transport: NVMe/SATA/SAS)
-- Posts JSON to `http://<fastfarm-host>:<port>/api/v1/checkin`, waits for `200 OK`, and reboots (with exponential backoff retry if unreachable).
+- Posts JSON to `http://<fastfarm-host>:<port>/api/v1/checkin`, waits for `200 OK`, and reboots (with exponential backoff retry if unreachable). If the `200 OK` reply carries no image assignment (e.g. the built-in `default` image is still building on first launch), it polls checkin with a capped backoff (`FF_NO_IMAGE_WAIT`, default 300 s) instead of reboot-looping, then drops to a debug shell if still unassigned.
 
 ### Boot Confirmation & Heartbeat (MVP)
 - The default starter image (and FastFarm's standard initramfs/boot hook for custom images) runs a lightweight `fastfarm-ready` agent after networking comes up.
