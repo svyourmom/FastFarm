@@ -42,7 +42,7 @@
 #   - shell variables in RUN bodies use a single $ (buildah does not
 #     re-quote the body before /bin/sh sees it; no $$ escaping)
 
-FROM alpine:3.20
+FROM public.ecr.aws/docker/library/alpine:3.20
 
 # Runtime packages for the target image plus the build-time tools needed to
 # assemble the netboot initramfs:

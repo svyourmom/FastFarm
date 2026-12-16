@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-#
 # FastFarm runtime image (WORK_PLAN §4, Wave 3 Track 3A).
 #
 # Stages:
@@ -36,7 +34,7 @@
 # ---------------------------------------------------------------------------
 # Stage 1: Web UI
 # ---------------------------------------------------------------------------
-FROM node:22-alpine AS web
+FROM public.ecr.aws/docker/library/node:22-alpine AS web
 # Node 22 matches .nvmrc and satisfies vite's engines (>=22.12).
 WORKDIR /app/web
 
@@ -54,7 +52,7 @@ RUN npm run build
 # ---------------------------------------------------------------------------
 # Stage 2: FastFarm server (static binary, embeds web/dist)
 # ---------------------------------------------------------------------------
-FROM golang:1.23-alpine AS server
+FROM public.ecr.aws/docker/library/golang:1.23-alpine AS server
 # go.mod declares go 1.23.0 — do not bump without a repo-wide decision.
 WORKDIR /src
 
@@ -80,7 +78,7 @@ RUN go build -trimpath -o /fastfarm ./cmd/fastfarm
 # root, not discovery/). packaging/check-discovery-drift.sh diffs the region
 # between the markers against the frozen file on every CI run; if the frozen
 # recipe changes, reconcile this stage — never edit the frozen file.
-FROM alpine:3.20 AS discovery
+FROM public.ecr.aws/docker/library/alpine:3.20 AS discovery
 
 # BEGIN frozen discovery recipe
 RUN apk add --no-cache cpio gzip linux-lts
@@ -187,7 +185,7 @@ RUN cp /boot/vmlinuz-lts /vmlinuz
 # ---------------------------------------------------------------------------
 # Stage 4: runtime
 # ---------------------------------------------------------------------------
-FROM alpine:3.20
+FROM public.ecr.aws/docker/library/alpine:3.20
 
 # Runtime tools:
 #   skopeo          — OCI registry pulls for the image builder

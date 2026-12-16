@@ -55,7 +55,7 @@ grep -q "$END_MARKER" "$ROOT_DOCKERFILE" ||
 # up to (not including) the final FROM scratch.
 frozen_body() {
     awk '
-        /^FROM alpine:3\.20 AS builder$/ { inblock = 1; next }
+        /^FROM .*alpine:3\.20 AS builder$/ { inblock = 1; next }
         /^FROM scratch$/                 { inblock = 0 }
         inblock                          { print }
     ' "$FROZEN_RECIPE"

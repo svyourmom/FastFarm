@@ -1,4 +1,3 @@
-# syntax=docker/dockerfile:1
 # Dockerfile.discovery — builds the FastFarm Discovery OS initramfs.
 #
 # Produces a minimal BusyBox initramfs (target < 40 MB, WORK_PLAN §4 Track 1E)
@@ -15,7 +14,7 @@
 # file is the frozen recipe. Smoke-test it with:
 #   docker build -f discovery/Dockerfile.discovery discovery/
 
-FROM alpine:3.20 AS builder
+FROM public.ecr.aws/docker/library/alpine:3.20 AS builder
 
 RUN apk add --no-cache cpio gzip linux-lts
 
