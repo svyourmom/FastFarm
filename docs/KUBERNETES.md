@@ -65,9 +65,9 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 
 ## 5. Cluster Operations
 
-- **Download kubeconfig** — enabled only after the CP has uploaded one (the server answers `409` before that). The file is the raw k3s kubeconfig; rewrite the `server:` URL if you reach the CP from outside the LAN.
+- **Download kubeconfig** — enabled only after the CP has uploaded one (the server answers `409` before that). Both `k8s-agent` and the FastFarm API rewrite k3s's default `127.0.0.1:6443` server URL to the control-plane node's LAN IP (`--tls-san` is set on `k3s server`), so the downloaded file works directly on your LAN.
 - **Rotate token** — regenerates the join token (old prefix invalidated). Nodes pick up the new token whenever they next fetch their cluster config (next boot, or worker re-poll); nodes already joined keep their established connection. After rotation, **re-provision** any worker that has not yet joined so it fetches the new token — the old one is rejected.
-- **Remove a member** — the node returns to the unassigned pool (cluster columns and k8s state cleared). Its pin is left as-is; re-pin manually if it should boot something else.
+- **Remove a member** — the node returns to the unassigned pool (cluster columns and k8s state cleared), and its pin is cleared when it matches the cluster's image so the node rejoins normal tag selection.
 - **Delete cluster** — members return to the unassigned pool; each member's pin is dropped **only** when it points at the deleted cluster's image (a cluster without an image never touches pins).
 - **Single control-plane rule (D4)** — a cluster holds exactly one CP; assigning a second one is rejected with `409 cluster already has a control-plane`. Re-assigning the node that already *is* the CP is a no-op refresh. HA is a documented non-goal for Slice A.
 - **Pin interaction** — if you manually re-pin a cluster member to a *different* image, the node silently leaves the cluster image on its next boot (it will fail the cluster-config fetch for its role). The Images page's Selection Preview shows **Pinned** rows so the pin state is always visible; re-assignment is idempotent and re-pins correctly.

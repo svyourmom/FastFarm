@@ -570,3 +570,65 @@ func TestK8sAgentUnknownRoleExits(t *testing.T) {
 		t.Errorf("output missing unknown-role error: %s", out)
 	}
 }
+
+func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing.T) {
+	// Non-dry-run control-plane test using a fake k3s binary: verifies that
+	// k3s server receives --token, --tls-san, --node-ip, and a unique
+	// --node-name, and that upload_kubeconfig rewrites 127.0.0.1:6443 to the
+	// node's LAN IP and uploads via curl/wget without BusyBox --post-file.
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+	)
+	tmp := t.TempDir()
+	argsFile := filepath.Join(tmp, "k3s-args.txt")
+	kcFile := filepath.Join(tmp, "k3s.yaml")
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	fakeScript := "#!/bin/sh\n" +
+		"printf '%s\\n' \"$*\" > \"" + argsFile + "\"\n" +
+		"printf 'apiVersion: v1\\nclusters:\\n- cluster:\\n    server: https://127.0.0.1:6443\\n' > \"" + kcFile + "\"\n"
+	if err := os.WriteFile(fakeK3s, []byte(fakeScript), 0o755); err != nil {
+		t.Fatalf("write fake k3s: %v", err)
+	}
+
+	runScript(t, "k8s-agent.sh",
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:15",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.55",
+		"FF_K8S_DRY_RUN=0",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_KUBECONFIG_FILE="+kcFile,
+	)
+
+	argsBytes, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("fake k3s did not run: %v", err)
+	}
+	gotArgs := string(argsBytes)
+	for _, want := range []string{
+		"server",
+		"--token secret-token-123",
+		"--node-name ff-aabb15",
+		"--tls-san 10.0.0.55",
+		"--node-ip 10.0.0.55",
+		"--write-kubeconfig-mode 644",
+	} {
+		if !strings.Contains(gotArgs, want) {
+			t.Errorf("k3s args %q missing %q", gotArgs, want)
+		}
+	}
+
+	uploads := cs.kubeconfigUploads()
+	if len(uploads) != 1 {
+		t.Fatalf("kubeconfig uploads = %d, want 1", len(uploads))
+	}
+	if !strings.Contains(string(uploads[0].Body), "server: https://10.0.0.55:6443") {
+		t.Errorf("uploaded kubeconfig did not rewrite 127.0.0.1 -> 10.0.0.55:\n%s", uploads[0].Body)
+	}
+}

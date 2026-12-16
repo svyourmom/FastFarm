@@ -15,6 +15,7 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -217,7 +218,26 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 			req.Role, core.RoleControlPlane, core.RoleWorker)
 		return
 	}
-	node, err := s.st.AssignClusterNode(r.Context(), r.PathValue("id"), mac, req.Role)
+	ctx := r.Context()
+	clusterID := r.PathValue("id")
+	// Guard against pinning a node to a wrong-architecture cluster image:
+	// SelectImage intentionally ignores image.arch on manual pins, so reject
+	// arch mismatches at assignment time.
+	if cluster, err := s.st.GetClusterByID(ctx, clusterID); err == nil && cluster.ImageID != "" {
+		if img, err := s.st.GetImageByID(ctx, cluster.ImageID); err == nil && img.Arch != "" {
+			if target, err := s.st.GetNodeByMAC(ctx, mac); err == nil && target.Arch != "" {
+				imgArch, okI := core.NormalizeArch(img.Arch)
+				nodeArch, okN := core.NormalizeArch(target.Arch)
+				if okI && okN && imgArch != nodeArch {
+					writeError(w, http.StatusBadRequest,
+						"node %s (%s) does not match cluster image %q architecture (%s)",
+						mac, nodeArch, img.Name, imgArch)
+					return
+				}
+			}
+		}
+	}
+	node, err := s.st.AssignClusterNode(ctx, clusterID, mac, req.Role)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -361,6 +381,14 @@ func (s *Server) handleUploadClusterKubeconfig(w http.ResponseWriter, r *http.Re
 	if len(body) > maxKubeconfigBytes {
 		writeError(w, http.StatusBadRequest, "kubeconfig exceeds the %d byte limit", maxKubeconfigBytes)
 		return
+	}
+	// Defensively rewrite k3s's default loopback server URL to the CP's LAN IP
+	// so downloaded kubeconfigs work off-node even if an agent uploaded the
+	// raw /etc/rancher/k3s/k3s.yaml file.
+	if node.IPAddress != "" {
+		body = bytes.ReplaceAll(body,
+			[]byte("https://127.0.0.1:6443"),
+			[]byte("https://"+node.IPAddress+":6443"))
 	}
 	if err := s.st.SaveClusterKubeconfig(ctx, id, body); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {

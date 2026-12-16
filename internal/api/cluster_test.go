@@ -538,3 +538,49 @@ func assignNode(t *testing.T, st core.Store, clusterID, mac string, role core.Cl
 
 // ptr is a tiny generic pointer helper for optional request fields.
 func ptr[T any](v T) *T { return &v }
+
+func TestClusterNodeAssignRejectsArchMismatch(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+
+	// setupCluster creates an x86_64 k8s image; an arm64 node must be rejected
+	// with 400 so it is never pinned to an x86_64 kernel.
+	_, clusterID := setupCluster(t, st, "x86-cluster")
+	if _, err := st.UpsertDiscoveredNode(context.Background(), "aa:bb:cc:00:99:01", "", core.ArchARM64); err != nil {
+		t.Fatalf("seed arm64 node: %v", err)
+	}
+
+	w := request(t, ts, http.MethodPost, "/api/v1/clusters/"+clusterID+"/nodes", core.ClusterNodeRequest{
+		MAC:  "aa:bb:cc:00:99:01",
+		Role: core.RoleWorker,
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("assign arm64 to x86_64 cluster: %d %s, want 400", w.Code, w.Body.String())
+	}
+}
+
+func TestClusterKubeconfigUploadRewritesLoopbackToCPIP(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+
+	_, clusterID := setupCluster(t, st, "kc-rewrite")
+	seedNode(t, st, "aa:bb:cc:00:88:01")
+	assignNode(t, st, clusterID, "aa:bb:cc:00:88:01", core.RoleControlPlane)
+	markOnline(t, st, "aa:bb:cc:00:88:01", "10.0.0.77")
+
+	rawKC := "apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n"
+	w := requestRaw(t, ts, http.MethodPost, "/api/v1/clusters/"+clusterID+"/kubeconfig?mac=aa:bb:cc:00:88:01", rawKC)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("upload kubeconfig: %d %s", w.Code, w.Body.String())
+	}
+
+	w = request(t, ts, http.MethodGet, "/api/v1/clusters/"+clusterID+"/kubeconfig", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("download kubeconfig: %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), "server: https://10.0.0.77:6443") {
+		t.Errorf("downloaded kubeconfig did not rewrite loopback URL:\n%s", w.Body.String())
+	}
+}

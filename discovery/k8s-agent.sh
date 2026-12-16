@@ -226,19 +226,47 @@ fi
 
 echo "k8s-agent: assigned to cluster $cluster_id ($cluster_name) as $role"
 
+mac_suffix=$(printf "%s" "$mac" | tr -d ":" | tail -c 6)
+node_name="${FF_NODE_NAME:-$(cmdline_arg FF_NODE_NAME)}"
+[ -n "$node_name" ] || node_name="ff-$mac_suffix"
+log_dir="${FF_K3S_LOG_DIR:-/var/log}"
+if [ "$dry_run" != "1" ]; then
+    hostname "$node_name" 2>/dev/null || true
+fi
+
 # -------------------------------------------------------- role dispatch
 
 upload_kubeconfig() {
     url="$base/api/v1/clusters/$cluster_id/kubeconfig?mac=$mac"
+    kc_tmp="/tmp/fastfarm-kubeconfig.$$"
+    if [ -n "$ip_addr" ]; then
+        sed "s|https://127.0.0.1:6443|https://$ip_addr:6443|g" "$kubeconfig_file" >"$kc_tmp" 2>/dev/null ||
+            cp "$kubeconfig_file" "$kc_tmp"
+    else
+        cp "$kubeconfig_file" "$kc_tmp"
+    fi
     attempt=0
+    backoff=$poll_base
     while :; do
         attempt=$((attempt + 1))
-        if wget -q -T 30 -O /dev/null \
-                --header "Content-Type: application/yaml" \
-                --post-file "$kubeconfig_file" \
-                "$url" 2>/dev/null; then
-            echo "k8s-agent: kubeconfig uploaded for cluster $cluster_id"
-            return 0
+        if command -v curl >/dev/null 2>&1; then
+            if curl -fsS -m 30 -X POST \
+                    -H "Content-Type: application/yaml" \
+                    --data-binary "@$kc_tmp" \
+                    "$url" >/dev/null 2>&1; then
+                rm -f "$kc_tmp"
+                echo "k8s-agent: kubeconfig uploaded for cluster $cluster_id"
+                return 0
+            fi
+        else
+            if wget -q -T 30 -O /dev/null \
+                    --header "Content-Type: application/yaml" \
+                    --post-data "$(cat "$kc_tmp")" \
+                    "$url" 2>/dev/null; then
+                rm -f "$kc_tmp"
+                echo "k8s-agent: kubeconfig uploaded for cluster $cluster_id"
+                return 0
+            fi
         fi
         echo "k8s-agent: kubeconfig upload attempt $attempt failed; retrying in ${backoff}s"
         sleep "$backoff"
@@ -253,14 +281,17 @@ control-plane)
         echo "k8s-agent: dry-run: would launch k3s server and upload the kubeconfig"
         exit 0
     fi
-    echo "k8s-agent: launching k3s server (log: /var/log/k3s-server.log)"
-    mkdir -p /var/log
-    "$k3s_bin" server --write-kubeconfig-mode 644 \
-        >>/var/log/k3s-server.log 2>&1 &
+    echo "k8s-agent: launching k3s server as $node_name (log: $log_dir/k3s-server.log)"
+    mkdir -p "$log_dir"
+    set -- server --token "$token" --node-name "$node_name" --write-kubeconfig-mode 644
+    if [ -n "$ip_addr" ]; then
+        set -- "$@" --tls-san "$ip_addr" --node-ip "$ip_addr"
+    fi
+    "$k3s_bin" "$@" >>"$log_dir/k3s-server.log" 2>&1 &
     waited=0
     while [ ! -s "$kubeconfig_file" ]; do
         if [ "$waited" -ge 300 ]; then
-            echo "k8s-agent: ERROR: $kubeconfig_file did not appear within 300s — is k3s server running? (log: /var/log/k3s-server.log)" >&2
+            echo "k8s-agent: ERROR: $kubeconfig_file did not appear within 300s — is k3s server running? (log: $log_dir/k3s-server.log)" >&2
             exit 1
         fi
         waited=$((waited + 2))
@@ -287,10 +318,13 @@ worker)
         echo "k8s-agent: dry-run: would launch k3s agent --server $cp_endpoint"
         exit 0
     fi
-    echo "k8s-agent: launching k3s agent --server $cp_endpoint (log: /var/log/k3s-agent.log)"
-    mkdir -p /var/log
-    "$k3s_bin" agent --server "$cp_endpoint" --token "$token" \
-        >>/var/log/k3s-agent.log 2>&1 &
+    echo "k8s-agent: launching k3s agent as $node_name --server $cp_endpoint (log: $log_dir/k3s-agent.log)"
+    mkdir -p "$log_dir"
+    set -- agent --server "$cp_endpoint" --token "$token" --node-name "$node_name"
+    if [ -n "$ip_addr" ]; then
+        set -- "$@" --node-ip "$ip_addr"
+    fi
+    "$k3s_bin" "$@" >>"$log_dir/k3s-agent.log" 2>&1 &
     exit 0
     ;;
 *)
