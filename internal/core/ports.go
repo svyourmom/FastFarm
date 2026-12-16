@@ -43,6 +43,69 @@ type Store interface {
 	// older than cutoff to offline (the 90s sweeper). Returns affected count.
 	MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, error)
 
+	// --- Clustering (migration 002, docs/PLANS/kubernetes-clustering.md) --
+
+	// CreateCluster inserts a new cluster row. The join token is generated
+	// server-side (32 random bytes, hex; D3) — any token on the input
+	// cluster is ignored. An empty ID is replaced with a generated one. A
+	// duplicate Name fails with ErrClusterNameTaken.
+	CreateCluster(ctx context.Context, cluster Cluster) (*Cluster, error)
+
+	GetClusterByID(ctx context.Context, id string) (*Cluster, error)
+	ListClusters(ctx context.Context) ([]Cluster, error)
+
+	// UpdateCluster applies the non-nil fields of patch to the cluster and
+	// returns the updated row. A nil patch field leaves the column unchanged;
+	// ImageID set to "" clears the reference (SQL NULL); RotateToken
+	// regenerates the join token (D3). Returns sql.ErrNoRows when the
+	// cluster does not exist; renaming onto a taken name fails with
+	// ErrClusterNameTaken.
+	UpdateCluster(ctx context.Context, id string, patch ClusterPatch) (*Cluster, error)
+
+	// DeleteCluster removes the cluster and unassigns all its members (their
+	// cluster columns and k8s state are cleared, and their pin is cleared
+	// when it matches the cluster's image).
+	DeleteCluster(ctx context.Context, id string) error
+
+	// AssignClusterNode assigns the node with the given MAC to the cluster
+	// with an explicit role (D4). Enforces a single control-plane per
+	// cluster (ErrControlPlaneExists) and pins the node to the cluster's
+	// image when set (D5). Returns sql.ErrNoRows when the cluster or node
+	// is unknown, and an error for an invalid role.
+	AssignClusterNode(ctx context.Context, clusterID, mac string, role ClusterRole) (*Node, error)
+
+	// UnassignClusterNode removes a node's membership: cluster_id,
+	// cluster_role, k8s_node and k8s_ready are cleared, and the pin is
+	// cleared when it matches the cluster's image. Returns sql.ErrNoRows
+	// when the cluster is unknown or the node is not a member of it.
+	UnassignClusterNode(ctx context.Context, clusterID, mac string) error
+
+	// ClusterMembers returns the cluster's member nodes with their roles.
+	// Returns sql.ErrNoRows when the cluster is unknown.
+	ClusterMembers(ctx context.Context, clusterID string) ([]ClusterMember, error)
+
+	// ClusterLiveness computes the live liveness summary (D6) from member
+	// node status: provisioning when there are no members or the
+	// control-plane is not online; ready when the control-plane is online
+	// and every worker is online; forming otherwise.
+	ClusterLiveness(ctx context.Context, clusterID string) (ClusterLiveness, error)
+
+	// SaveClusterKubeconfig stores the kubeconfig blob uploaded by a
+	// control-plane node (D7), replacing any previous upload. Blobs larger
+	// than 256 KB are rejected. Returns sql.ErrNoRows when the cluster is
+	// unknown.
+	SaveClusterKubeconfig(ctx context.Context, clusterID string, kubeconfig []byte) error
+
+	// GetClusterKubeconfig returns the stored kubeconfig blob, or
+	// (nil, nil) when none has been uploaded yet. Returns sql.ErrNoRows
+	// when the cluster is unknown.
+	GetClusterKubeconfig(ctx context.Context, clusterID string) ([]byte, error)
+
+	// MarkK8sState records the k8s_node/k8s_ready fields reported by a
+	// cluster node's ready heartbeat (ReadyRequest). An empty k8sNode
+	// clears the field. An unknown MAC yields sql.ErrNoRows.
+	MarkK8sState(ctx context.Context, mac, k8sNode string, k8sReady bool) error
+
 	// --- Hardware reports & tags ----------------------------------------
 
 	// SaveHardwareReport persists a HardwareReport snapshot for the node.
@@ -110,6 +173,16 @@ type NodePatch struct {
 	IPAddress     *string
 	PinnedImageID *string // "" clears the pin
 	LastBootedID  *string
+}
+
+// ClusterPatch carries optional cluster field updates (nil = leave
+// unchanged).
+type ClusterPatch struct {
+	Name    *string
+	ImageID *string // "" clears the image reference
+
+	// RotateToken regenerates the join token server-side (D3).
+	RotateToken bool
 }
 
 // ImagePatch carries optional image field updates (nil = leave unchanged).

@@ -15,7 +15,8 @@ import (
 // nodeColumns is the explicit column list for every nodes SELECT (order
 // matters for scanNode).
 const nodeColumns = `id, mac, system_uuid, hostname, arch, status, ip_address,
-	pinned_image_id, last_booted_image_id, last_seen_at, created_at`
+	pinned_image_id, last_booted_image_id, cluster_id, cluster_role, k8s_node, k8s_ready,
+	last_seen_at, created_at`
 
 // UpsertDiscoveredNode registers an unknown MAC seen PXE-booting into the
 // Discovery OS (status → discovering) or refreshes last_seen_at for a known
@@ -135,8 +136,10 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 
 // DeleteNode removes the node record; node_reports and node_tags rows
 // cascade (FK ON DELETE CASCADE) so the next PXE boot treats the MAC as
-// unknown and re-runs Discovery OS. Returns sql.ErrNoRows when the node does
-// not exist.
+// unknown and re-runs Discovery OS. Cluster membership lives on the node
+// row itself (nodes.cluster_*), so it dies with the node and the cluster's
+// computed liveness simply drops the member. Returns sql.ErrNoRows when the
+// node does not exist.
 func (s *Store) DeleteNode(ctx context.Context, id string) error {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM nodes WHERE id = ?`, id)
 	if err != nil {
@@ -206,10 +209,14 @@ func scanNode(row rowScanner) (*core.Node, error) {
 		n                               core.Node
 		systemUUID, hostname, ipAddress sql.NullString
 		pinned, lastBooted, lastSeen    sql.NullString
+		clusterID, clusterRole          sql.NullString
+		k8sNode                         sql.NullString
+		k8sReady                        int64
 		status, createdAt               string
 	)
 	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status,
-		&ipAddress, &pinned, &lastBooted, &lastSeen, &createdAt); err != nil {
+		&ipAddress, &pinned, &lastBooted,
+		&clusterID, &clusterRole, &k8sNode, &k8sReady, &lastSeen, &createdAt); err != nil {
 		return nil, err
 	}
 	n.Status = core.NodeStatus(status)
@@ -218,6 +225,10 @@ func scanNode(row rowScanner) (*core.Node, error) {
 	n.IPAddress = ipAddress.String
 	n.PinnedImageID = pinned.String
 	n.LastBootedImageID = lastBooted.String
+	n.ClusterID = clusterID.String
+	n.ClusterRole = core.ClusterRole(clusterRole.String)
+	n.K8sNode = k8sNode.String
+	n.K8sReady = k8sReady != 0
 	if lastSeen.Valid {
 		t, err := parseTime(lastSeen.String)
 		if err != nil {

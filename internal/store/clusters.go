@@ -1,0 +1,467 @@
+package store
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"strings"
+
+	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
+	"github.com/svyourmom/fastfarm/internal/core"
+)
+
+// Clustering persistence (docs/PLANS/kubernetes-clustering.md Slice A,
+// migration 002): cluster CRUD, node membership with single-control-plane
+// enforcement (D4), server-generated join tokens (D3), CP-uploaded
+// kubeconfig blobs (D7), and the computed cluster liveness summary (D6).
+
+// maxKubeconfigBytes bounds the CP-uploaded kubeconfig blob (D7).
+const maxKubeconfigBytes = 256 * 1024
+
+// clusterColumns is the explicit column list for every clusters SELECT
+// (order matters for scanCluster). The kubeconfig BLOB is deliberately not
+// listed — it is fetched separately by GetClusterKubeconfig so CRUD paths
+// never pull the blob.
+const clusterColumns = `id, name, image_id, token, created_at`
+
+// generateClusterToken returns a fresh join token: 32 random bytes, hex
+// (D3). Tokens are generated server-side only; callers never supply them.
+func generateClusterToken() (string, error) {
+	var b [32]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", fmt.Errorf("store: generate cluster token: %w", err)
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+// isUniqueViolation reports whether err is a SQLite UNIQUE constraint
+// failure, so cluster callers can map it onto core.ErrClusterNameTaken.
+func isUniqueViolation(err error) bool {
+	var serr *sqlite.Error
+	return errors.As(err, &serr) &&
+		serr.Code()&0xff == sqlite3.SQLITE_CONSTRAINT &&
+		strings.Contains(serr.Error(), "UNIQUE constraint failed")
+}
+
+// --- cluster CRUD ----------------------------------------------------------
+
+// CreateCluster inserts a new cluster row. The join token is generated
+// server-side (32 random bytes, hex; D3) — any token on the input cluster is
+// ignored. An empty ID is replaced with a generated one. A duplicate Name
+// fails with core.ErrClusterNameTaken.
+func (s *Store) CreateCluster(ctx context.Context, c core.Cluster) (*core.Cluster, error) {
+	id := c.ID
+	if id == "" {
+		var err error
+		if id, err = newID(); err != nil {
+			return nil, err
+		}
+	}
+	token, err := generateClusterToken()
+	if err != nil {
+		return nil, err
+	}
+	_, err = s.db.ExecContext(ctx, `
+		INSERT INTO clusters (id, name, image_id, token, created_at)
+		VALUES (?, ?, ?, ?, ?)`,
+		id, c.Name, nullString(c.ImageID), token, nowString())
+	if err != nil {
+		if isUniqueViolation(err) {
+			return nil, fmt.Errorf("store: create cluster %q: %w", c.Name, core.ErrClusterNameTaken)
+		}
+		return nil, fmt.Errorf("store: create cluster %q: %w", c.Name, err)
+	}
+	return s.GetClusterByID(ctx, id)
+}
+
+// GetClusterByID returns the cluster with the given id, or sql.ErrNoRows
+// when unknown. The Token is the full plaintext join token (D3) — deciding
+// what to expose is the API layer's job (ClusterDTO carries TokenPrefix).
+func (s *Store) GetClusterByID(ctx context.Context, id string) (*core.Cluster, error) {
+	row := s.db.QueryRowContext(ctx, `SELECT `+clusterColumns+` FROM clusters WHERE id = ?`, id)
+	c, err := scanCluster(row)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, err
+	}
+	return &c, nil
+}
+
+// ListClusters returns all clusters ordered by created_at (id breaks ties).
+func (s *Store) ListClusters(ctx context.Context) ([]core.Cluster, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+clusterColumns+` FROM clusters ORDER BY created_at, id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list clusters: %w", err)
+	}
+	defer rows.Close()
+	clusters := make([]core.Cluster, 0)
+	for rows.Next() {
+		c, err := scanCluster(rows)
+		if err != nil {
+			return nil, err
+		}
+		clusters = append(clusters, c)
+	}
+	return clusters, rows.Err()
+}
+
+// UpdateCluster applies the non-nil fields of patch to the cluster and
+// returns the updated row. A nil patch field leaves the column unchanged;
+// ImageID set to "" clears the reference (SQL NULL); RotateToken regenerates
+// the join token (D3). Returns sql.ErrNoRows when the cluster does not
+// exist; renaming onto a taken name fails with core.ErrClusterNameTaken.
+func (s *Store) UpdateCluster(ctx context.Context, id string, patch core.ClusterPatch) (*core.Cluster, error) {
+	var sets []string
+	var args []any
+	add := func(col string, v any) {
+		sets = append(sets, col+" = ?")
+		args = append(args, v)
+	}
+	if patch.Name != nil {
+		add("name", *patch.Name)
+	}
+	if patch.ImageID != nil {
+		add("image_id", nullString(*patch.ImageID))
+	}
+	if patch.RotateToken {
+		token, err := generateClusterToken()
+		if err != nil {
+			return nil, err
+		}
+		add("token", token)
+	}
+	if len(sets) > 0 {
+		q := `UPDATE clusters SET ` + strings.Join(sets, ", ") + ` WHERE id = ?`
+		args = append(args, id)
+		res, err := s.db.ExecContext(ctx, q, args...)
+		if err != nil {
+			if isUniqueViolation(err) {
+				return nil, fmt.Errorf("store: update cluster %s: %w", id, core.ErrClusterNameTaken)
+			}
+			return nil, fmt.Errorf("store: update cluster %s: %w", id, err)
+		}
+		if n, err := res.RowsAffected(); err != nil {
+			return nil, err
+		} else if n == 0 {
+			return nil, sql.ErrNoRows
+		}
+	}
+	return s.GetClusterByID(ctx, id)
+}
+
+// DeleteCluster removes the cluster row and unassigns all its members in one
+// transaction: members get their cluster columns and k8s state cleared, and
+// their pin is cleared when it matches the cluster's image (the nodes stay
+// otherwise untouched and rejoin the normal selection pool).
+func (s *Store) DeleteCluster(ctx context.Context, id string) error {
+	if err := s.requireCluster(ctx, id); err != nil {
+		return err
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("store: delete cluster %s: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	var imageID sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT image_id FROM clusters WHERE id = ?`, id).Scan(&imageID); err != nil {
+		return fmt.Errorf("store: delete cluster %s: %w", id, err)
+	}
+
+	// Unassign every member: clear membership + k8s state; drop the pin only
+	// when it points at this cluster's image. The CASE comparison against a
+	// NULL image never matches, so a cluster without an image leaves pins
+	// alone.
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE nodes SET
+			cluster_id = NULL, cluster_role = NULL, k8s_node = NULL, k8s_ready = 0,
+			pinned_image_id = CASE WHEN pinned_image_id = ? THEN NULL ELSE pinned_image_id END
+		WHERE cluster_id = ?`,
+		nullString(imageID.String), id); err != nil {
+		return fmt.Errorf("store: delete cluster %s: %w", id, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM clusters WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("store: delete cluster %s: %w", id, err)
+	}
+	return tx.Commit()
+}
+
+// scanCluster scans one clusters row (clusterColumns order).
+func scanCluster(row rowScanner) (core.Cluster, error) {
+	var (
+		c         core.Cluster
+		imageID   sql.NullString
+		createdAt string
+	)
+	if err := row.Scan(&c.ID, &c.Name, &imageID, &c.Token, &createdAt); err != nil {
+		return core.Cluster{}, err
+	}
+	c.ImageID = imageID.String
+	created, err := parseTime(createdAt)
+	if err != nil {
+		return core.Cluster{}, err
+	}
+	c.CreatedAt = created
+	return c, nil
+}
+
+// --- membership -------------------------------------------------------------
+
+// AssignClusterNode assigns the node with the given MAC to the cluster with
+// the given role (D4: explicit role). It enforces ErrControlPlaneExists when
+// a second control-plane would join, pins the node to the cluster's image
+// when set (D5), and clears stale k8s state so the node reports fresh once
+// it boots the cluster image. Re-assigning a node moves or refreshes the
+// membership (an existing control-plane re-assigned as control-plane is a
+// no-op refresh). Returns sql.ErrNoRows when the cluster or node is unknown.
+func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, role core.ClusterRole) (*core.Node, error) {
+	nmac, err := normalizeMAC(mac)
+	if err != nil {
+		return nil, err
+	}
+	if !role.Valid() {
+		return nil, fmt.Errorf("store: assign node %s to cluster %s: invalid cluster role %q", nmac, clusterID, role)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+	}
+	defer tx.Rollback()
+
+	// The cluster must exist; its image drives the pin (D5).
+	var imageID sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT image_id FROM clusters WHERE id = ?`, clusterID).Scan(&imageID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+	}
+
+	// Single control-plane per cluster (D4). The node's own current
+	// membership is excluded so re-assigning an existing control-plane to
+	// control-plane stays a no-op refresh.
+	if role == core.RoleControlPlane {
+		var n int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM nodes
+			WHERE cluster_id = ? AND cluster_role = ? AND mac <> ?`,
+			clusterID, string(core.RoleControlPlane), nmac).Scan(&n); err != nil {
+			return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+		}
+		if n > 0 {
+			return nil, fmt.Errorf("store: assign node %s to cluster %s: %w", nmac, clusterID, core.ErrControlPlaneExists)
+		}
+	}
+
+	// The node must exist.
+	var nodeID string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM nodes WHERE mac = ?`, nmac).Scan(&nodeID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+	}
+
+	// Set membership, clear stale k8s state, and pin to the cluster image
+	// when the cluster has one (COALESCE keeps any existing pin otherwise).
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE nodes SET
+			cluster_id = ?, cluster_role = ?, k8s_node = NULL, k8s_ready = 0,
+			pinned_image_id = COALESCE(?, pinned_image_id)
+		WHERE id = ?`,
+		clusterID, string(role), nullString(imageID.String), nodeID); err != nil {
+		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+	}
+	return s.GetNodeByMAC(ctx, nmac)
+}
+
+// UnassignClusterNode removes a node's membership from the cluster:
+// cluster_id, cluster_role, k8s_node and k8s_ready are cleared, and the pin
+// is cleared when it matches the cluster's image (the node rejoins the
+// normal selection pool). Returns sql.ErrNoRows when the cluster is unknown
+// or the node is not a member of it.
+func (s *Store) UnassignClusterNode(ctx context.Context, clusterID, mac string) error {
+	nmac, err := normalizeMAC(mac)
+	if err != nil {
+		return err
+	}
+	var imageID sql.NullString
+	if err := s.db.QueryRowContext(ctx, `SELECT image_id FROM clusters WHERE id = ?`, clusterID).Scan(&imageID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return sql.ErrNoRows
+		}
+		return fmt.Errorf("store: unassign node %s: %w", nmac, err)
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE nodes SET
+			cluster_id = NULL, cluster_role = NULL, k8s_node = NULL, k8s_ready = 0,
+			pinned_image_id = CASE WHEN pinned_image_id = ? THEN NULL ELSE pinned_image_id END
+		WHERE mac = ? AND cluster_id = ?`,
+		nullString(imageID.String), nmac, clusterID)
+	if err != nil {
+		return fmt.Errorf("store: unassign node %s: %w", nmac, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// ClusterMembers returns the cluster's member nodes with their roles,
+// ordered like ListNodes (created_at, id). Returns sql.ErrNoRows when the
+// cluster is unknown.
+func (s *Store) ClusterMembers(ctx context.Context, clusterID string) ([]core.ClusterMember, error) {
+	if err := s.requireCluster(ctx, clusterID); err != nil {
+		return nil, err
+	}
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+nodeColumns+` FROM nodes WHERE cluster_id = ? ORDER BY created_at, id`, clusterID)
+	if err != nil {
+		return nil, fmt.Errorf("store: cluster members %s: %w", clusterID, err)
+	}
+	defer rows.Close()
+	members := make([]core.ClusterMember, 0)
+	for rows.Next() {
+		n, err := scanNode(rows)
+		if err != nil {
+			return nil, err
+		}
+		members = append(members, core.ClusterMember{Node: *n, Role: n.ClusterRole})
+	}
+	return members, rows.Err()
+}
+
+// ClusterLiveness computes the live liveness summary for the cluster (D6):
+// member count, whether the control-plane is online, the count of online
+// workers, and the computed status — provisioning when the cluster has no
+// members or its control-plane is not online; ready when the control-plane
+// is online and every worker is online (vacuously true with no workers);
+// forming otherwise.
+func (s *Store) ClusterLiveness(ctx context.Context, clusterID string) (core.ClusterLiveness, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT cluster_role, status FROM nodes WHERE cluster_id = ?`, clusterID)
+	if err != nil {
+		return core.ClusterLiveness{}, fmt.Errorf("store: cluster liveness %s: %w", clusterID, err)
+	}
+	defer rows.Close()
+	var (
+		l             core.ClusterLiveness
+		workers       int
+		workersOnline int
+	)
+	for rows.Next() {
+		var role, status string
+		if err := rows.Scan(&role, &status); err != nil {
+			return core.ClusterLiveness{}, err
+		}
+		l.NodeCount++
+		online := core.NodeStatus(status) == core.StatusOnline
+		if core.ClusterRole(role) == core.RoleControlPlane {
+			l.CPOnline = online
+		} else {
+			workers++
+			if online {
+				workersOnline++
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return core.ClusterLiveness{}, err
+	}
+	l.WorkerReady = workersOnline
+	switch {
+	case l.NodeCount == 0 || !l.CPOnline:
+		l.Status = core.ClusterProvisioning
+	case workers == workersOnline:
+		l.Status = core.ClusterReady
+	default:
+		l.Status = core.ClusterForming
+	}
+	return l, nil
+}
+
+// --- kubeconfig (D7) ---------------------------------------------------------
+
+// SaveClusterKubeconfig stores the kubeconfig blob uploaded by a
+// control-plane node (D7), replacing any previous upload. Blobs larger than
+// maxKubeconfigBytes are rejected. Returns sql.ErrNoRows when the cluster is
+// unknown.
+func (s *Store) SaveClusterKubeconfig(ctx context.Context, clusterID string, kubeconfig []byte) error {
+	if len(kubeconfig) > maxKubeconfigBytes {
+		return fmt.Errorf("store: save kubeconfig for cluster %s: %d bytes exceeds the %d byte limit",
+			clusterID, len(kubeconfig), maxKubeconfigBytes)
+	}
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE clusters SET kubeconfig = ? WHERE id = ?`, kubeconfig, clusterID)
+	if err != nil {
+		return fmt.Errorf("store: save kubeconfig for cluster %s: %w", clusterID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}
+
+// GetClusterKubeconfig returns the stored kubeconfig blob, or (nil, nil)
+// when the cluster has not uploaded one yet. Returns sql.ErrNoRows when the
+// cluster is unknown.
+func (s *Store) GetClusterKubeconfig(ctx context.Context, clusterID string) ([]byte, error) {
+	var kubeconfig []byte
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT kubeconfig FROM clusters WHERE id = ?`, clusterID).Scan(&kubeconfig); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, sql.ErrNoRows
+		}
+		return nil, fmt.Errorf("store: get kubeconfig for cluster %s: %w", clusterID, err)
+	}
+	return kubeconfig, nil
+}
+
+// --- k8s state reported by node heartbeats ------------------------------------
+
+// MarkK8sState records the Kubernetes state reported by a cluster node's
+// ready heartbeat (ReadyRequest.k8s_node/.k8s_ready — P1 heartbeat-contract
+// defect row). It creates nothing — an unknown MAC yields sql.ErrNoRows. An
+// empty k8sNode clears the field (e.g. the node stopped running k3s).
+func (s *Store) MarkK8sState(ctx context.Context, mac, k8sNode string, k8sReady bool) error {
+	nmac, err := normalizeMAC(mac)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE nodes SET k8s_node = ?, k8s_ready = ?
+		WHERE mac = ?`,
+		nullString(k8sNode), boolInt(k8sReady), nmac)
+	if err != nil {
+		return fmt.Errorf("store: mark k8s state %s: %w", nmac, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
+}

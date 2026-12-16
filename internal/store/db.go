@@ -437,3 +437,13 @@ func (s *Store) requireImage(ctx context.Context, id string) error {
 	}
 	return err
 }
+
+// requireCluster returns sql.ErrNoRows when the cluster does not exist.
+func (s *Store) requireCluster(ctx context.Context, id string) error {
+	var one int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM clusters WHERE id = ?`, id).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return sql.ErrNoRows
+	}
+	return err
+}
