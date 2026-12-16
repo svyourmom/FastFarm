@@ -10,14 +10,23 @@
 #                  check-discovery-drift.sh enforces the match in CI), plus
 #                  the netboot kernel from linux-lts
 #   4. runtime — alpine + skopeo/buildah/squashfs-tools (image builder),
-#                git (gitsync shells out), staged assets, entrypoint
+#                git (gitsync shells out), staged assets, prebuilt dual-arch
+#                bundles (bundles/, filled by packaging/build-{discovery,
+#                default}.sh in CI), entrypoint
 #
 # Built multi-arch (linux/amd64, linux/arm64) in CI. Everything that is
-# architecture-specific (the Go binary's deps are pure Go, the Discovery
-# kernel/initramfs from the alpine repos, and the runtime tooling) resolves
-# per target platform automatically. The vendored iPXE bootloaders cover
-# both architectures; packaging/entrypoint.sh picks the UEFI binary matching
-# the running platform at startup.
+# architecture-specific in the base layers (the Go binary's deps are pure
+# Go, the Discovery kernel/initramfs from the alpine repos, and the runtime
+# tooling) resolves per target platform automatically; the vendored iPXE
+# bootloaders cover both architectures. On top of that, the CI `bundles` job
+# prebuilds the per-arch Discovery OS and default starter image bundles and
+# the COPY bundles/ layer ships BOTH architectures inside every runtime
+# image, so any FastFarm host can serve x86_64 and arm64 nodes: the
+# entrypoint stages the per-arch Discovery pairs and the Go builder seeds
+# default-x86_64 / default-arm64 from the bundles with zero buildah work.
+# Trees without populated bundles/ (plain local `docker build .`) keep
+# working: Stage 3's inline Discovery build and the builder's
+# Containerfile-source fallback cover the single-arch case.
 #
 # The default starter image source (packaging/default-image/) ships in the
 # runtime image and is consumed by the builder at first launch via
@@ -227,27 +236,53 @@ RUN printf '%s\n' \
 # Same rationale: never attempt OCI runtime isolation inside this container.
 ENV BUILDAH_ISOLATION=chroot
 
-# Server binary + entrypoint.
-COPY --from=server /fastfarm /opt/fastfarm/fastfarm
-COPY packaging/entrypoint.sh /opt/fastfarm/entrypoint.sh
-RUN chmod +x /opt/fastfarm/fastfarm /opt/fastfarm/entrypoint.sh
+# Stage 4 COPY order (mixed-arch Track C): most-stable layers first, so
+# Docker layer caching stays warm across the commits that change most:
+#   bootloaders (vendored, rarely change)
+#   → Discovery kernel/initramfs (Stage 3, recipe-driven)
+#   → prebuilt dual-arch bundles (change only when discovery/ or
+#     packaging/default-image/ change — NOT on Go/UI commits)
+#   → default-image Containerfile
+#   → server binary + entrypoint (change on every Go/UI commit, so LAST).
 
-# Staged by packaging/entrypoint.sh into $FF_DATA_DIR (default /data) on
-# startup: bootloaders (both UEFI archs; the entrypoint selects) and the
-# Discovery OS kernel + initramfs.
+# Bootloaders: undionly.kpxe (Legacy BIOS), x86_64-efi/ipxe.efi and
+# arm64-efi/ipxe.efi (UEFI per arch). packaging/entrypoint.sh stages them
+# into $FF_DATA_DIR/bootloaders/ and selects the legacy ipxe.efi alias by
+# host arch (FF_IPXE_ARCH overrides).
 COPY packaging/bootloaders/ /opt/fastfarm/bootloaders/
-COPY --from=discovery /vmlinuz /opt/fastfarm/discovery/vmlinuz
-COPY --from=discovery /initrd.img /opt/fastfarm/discovery/initrd.img
 
 # Supply-chain hygiene: verify the vendored iPXE binaries against the
 # checksums recorded in packaging/bootloaders/PROVENANCE.md.
 RUN cd /opt/fastfarm/bootloaders && sha256sum -c SHA256SUMS
+
+# Discovery OS kernel + initramfs from the Stage 3 inline frozen-recipe
+# build (host arch — the plain `docker build .` fallback for trees without
+# populated bundles/). With CI-built bundles present, entrypoint.sh prefers
+# the per-arch pairs from the bundles layer below.
+COPY --from=discovery /vmlinuz /opt/fastfarm/discovery/vmlinuz
+COPY --from=discovery /initrd.img /opt/fastfarm/discovery/initrd.img
+
+# Prebuilt dual-arch bundles (CI: packaging/build-{discovery,default}.sh):
+#   bundles/discovery/<arch>/{vmlinuz,initrd.img,.source-sha256}
+#   bundles/default/<arch>/{vmlinuz,initrd.img,rootfs.squashfs,.source-sha256}
+# entrypoint.sh stages the per-arch Discovery dirs; the Go builder seeds
+# default-<arch> from bundles/default/<arch> with zero buildah work. On
+# trees where the bundle scripts have not been run, bundles/ holds only
+# .keep: the entrypoint falls back to the Stage 3 flat build above and the
+# builder falls back to building the default starter image on first launch.
+COPY bundles/ /opt/fastfarm/bundles/
 
 # Default starter image source: consumed in place by the image builder
 # (builder.WithDefaultSource); the build context for `buildah bud` is this
 # directory, so it must stay self-contained (Containerfile + ready agent
 # embedded in it).
 COPY packaging/default-image/Containerfile /opt/fastfarm/default-image/Containerfile
+
+# Server binary + entrypoint LAST: they change on every Go/UI commit, so
+# every layer above stays cache-warm for code-only changes.
+COPY --from=server /fastfarm /opt/fastfarm/fastfarm
+COPY packaging/entrypoint.sh /opt/fastfarm/entrypoint.sh
+RUN chmod +x /opt/fastfarm/fastfarm /opt/fastfarm/entrypoint.sh
 
 # TFTP (PXE) and the HTTP API/UI.
 EXPOSE 69/udp

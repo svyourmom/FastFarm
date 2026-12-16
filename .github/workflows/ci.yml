@@ -28,11 +28,77 @@ jobs:
             echo "No go.mod yet; skipping Go tests"
           fi
 
-  container:
-    runs-on: ubuntu-latest
+  # Mixed-arch Track C: prebuild the per-arch Discovery OS and default
+  # starter image bundles on NATIVE runners (no QEMU), hash-cache them by
+  # recipe content, and publish them as workflow artifacts. The container
+  # job downloads both arches into bundles/ so `COPY bundles/` ships them
+  # inside the runtime image. Any commit that does not touch the recipes
+  # (discovery/**, packaging/default-image/**, the build scripts) hits the
+  # cache and skips the docker builds entirely.
+  bundles:
     needs: go-test
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v4
+
+      - name: Restore bundle cache
+        id: bundles-cache
+        uses: actions/cache@v4
+        with:
+          path: bundles
+          key: bundles-v1-${{ matrix.arch }}-${{ hashFiles('discovery/**', 'packaging/default-image/**', 'packaging/build-discovery.sh', 'packaging/build-default.sh') }}
+
+      - name: Build Discovery bundle (${{ matrix.arch }})
+        if: steps.bundles-cache.outputs.cache-hit != 'true'
+        run: sh packaging/build-discovery.sh ${{ matrix.arch }} bundles/discovery/${{ matrix.arch }}
+
+      - name: Build default-image bundle (${{ matrix.arch }})
+        if: steps.bundles-cache.outputs.cache-hit != 'true'
+        run: sh packaging/build-default.sh ${{ matrix.arch }} bundles/default/${{ matrix.arch }}
+
+      # Gate before upload: a cache hit restores exactly what a previous
+      # miss produced, but verify the five artifacts are present and
+      # non-empty anyway so a truncated cache can never reach the image.
+      - name: Verify bundle artifacts
+        run: |
+          set -eu
+          for f in \
+            bundles/discovery/${{ matrix.arch }}/vmlinuz \
+            bundles/discovery/${{ matrix.arch }}/initrd.img \
+            bundles/default/${{ matrix.arch }}/vmlinuz \
+            bundles/default/${{ matrix.arch }}/initrd.img \
+            bundles/default/${{ matrix.arch }}/rootfs.squashfs; do
+            test -s "$f" || { echo "missing or empty: $f" >&2; exit 1; }
+          done
+
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.arch }}
+          path: bundles
+          if-no-files-found: error
+
+  container:
+    runs-on: ubuntu-latest
+    needs: [go-test, bundles]
+    steps:
+      - uses: actions/checkout@v4
+
+      # Restore the dual-arch bundles built (or cache-restored) by the
+      # bundles job into the repo-relative paths the Dockerfile COPYs.
+      - name: Download dual-arch bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundles-*
+          path: .
 
       # Wave 3A tripwire: the root Dockerfile inlines the FROZEN Discovery
       # recipe from discovery/Dockerfile.discovery. Fail loudly on drift so
