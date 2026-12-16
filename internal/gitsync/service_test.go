@@ -343,3 +343,53 @@ func TestSyncCorruptManifestRecordsFailure(t *testing.T) {
 		t.Errorf("failed sync recorded LastCommit %q", stored.LastCommit)
 	}
 }
+
+func TestSyncSkipsForeignArchContainerfileBuilds(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	repo := newTestRepo(t)
+	// Native Containerfile (x86_64), foreign Containerfile (arm64), and foreign
+	// oci_ref (arm64) in the same mixed-arch repository.
+	repo.write("x86_64/alpine/image.yaml", "name: alpine-x86_64\narch: x86_64\nsource:\n  containerfile: ./Containerfile\n")
+	repo.write("x86_64/alpine/Containerfile", "FROM alpine:3.20\n")
+	repo.write("arm64/alpine/image.yaml", "name: alpine-arm64\narch: arm64\nsource:\n  containerfile: ./Containerfile\n")
+	repo.write("arm64/alpine/Containerfile", "FROM alpine:3.20\n")
+	repo.write("arm64/oci/image.yaml", "name: oci-arm64\narch: arm64\nsource:\n  oci_ref: ghcr.io/example/arm:1\n")
+	repo.commitAll("mixed-arch recipes")
+
+	gr := createGitRepoRow(t, st, repo.bare)
+	trigger := newRecordingTrigger(8)
+	svc := New(st,
+		WithWorkDir(t.TempDir()),
+		WithHostArch(core.ArchX86_64),
+		WithBuildTrigger(trigger.Run),
+	)
+
+	if err := svc.Sync(ctx, gr.ID); err != nil {
+		t.Fatalf("Sync: %v", err)
+	}
+	svc.Stop() // drain background build goroutine
+
+	// All 3 images are registered in SQLite.
+	for _, name := range []string{"alpine-x86_64", "alpine-arm64", "oci-arm64"} {
+		img, err := st.GetImageByName(ctx, name)
+		if err != nil {
+			t.Fatalf("GetImageByName(%s): %v", name, err)
+		}
+		if img.BuildStatus != core.BuildPending {
+			t.Errorf("%s status = %q, want pending", name, img.BuildStatus)
+		}
+	}
+
+	// Only the native Containerfile and the foreign oci_ref were dispatched;
+	// the foreign Containerfile was skipped cleanly.
+	built := trigger.names()
+	if len(built) != 2 {
+		t.Fatalf("dispatched builds = %v, want [oci-arm64, alpine-x86_64] (2 builds)", built)
+	}
+	for _, name := range built {
+		if name == "alpine-arm64" {
+			t.Errorf("foreign-arch Containerfile alpine-arm64 was unexpectedly dispatched for build")
+		}
+	}
+}

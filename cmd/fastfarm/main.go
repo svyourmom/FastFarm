@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -159,6 +160,7 @@ func run() error {
 		gitsync.WithEventBus(bus),
 		gitsync.WithBuilder(imgBuilder),
 		gitsync.WithWorkDir(cfg.GitWorkDir),
+		gitsync.WithHostArch(runtimeHostArch()),
 	)
 
 	opts := []api.Option{
@@ -394,6 +396,19 @@ func migrateLegacyDefaultImage(ctx context.Context, st core.Store, preExisted ma
 	}
 	log.Printf("fastfarm: migrated legacy default image %q to %q", builder.DefaultImageID, targetID)
 	return nil
+}
+
+// runtimeHostArch returns the normalized FastFarm node architecture string
+// for this host ("x86_64" on amd64, "arm64" on arm64).
+func runtimeHostArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return core.ArchX86_64
+	case "arm64":
+		return core.ArchARM64
+	default:
+		return runtime.GOARCH
+	}
 }
 
 // writeAutoexecScript renders the autoexec.ipxe boot-chain script

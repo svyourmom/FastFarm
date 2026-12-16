@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
@@ -82,6 +83,23 @@ func WithReconcileInterval(d time.Duration) Option {
 // (default time.Now).
 func WithNow(fn func() time.Time) Option { return func(s *Service) { s.now = fn } }
 
+// WithHostArch configures the FastFarm host's normalized architecture
+// ("x86_64" or "arm64"). When set, Sync still upserts every image.yaml in a
+// mixed-arch Git repo (so operators see all recipes in the Images UI), but
+// skips auto-building Containerfile recipes whose arch differs from the host
+// (leaving them pending with a clear log/event note instead of failing them
+// via cross-arch buildah). OCI-ref images of any arch are always built.
+// Empty disables the guard (default, preserving test fixtures across hosts).
+func WithHostArch(arch string) Option {
+	return func(s *Service) {
+		if norm, ok := core.NormalizeArch(arch); ok {
+			s.hostArch = norm
+		} else {
+			s.hostArch = ""
+		}
+	}
+}
+
 // Service synchronizes declarative Git image repositories into core.Store
 // and queues builds for changed definitions. It is the Track 2B engine:
 //
@@ -104,6 +122,7 @@ type Service struct {
 	trigger BuildTrigger
 
 	workDir           string
+	hostArch          string
 	pollInterval      func(core.GitRepo) time.Duration
 	reconcileInterval time.Duration
 	now               func() time.Time
@@ -195,8 +214,10 @@ func (s *Service) Sync(ctx context.Context, repoID string) error {
 			s.recordFailure(ctx, repo, err)
 			return err
 		}
-		s.publishQueued(repo, sha, synced)
-		s.dispatchBuilds(synced)
+		buildable, skipped := s.partitionBuildable(synced)
+		s.publishSkippedForeign(skipped)
+		s.publishQueued(repo, sha, buildable)
+		s.dispatchBuilds(buildable)
 	}
 
 	now := s.now()
@@ -508,6 +529,46 @@ func (s *Service) markPending(ctx context.Context, imgs []core.Image) error {
 		}
 	}
 	return nil
+}
+
+// isForeignContainerfile reports whether img is a Containerfile-based recipe
+// targeting an architecture other than s.hostArch. OCI-ref images pull and
+// pack cross-arch natively via skopeo, so they always return false.
+func (s *Service) isForeignContainerfile(img core.Image) bool {
+	if s.hostArch == "" || img.ContainerfilePath == "" || img.OCIRef != "" {
+		return false
+	}
+	arch, ok := core.NormalizeArch(img.Arch)
+	return ok && arch != s.hostArch
+}
+
+// partitionBuildable splits synced images into those eligible for automatic
+// building on this host and foreign-arch Containerfile recipes to skip.
+func (s *Service) partitionBuildable(imgs []core.Image) (buildable, skipped []core.Image) {
+	for _, img := range imgs {
+		if s.isForeignContainerfile(img) {
+			skipped = append(skipped, img)
+		} else {
+			buildable = append(buildable, img)
+		}
+	}
+	return buildable, skipped
+}
+
+// publishSkippedForeign logs and emits an informational EventBuild for each
+// foreign-arch Containerfile skipped by the host-arch guard.
+func (s *Service) publishSkippedForeign(imgs []core.Image) {
+	for _, img := range imgs {
+		log.Printf("gitsync: skipping auto-build of %s (arch=%s Containerfile on %s host; use oci_ref for cross-arch or build on a matching host)",
+			img.Name, img.Arch, s.hostArch)
+		s.publish(core.Event{
+			ID:      newEventID(),
+			Type:    core.EventBuild,
+			Time:    s.now(),
+			Image:   img.Name,
+			Message: fmt.Sprintf("skipped auto-build for %s (%s Containerfile on %s host)", img.Name, img.Arch, s.hostArch),
+		})
+	}
 }
 
 // publishQueued emits one EventBuild per image announcing the queued build.
