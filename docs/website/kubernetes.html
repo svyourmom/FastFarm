@@ -46,7 +46,7 @@
 <h2>Prerequisites</h2>
 <ul>
   <li><strong>x86_64 nodes</strong> (the k3s image ships x86_64-only for now).</li>
-  <li><strong>The <code>k8s</code> image built and enabled.</strong> The recipe lives at <code>examples/images/k8s/</code> in the repository (<code>image.yaml</code> + <code>Containerfile</code>). Register it via the Images page (inline Containerfile) or connect a synced Git repo containing it.</li>
+  <li><strong>The <code>k8s</code> image built and enabled.</strong> Author the recipe (<code>image.yaml</code> + <code>Containerfile</code> per the <a href="custom-images.html">custom images guide</a>, baking in <code>discovery/k8s-agent.sh</code>) in a Git repo or paste the Containerfile inline via the Images page.</li>
   <li><strong>Optional:</strong> a manual <span class="tag">#k8s</span> tag on candidate nodes. Not required to assign nodes, but it powers the Clustering page's bulk "Add all #k8s nodes" action and matches the image's required-tag convention.</li>
 </ul>
 
@@ -149,7 +149,7 @@ ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec
   <li><strong>Airgapped LAN:</strong> host the binary at the same <code>&lt;mirror&gt;/&lt;version&gt;/k3s</code> path on an internal mirror and override the base at build time — the SHA-256 check still applies:</li>
 </ul>
 <pre><code>buildah bud --build-arg FF_K3S_MIRROR=https://mirror.internal/k3s \
-  -t fastfarm-k8s examples/images/k8s/</code></pre>
+  -t fastfarm-k8s &lt;recipe-dir&gt;/</code></pre>
 <ul>
   <li><strong>Version bump:</strong> fetch the new release's amd64 SHA-256 from the <a href="https://github.com/k3s-io/k3s/releases">k3s releases page</a>, then update <strong>both</strong> <code>FF_K3S_VERSION</code> (note the <code>%2B</code> encoding for <code>+</code>) and <code>FF_K3S_SHA256</code> in the same commit. A mismatched pair fails the build loudly — by design.</li>
 </ul>

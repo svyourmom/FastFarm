@@ -82,7 +82,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 </ul>
 
 <h2>What your image must do (the four contracts)</h2>
-<p>A custom image conforms to FastFarm when it fulfills these. Working reference implementations: the built-in default image recipe (<code>packaging/default-image/</code> in the repo), <code>examples/images/alpine-compute/</code>, <code>examples/images/k8s/</code>, and the live-verified recipes in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a>.</p>
+<p>A custom image conforms to FastFarm when it fulfills these. Working reference implementations: the built-in default image recipe (<code>packaging/default-image/</code> in the repo) and the live-verified recipes in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a>.</p>
 
 <h3>1. Netboot initramfs</h3>
 <p>The ramdisk in <code>/boot/</code> must:</p>
@@ -183,9 +183,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 
 <h2>Existing recipes to learn from</h2>
 <ul>
-  <li><code>examples/images/alpine-compute/</code> — in-repo Alpine compute recipe.</li>
-  <li><code>examples/images/k8s/</code> — the Kubernetes node recipe (see the <a href="kubernetes.html">Kubernetes guide</a>).</li>
-  <li><code>examples/images/gpu-cuda/</code> — example GPU recipe shape.</li>
+  <li><code>packaging/default-image/</code> — the built-in Alpine 3.20 starter image recipe in the main repo.</li>
   <li><a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> — ready-to-connect Git repo with live-verified recipes: <code>alpine-compute</code>, <strong>Ubuntu 24.04 LTS with real systemd</strong>, and a direct-framebuffer <code>doom</code> image.</li>
 </ul>
 
