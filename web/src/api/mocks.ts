@@ -6,6 +6,8 @@
  *   - all 5 MVP node statuses (discovering/booting/online/offline/disabled),
  *   - all 4 build statuses (pending/building/ready/failed),
  *   - a PXE UDP/69 port-conflict case (URL: ?ff_mock=conflict),
+ *   - 2 seeded clusters (ready + provisioning) exercising the Clustering
+ *     page end-to-end (docs/PLANS/kubernetes-clustering.md Slice A),
  *   - selection-preview rows with Changed true AND false (plus every Reason
  *     string from the contract: Pinned / Score / Fallback default / No eligible image),
  *   - 210 seeded feed events (> the 200-event ring, exercising replay capping)
@@ -18,6 +20,12 @@
  */
 
 import type {
+  ClusterDTO,
+  ClusterListResponse,
+  ClusterNodeDTO,
+  ClusterNodeRequest,
+  ClusterNodesResponse,
+  CreateClusterRequest,
   CreateGitRepoRequest,
   CreateImageRequest,
   EventDTO,
@@ -35,6 +43,7 @@ import type {
   PreviewRowDTO,
   SelectionPreviewDTO,
   SettingsDTO,
+  UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
 } from './types';
@@ -202,7 +211,7 @@ const hwNode07: HardwareReport = {
 };
 
 // ---------------------------------------------------------------------------
-// Fixtures — nodes (all 5 MVP statuses; 7 nodes total)
+// Fixtures — nodes (all 5 MVP statuses; 8 nodes total)
 // ---------------------------------------------------------------------------
 
 function mkNode(n: Partial<NodeDTO> & Pick<NodeDTO, 'id' | 'mac' | 'status' | 'arch'>): NodeDTO {
@@ -226,11 +235,17 @@ const seedNodes: NodeDTO[] = [
     system_uuid: hwNode01.system_uuid,
     manufacturer: 'Supermicro',
     product_name: 'SYS-421GE-TNHR',
-    tags: ['#x86_64', '#nvidia', '#nvme'],
+    tags: ['#x86_64', '#nvidia', '#nvme', '#k8s'],
     auto_tags: ['#x86_64', '#nvidia', '#nvme'],
-    manual_tags: [],
-    last_booted_image_id: 'img-gpu-ubuntu24',
-    last_booted_image_name: 'gpu-ubuntu24',
+    manual_tags: ['#k8s'],
+    pinned_image_id: 'img-k8s',
+    pinned_image_name: 'k8s',
+    last_booted_image_id: 'img-k8s',
+    last_booted_image_name: 'k8s',
+    cluster_id: 'cluster-alpha',
+    cluster_role: 'control-plane',
+    k8s_node: 'node-01',
+    k8s_ready: true,
     last_seen_at: ago(5_000),
     hardware: hwNode01,
   }),
@@ -243,11 +258,15 @@ const seedNodes: NodeDTO[] = [
     system_uuid: hwNode02.system_uuid,
     manufacturer: 'Gigabyte',
     product_name: 'MZ73-HB0',
-    tags: ['#x86_64', '#nvidia'],
+    tags: ['#x86_64', '#nvidia', '#k8s'],
     auto_tags: ['#x86_64', '#nvidia'],
-    manual_tags: [],
+    manual_tags: ['#k8s'],
+    pinned_image_id: 'img-k8s',
+    pinned_image_name: 'k8s',
     last_booted_image_id: 'img-default',
     last_booted_image_name: 'default',
+    cluster_id: 'cluster-beta',
+    cluster_role: 'control-plane',
     last_seen_at: ago(12_000),
     hardware: hwNode02,
   }),
@@ -270,11 +289,15 @@ const seedNodes: NodeDTO[] = [
     system_uuid: hwNode04.system_uuid,
     manufacturer: 'Dell Inc.',
     product_name: 'PowerEdge R650',
-    tags: ['#x86_64'],
+    tags: ['#x86_64', '#k8s'],
     auto_tags: ['#x86_64'],
-    manual_tags: [],
+    manual_tags: ['#k8s'],
+    pinned_image_id: 'img-k8s',
+    pinned_image_name: 'k8s',
     last_booted_image_id: 'img-default',
     last_booted_image_name: 'default',
+    cluster_id: 'cluster-beta',
+    cluster_role: 'worker',
     last_seen_at: ago(14 * MIN),
     hardware: hwNode04,
   }),
@@ -305,13 +328,16 @@ const seedNodes: NodeDTO[] = [
     system_uuid: hwNode06.system_uuid,
     manufacturer: 'ASRock Rack',
     product_name: 'ROMED8-2T',
-    tags: ['#x86_64', '#amd', '#infiniband'],
+    tags: ['#x86_64', '#amd', '#infiniband', '#k8s'],
     auto_tags: ['#x86_64', '#amd', '#infiniband'],
-    manual_tags: [],
-    pinned_image_id: 'img-gpu-ubuntu24',
-    pinned_image_name: 'gpu-ubuntu24',
+    manual_tags: ['#k8s'],
+    pinned_image_id: 'img-k8s',
+    pinned_image_name: 'k8s',
     last_booted_image_id: 'img-default',
     last_booted_image_name: 'default',
+    cluster_id: 'cluster-alpha',
+    cluster_role: 'worker',
+    k8s_node: 'compute-06',
     last_seen_at: ago(12_000),
     hardware: hwNode06,
   }),
@@ -329,6 +355,24 @@ const seedNodes: NodeDTO[] = [
     manual_tags: [],
     last_seen_at: ago(3 * HOUR),
     hardware: hwNode07,
+  }),
+  // Unassigned #k8s node: the Clustering page's bulk "add all #k8s nodes"
+  // has something to work with out of the box.
+  mkNode({
+    id: 'node-08',
+    mac: 'aa:bb:cc:dd:ee:08',
+    hostname: 'worker-08',
+    status: 'online',
+    arch: 'x86_64',
+    ip_address: '192.168.1.48',
+    manufacturer: 'Supermicro',
+    product_name: 'SYS-E300-9D',
+    tags: ['#x86_64', '#k8s'],
+    auto_tags: ['#x86_64'],
+    manual_tags: ['#k8s'],
+    last_booted_image_id: 'img-default',
+    last_booted_image_name: 'default',
+    last_seen_at: ago(8_000),
   }),
 ];
 
@@ -367,6 +411,22 @@ const seedImages: ImageDTO[] = [
     is_diagnostics: false,
     enabled: true,
     updated_at: ago(4 * HOUR),
+  },
+  {
+    // The k3s cluster image (docs/PLANS/kubernetes-clustering.md, Track C):
+    // #k8s is a required tag, priority below the compute defaults.
+    id: 'img-k8s',
+    name: 'k8s',
+    arch: 'x86_64',
+    source: 'ui',
+    containerfile_path: 'examples/images/k8s/Containerfile',
+    build_status: 'ready',
+    tags: [{ tag: '#k8s', required: true }],
+    priority: 5,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(6 * HOUR),
   },
   {
     id: 'img-cpu-compute',
@@ -438,7 +498,7 @@ const seedBuildLogs = new Map<string, string>([
 ]);
 
 // ---------------------------------------------------------------------------
-// Fixtures — git repos, settings, PXE health
+// Fixtures — git repos, settings, PXE health, clusters
 // ---------------------------------------------------------------------------
 
 const seedRepos: GitRepo[] = [
@@ -457,6 +517,66 @@ const seedSettings: SettingsDTO = {
   // "" = unset → HealthBar shows the "+ Set Default SSH Key" popover CTA.
   ssh_pubkey: '',
 };
+
+// Seeded kubeconfig blobs: only clusters whose control-plane has uploaded one
+// have an entry (the UI download button stays disabled until then, mirroring
+// the server's 409). cluster-alpha's CP is up, so it has one.
+const mockKubeconfigs = new Map<string, string>([
+  [
+    'cluster-alpha',
+    [
+      'apiVersion: v1',
+      'kind: Config',
+      'clusters:',
+      '- cluster:',
+      '    server: https://192.168.1.41:6443',
+      '  name: alpha',
+      'contexts:',
+      '- context:',
+      '    cluster: alpha',
+      '    user: admin',
+      '  name: admin@alpha',
+      'current-context: admin@alpha',
+      'users:',
+      '- name: admin',
+      '  user:',
+      '    token: mock-token-not-real',
+      '',
+    ].join('\n'),
+  ],
+]);
+
+// Two seeded clusters exercise the computed statuses (D6): alpha is ready
+// (CP + worker both online, kubeconfig uploaded), beta is provisioning (its
+// CP is still booting). "forming" is reachable through the mock mutations.
+const seedClusters: ClusterDTO[] = [
+  {
+    id: 'cluster-alpha',
+    name: 'alpha',
+    status: 'ready', // recomputed on every read; seeded value matches members
+    image_id: 'img-k8s',
+    image_name: 'k8s',
+    token_prefix: '7f2a',
+    node_count: 2,
+    cp_online: true,
+    worker_ready: 1,
+    has_kubeconfig: true,
+    created_at: ago(2 * DAY),
+  },
+  {
+    id: 'cluster-beta',
+    name: 'beta',
+    status: 'provisioning',
+    image_id: 'img-k8s',
+    image_name: 'k8s',
+    token_prefix: '9c1e',
+    node_count: 2,
+    cp_online: false,
+    worker_ready: 0,
+    has_kubeconfig: false,
+    created_at: ago(6 * HOUR),
+  },
+];
 
 function mkHealth(): PXEHealth {
   const h: PXEHealth = {
@@ -778,6 +898,7 @@ const state = {
   nodes: seedNodes,
   images: seedImages,
   repos: seedRepos,
+  clusters: seedClusters,
   health: mkHealth(),
   settings: seedSettings,
 };
@@ -795,6 +916,30 @@ function findImageOrThrow(id: string): ImageDTO {
   const img = state.images.find((i) => i.id === id);
   if (!img) throw new Error(`image ${id} not found`);
   return img;
+}
+
+function findClusterOrThrow(id: string): ClusterDTO {
+  const c = state.clusters.find((x) => x.id === id);
+  if (!c) throw new Error(`cluster ${id} not found`);
+  return c;
+}
+
+/**
+ * Recompute a cluster's derived liveness from member node state — mirrors
+ * store.ClusterLiveness (D6): provisioning when there are no members or the
+ * control-plane is not online; ready when the CP is online and every worker
+ * is (vacuously true with no workers); forming otherwise.
+ */
+function refreshCluster(c: ClusterDTO) {
+  const members = state.nodes.filter((n) => n.cluster_id === c.id);
+  const workers = members.filter((n) => n.cluster_role === 'worker');
+  c.node_count = members.length;
+  c.cp_online = members.some((n) => n.cluster_role === 'control-plane' && n.status === 'online');
+  c.worker_ready = workers.filter((n) => n.status === 'online').length;
+  c.has_kubeconfig = mockKubeconfigs.has(c.id);
+  if (c.node_count === 0 || !c.cp_online) c.status = 'provisioning';
+  else if (workers.length === c.worker_ready) c.status = 'ready';
+  else c.status = 'forming';
 }
 
 function scheduleBuild(img: ImageDTO) {
@@ -1119,6 +1264,146 @@ export const mockApi = {
       mkEvent({ type: 'build', time: nowISO(), message: `Git sync complete — ${state.repos.length} repos checked` }),
     );
     return clone({ repos: state.repos });
+  },
+
+  // --- Clusters -------------------------------------------------------------
+
+  async listClusters(): Promise<ClusterListResponse> {
+    await delay(60);
+    for (const c of state.clusters) refreshCluster(c);
+    return clone({ clusters: state.clusters });
+  },
+
+  async createCluster(req: CreateClusterRequest): Promise<ClusterDTO> {
+    await delay();
+    const name = req.name.trim();
+    if (!name) throw new Error('name is required');
+    if (state.clusters.some((c) => c.name === name)) throw new Error(`cluster "${name}" already exists`);
+    const img = findImageOrThrow(req.image_id);
+    const c: ClusterDTO = {
+      id: nextId('cluster'),
+      name,
+      status: 'provisioning',
+      image_id: img.id,
+      image_name: img.name,
+      token_prefix: Math.random().toString(36).slice(2, 6),
+      node_count: 0,
+      cp_online: false,
+      worker_ready: 0,
+      has_kubeconfig: false,
+      created_at: nowISO(),
+    };
+    state.clusters.push(c);
+    return clone(c);
+  },
+
+  async getCluster(id: string): Promise<ClusterDTO> {
+    await delay(60);
+    const c = findClusterOrThrow(id);
+    refreshCluster(c);
+    return clone(c);
+  },
+
+  async updateCluster(id: string, patch: UpdateClusterRequest): Promise<ClusterDTO> {
+    await delay();
+    const c = findClusterOrThrow(id);
+    if (patch.name !== undefined) {
+      const name = patch.name.trim();
+      if (!name) throw new Error('name is required');
+      if (state.clusters.some((o) => o.id !== id && o.name === name)) {
+        throw new Error(`cluster "${name}" already exists`);
+      }
+      c.name = name;
+    }
+    if (patch.image_id !== undefined && patch.image_id !== '') {
+      const img = findImageOrThrow(patch.image_id);
+      c.image_id = img.id;
+      c.image_name = img.name;
+    }
+    if (patch.rotate_token) c.token_prefix = Math.random().toString(36).slice(2, 6);
+    refreshCluster(c);
+    return clone(c);
+  },
+
+  async deleteCluster(id: string): Promise<void> {
+    await delay();
+    const c = findClusterOrThrow(id);
+    // Store parity: members return to unassigned and their pin is dropped
+    // only when it points at this cluster's image.
+    for (const n of state.nodes) {
+      if (n.cluster_id !== id) continue;
+      n.cluster_id = undefined;
+      n.cluster_role = undefined;
+      n.k8s_node = undefined;
+      n.k8s_ready = undefined;
+      if (c.image_id && n.pinned_image_id === c.image_id) {
+        n.pinned_image_id = undefined;
+        n.pinned_image_name = undefined;
+      }
+    }
+    state.clusters = state.clusters.filter((x) => x.id !== id);
+    mockKubeconfigs.delete(id);
+  },
+
+  async listClusterNodes(id: string): Promise<ClusterNodesResponse> {
+    await delay(60);
+    findClusterOrThrow(id);
+    const nodes: ClusterNodeDTO[] = [];
+    for (const n of state.nodes) {
+      if (n.cluster_id === id && n.cluster_role) {
+        nodes.push({ mac: n.mac, role: n.cluster_role, node: clone(n) });
+      }
+    }
+    return clone({ nodes });
+  },
+
+  async assignClusterNode(id: string, req: ClusterNodeRequest): Promise<ClusterNodeDTO> {
+    await delay();
+    const c = findClusterOrThrow(id);
+    if (req.role !== 'control-plane' && req.role !== 'worker') {
+      throw new Error(`invalid role "${req.role}"`);
+    }
+    const mac = req.mac.trim().toLowerCase();
+    const node = state.nodes.find((n) => n.mac.toLowerCase() === mac);
+    if (!node) throw new Error(`node with MAC ${req.mac} not found`);
+    // Single control-plane per cluster (D4); re-assigning the current CP is
+    // a no-op refresh.
+    if (req.role === 'control-plane') {
+      const cp = state.nodes.find((n) => n.cluster_id === id && n.cluster_role === 'control-plane');
+      if (cp && cp.id !== node.id) throw new Error('cluster already has a control-plane');
+    }
+    node.cluster_id = id;
+    node.cluster_role = req.role;
+    // Assignment pins the node to the cluster's image (store parity) unless
+    // the cluster has no image.
+    if (c.image_id) {
+      node.pinned_image_id = c.image_id;
+      node.pinned_image_name = c.image_name;
+    }
+    refreshCluster(c);
+    return { mac: node.mac, role: req.role, node: clone(node) };
+  },
+
+  async unassignClusterNode(id: string, mac: string): Promise<void> {
+    await delay();
+    const c = findClusterOrThrow(id);
+    const node = state.nodes.find(
+      (n) => n.cluster_id === id && n.mac.toLowerCase() === mac.trim().toLowerCase(),
+    );
+    if (!node) throw new Error(`node ${mac} is not a member of cluster ${id}`);
+    node.cluster_id = undefined;
+    node.cluster_role = undefined;
+    node.k8s_node = undefined;
+    node.k8s_ready = undefined;
+    refreshCluster(c);
+  },
+
+  async downloadKubeconfig(id: string): Promise<Blob> {
+    await delay();
+    findClusterOrThrow(id);
+    const yaml = mockKubeconfigs.get(id);
+    if (!yaml) throw new Error('kubeconfig has not been uploaded yet');
+    return new Blob([yaml], { type: 'text/yaml' });
   },
 
   // --- PXE health -------------------------------------------------------------

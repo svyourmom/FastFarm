@@ -34,12 +34,13 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-15 (kubernetes-clustering Slice A, Track B):
-	// server +11 for the cluster routes (9 UI + 2 node-facing). The 9 UI
-	// cluster routes are not yet in client.ts — Track D wires them; see
-	// uiPendingClientWiring below.
-	if len(clientRoutes) != 19 {
-		t.Fatalf("parsed %d client request() routes, want 19 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-16 (kubernetes-clustering Slice A, Track D):
+	// client +9 — the cluster UI routes wired in Track D (list/create/get/
+	// update/delete cluster, members list/assign/unassign, kubeconfig
+	// download). Server unchanged at 37 (9 UI + 2 node-facing cluster routes
+	// landed in Track B).
+	if len(clientRoutes) != 28 {
+		t.Fatalf("parsed %d client request() routes, want 28 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
@@ -76,25 +77,12 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 		"GET /assets/{}/{}":                   true,
 		"GET /{}":                             true, // SPA fallback
 	}
-	// uiPendingClientWiring: bounded allowance for the 9 cluster UI routes
-	// added in clustering Slice A (Track B) whose client.ts wiring lands in
-	// Track D — client.ts is Track D-owned and cannot be touched here. When
-	// Track D wires them, DELETE this allowance and bump the client count
-	// above (the audit's own failure messages say "re-audit").
-	uiPendingClientWiring := map[string]bool{
-		"GET /api/v1/clusters":                true,
-		"POST /api/v1/clusters":               true,
-		"GET /api/v1/clusters/{}":             true,
-		"PATCH /api/v1/clusters/{}":           true,
-		"DELETE /api/v1/clusters/{}":          true,
-		"GET /api/v1/clusters/{}/nodes":       true,
-		"POST /api/v1/clusters/{}/nodes":      true,
-		"DELETE /api/v1/clusters/{}/nodes/{}": true,
-		"GET /api/v1/clusters/{}/kubeconfig":  true,
-	}
+	// Track D (clustering Slice A) wired the 9 cluster UI routes in client.ts,
+	// so the old uiPendingClientWiring allowance is gone — every server route
+	// must now be covered directly, be node-facing, or be a URL-builder prefix.
 	for _, r := range serverRoutes {
 		key := r.method + " " + normalizeServerPath(r.path)
-		if covered[key] || nodeFacing[key] || uiPendingClientWiring[key] {
+		if covered[key] || nodeFacing[key] {
 			continue
 		}
 		if prefixCovered(r.path) {

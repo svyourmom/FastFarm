@@ -19,7 +19,6 @@ interface NavItem {
   label: string;
   icon: typeof IconServer;
   end?: boolean;
-  wip?: boolean;
 }
 
 const NAV: NavItem[] = [
@@ -27,7 +26,7 @@ const NAV: NavItem[] = [
   { to: '/images', label: 'Images', icon: IconLayers },
   { to: '/inventory', label: 'Inventory', icon: IconCpu },
   { to: '/pxe', label: 'PXE Boot', icon: IconNetwork },
-  { to: '/clustering', label: 'Clustering', icon: IconGit, wip: true },
+  { to: '/clustering', label: 'Clustering', icon: IconGit },
   { to: '/logs', label: 'Logs', icon: IconTerminal },
 ];
 
@@ -38,7 +37,7 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
 
   return (
     <nav className="flex flex-1 flex-col gap-1 p-3">
-      {NAV.map(({ to, label, icon: Icon, end, wip }) => (
+      {NAV.map(({ to, label, icon: Icon, end }) => (
         <NavLink
           key={to}
           to={to}
@@ -54,11 +53,6 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
         >
           <Icon className="shrink-0" />
           <span className="flex-1">{label}</span>
-          {wip && (
-            <span className="rounded bg-slate-800 px-1.5 py-0.5 text-[9px] font-semibold tracking-wide text-slate-500 uppercase">
-              WIP
-            </span>
-          )}
           {to === '/' && nodes.length > 0 && (
             <span className="rounded-full bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
               {online}/{nodes.length}

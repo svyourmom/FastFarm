@@ -14,6 +14,16 @@ import { IconChevronRight, IconNetwork, IconServer } from '../components/Icons';
 import { NodeStatusBadge } from '../components/StatusBadge';
 import { TagList } from '../components/TagPill';
 
+/** Violet cluster pill (Slice A): shown on nodes that belong to a cluster. */
+function ClusterBadge({ clusterId, role }: { clusterId: string; role?: string }) {
+  return (
+    <span className="inline-block rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-violet-300">
+      {clusterId}
+      {role === 'control-plane' ? ' · CP' : role === 'worker' ? ' · worker' : ''}
+    </span>
+  );
+}
+
 function Stat({ label, value, sub, tone }: { label: string; value: string; sub?: string; tone?: string }) {
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
@@ -126,6 +136,11 @@ export function DashboardPage() {
                     <td className="px-4 py-2.5">
                       <div className="font-medium text-slate-200">{n.hostname ?? n.id}</div>
                       <div className="font-mono text-[10px] text-slate-500">{n.mac}</div>
+                      {n.cluster_id && (
+                        <div className="mt-0.5">
+                          <ClusterBadge clusterId={n.cluster_id} role={n.cluster_role} />
+                        </div>
+                      )}
                     </td>
                     <td className="px-4 py-2.5">
                       <NodeStatusBadge status={n.status} />
@@ -163,6 +178,11 @@ export function DashboardPage() {
                     <div className="mt-1 font-mono text-[10px] text-slate-500">
                       {n.mac} {n.ip_address ? `· ${n.ip_address}` : ''}
                     </div>
+                    {n.cluster_id && (
+                      <div className="mt-1">
+                        <ClusterBadge clusterId={n.cluster_id} role={n.cluster_role} />
+                      </div>
+                    )}
                     <div className="mt-2">
                       <TagList tags={n.tags} manualTags={n.manual_tags} max={4} />
                     </div>

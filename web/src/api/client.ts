@@ -10,6 +10,12 @@
 
 import { mockApi } from './mocks';
 import type {
+  ClusterDTO,
+  ClusterListResponse,
+  ClusterNodeDTO,
+  ClusterNodeRequest,
+  ClusterNodesResponse,
+  CreateClusterRequest,
   CreateGitRepoRequest,
   CreateImageRequest,
   ErrorResponse,
@@ -24,6 +30,7 @@ import type {
   PXEHealth,
   SelectionPreviewDTO,
   SettingsDTO,
+  UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
 } from './types';
@@ -43,7 +50,12 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+/**
+ * raw=true returns the body as a Blob instead of JSON — the kubeconfig
+ * download is served as text/yaml with a Content-Disposition header, not a
+ * JSON envelope (errors still come back as the standard ErrorResponse).
+ */
+async function request<T>(path: string, init?: RequestInit, raw = false): Promise<T> {
   const res = await fetch(`${API_BASE}${path}`, {
     ...init,
     headers: { 'Content-Type': 'application/json', ...(init?.headers ?? {}) },
@@ -59,6 +71,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new ApiError(res.status, msg);
   }
   if (res.status === 204) return undefined as T;
+  if (raw) return (await res.blob()) as T;
   return (await res.json()) as T;
 }
 
@@ -148,6 +161,65 @@ export async function deleteGitRepo(id: string): Promise<void> {
 /** POST /api/v1/git/sync — response shape assumed to be GitRepoListResponse. */
 export async function syncGitRepos(): Promise<GitRepoListResponse> {
   return USE_MOCKS ? mockApi.syncGitRepos() : request<GitRepoListResponse>('/git/sync', jsonPost());
+}
+
+// --- Clusters (docs/PLANS/kubernetes-clustering.md Slice A) ---------------------
+
+/** GET /api/v1/clusters — every cluster with its computed status (D6). */
+export async function listClusters(): Promise<ClusterListResponse> {
+  return USE_MOCKS ? mockApi.listClusters() : request<ClusterListResponse>('/clusters');
+}
+
+/** POST /api/v1/clusters (201) — the join token is generated server-side (D3). */
+export async function createCluster(req: CreateClusterRequest): Promise<ClusterDTO> {
+  return USE_MOCKS ? mockApi.createCluster(req) : request<ClusterDTO>('/clusters', jsonPost(req));
+}
+
+/** GET /api/v1/clusters/{id} */
+export async function getCluster(id: string): Promise<ClusterDTO> {
+  return USE_MOCKS ? mockApi.getCluster(id) : request<ClusterDTO>(`/clusters/${encodeURIComponent(id)}`);
+}
+
+/** PATCH /api/v1/clusters/{id} — rename, re-point the image, or rotate the join token. */
+export async function updateCluster(id: string, req: UpdateClusterRequest): Promise<ClusterDTO> {
+  return USE_MOCKS
+    ? mockApi.updateCluster(id, req)
+    : request<ClusterDTO>(`/clusters/${encodeURIComponent(id)}`, jsonPatch(req));
+}
+
+/** DELETE /api/v1/clusters/{id} (204) — members return to unassigned. */
+export async function deleteCluster(id: string): Promise<void> {
+  if (USE_MOCKS) return mockApi.deleteCluster(id);
+  await request<void>(`/clusters/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+/** GET /api/v1/clusters/{id}/nodes — membership rows (MAC + role + node summary). */
+export async function listClusterNodes(id: string): Promise<ClusterNodesResponse> {
+  return USE_MOCKS
+    ? mockApi.listClusterNodes(id)
+    : request<ClusterNodesResponse>(`/clusters/${encodeURIComponent(id)}/nodes`);
+}
+
+/** POST /api/v1/clusters/{id}/nodes — assign a node by MAC (D4); 409 on a second control-plane. */
+export async function assignClusterNode(id: string, req: ClusterNodeRequest): Promise<ClusterNodeDTO> {
+  return USE_MOCKS
+    ? mockApi.assignClusterNode(id, req)
+    : request<ClusterNodeDTO>(`/clusters/${encodeURIComponent(id)}/nodes`, jsonPost(req));
+}
+
+/** DELETE /api/v1/clusters/{id}/nodes/{mac} — unassign (204). */
+export async function unassignClusterNode(id: string, mac: string): Promise<void> {
+  if (USE_MOCKS) return mockApi.unassignClusterNode(id, mac);
+  await request<void>(`/clusters/${encodeURIComponent(id)}/nodes/${encodeURIComponent(mac)}`, { method: 'DELETE' });
+}
+
+/**
+ * GET /api/v1/clusters/{id}/kubeconfig — raw YAML download (Content-Disposition
+ * attachment); 409 until the control-plane node has uploaded it once k3s is up.
+ */
+export async function downloadKubeconfig(id: string): Promise<Blob> {
+  if (USE_MOCKS) return mockApi.downloadKubeconfig(id);
+  return request<Blob>(`/clusters/${encodeURIComponent(id)}/kubeconfig`, undefined, true);
 }
 
 // --- PXE health + settings ------------------------------------------------------
