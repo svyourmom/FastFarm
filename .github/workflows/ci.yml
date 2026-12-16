@@ -53,8 +53,18 @@ jobs:
         id: bundles-cache
         uses: actions/cache@v4
         with:
-          path: bundles
+          path: |
+            bundles/discovery/${{ matrix.arch }}
+            bundles/default/${{ matrix.arch }}
           key: bundles-v1-${{ matrix.arch }}-${{ hashFiles('discovery/**', 'packaging/default-image/**', 'packaging/build-discovery.sh', 'packaging/build-default.sh') }}
+
+      - name: Ensure squashfs-tools installed
+        if: steps.bundles-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v mksquashfs >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends squashfs-tools
+          fi
 
       - name: Build Discovery bundle (${{ matrix.arch }})
         if: steps.bundles-cache.outputs.cache-hit != 'true'
@@ -62,7 +72,9 @@ jobs:
 
       - name: Build default-image bundle (${{ matrix.arch }})
         if: steps.bundles-cache.outputs.cache-hit != 'true'
-        run: sh packaging/build-default.sh ${{ matrix.arch }} bundles/default/${{ matrix.arch }}
+        run: |
+          sudo sh packaging/build-default.sh ${{ matrix.arch }} bundles/default/${{ matrix.arch }}
+          sudo chown -R "$(id -u):$(id -g)" bundles/default/${{ matrix.arch }}
 
       # Gate before upload: a cache hit restores exactly what a previous
       # miss produced, but verify the five artifacts are present and
@@ -83,7 +95,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: bundles-${{ matrix.arch }}
-          path: bundles
+          path: |
+            bundles/discovery/${{ matrix.arch }}
+            bundles/default/${{ matrix.arch }}
           if-no-files-found: error
 
   container:
@@ -94,11 +108,28 @@ jobs:
 
       # Restore the dual-arch bundles built (or cache-restored) by the
       # bundles job into the repo-relative paths the Dockerfile COPYs.
+      # merge-multiple + path: bundles merges bundles-x86_64 and
+      # bundles-arm64 into bundles/{discovery,default}/{x86_64,arm64}/.
       - name: Download dual-arch bundles
         uses: actions/download-artifact@v4
         with:
           pattern: bundles-*
-          path: .
+          merge-multiple: true
+          path: bundles
+
+      - name: Verify merged dual-arch bundles
+        run: |
+          set -eu
+          for arch in x86_64 arm64; do
+            for f in \
+              "bundles/discovery/$arch/vmlinuz" \
+              "bundles/discovery/$arch/initrd.img" \
+              "bundles/default/$arch/vmlinuz" \
+              "bundles/default/$arch/initrd.img" \
+              "bundles/default/$arch/rootfs.squashfs"; do
+              test -s "$f" || { echo "missing or empty: $f" >&2; exit 1; }
+            done
+          done
 
       # Wave 3A tripwire: the root Dockerfile inlines the FROZEN Discovery
       # recipe from discovery/Dockerfile.discovery. Fail loudly on drift so

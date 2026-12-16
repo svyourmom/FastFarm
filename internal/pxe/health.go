@@ -294,14 +294,21 @@ func bestDirState(states ...dirState) dirState {
 // empty-?arch= boot path and pre-mixed-arch staging), so a ready host
 // never reports missing. Non-host archs never inherit the flat alias — it
 // may hold a wrong-arch kernel.
+//
+// Discovery OS staging is a synchronous startup step (never async-prepared
+// in the background like the default image), so an empty or partial
+// directory (including the empty /data/discovery created by ensureDirs)
+// reports AssetMissing rather than AssetPreparing.
 func (h *HealthProvider) discoveryByArch() (map[string]core.AssetReadiness, core.AssetReadiness) {
 	byArch := make(map[string]core.AssetReadiness, len(core.SupportedArches))
 	host := hostArch()
 	states := make([]dirState, 0, len(core.SupportedArches))
 	for _, arch := range core.SupportedArches {
-		st := dirStateOf(filepath.Join(h.cfg.DiscoveryDir, arch), discoveryKernelName, discoveryInitrdName)
-		if st == dirMissing && arch == host {
-			st = dirStateOf(h.cfg.DiscoveryDir, discoveryKernelName, discoveryInitrdName)
+		st := dirMissing
+		if dirStateOf(filepath.Join(h.cfg.DiscoveryDir, arch), discoveryKernelName, discoveryInitrdName) == dirReady {
+			st = dirReady
+		} else if arch == host && dirStateOf(h.cfg.DiscoveryDir, discoveryKernelName, discoveryInitrdName) == dirReady {
+			st = dirReady
 		}
 		byArch[arch] = readinessFromDirState(st)
 		states = append(states, st)

@@ -658,6 +658,30 @@ func TestEnsureDefaultsConcurrent(t *testing.T) {
 	}
 }
 
+// TestEnsureDefaultsBundleSeedErrorDoesNotFallbackToBuild verifies that when
+// valid prebuilt bundles exist and every seed attempt fails (e.g. cancelled
+// ctx), EnsureDefaults returns the seeding error instead of falling through
+// to buildah/skopeo.
+func TestEnsureDefaultsBundleSeedErrorDoesNotFallbackToBuild(t *testing.T) {
+	store := &fakeStore{}
+	runner := noBuildRunner(t)
+	bundlesDir := t.TempDir()
+	writeDefaultBundle(t, bundlesDir, core.ArchX86_64, "ci:x86_64-v1")
+	writeDefaultBundle(t, bundlesDir, core.ArchARM64, "ci:arm64-v1")
+
+	b := newTestBuilder(t, store, runner,
+		WithBundlesDir(bundlesDir),
+		WithDefaultSource("alpine:latest"),
+	)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	imgs, err := b.EnsureDefaults(ctx)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("EnsureDefaults(cancelled) = (%v, %v), want context.Canceled", imgs, err)
+	}
+}
+
 func TestEnsureDefaultRebuildsWhenOCIRefChanges(t *testing.T) {
 	store := &fakeStore{}
 	dataDir := t.TempDir()

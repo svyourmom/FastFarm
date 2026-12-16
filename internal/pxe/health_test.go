@@ -351,6 +351,32 @@ func TestHealthPerArchFallbackAndAggregation(t *testing.T) {
 	}
 }
 
+// TestHealthEmptyDiscoveryDirIsMissing pins that an existing-but-empty
+// DiscoveryDir (which cmd/fastfarm's ensureDirs always creates on startup)
+// reports AssetMissing rather than AssetPreparing — Discovery OS staging is
+// synchronous in entrypoint.sh, never async-prepared.
+func TestHealthEmptyDiscoveryDirIsMissing(t *testing.T) {
+	bootloaders, discovery, defImage, imageRoot := staging(t)
+	h := NewHealthProvider(HealthConfig{
+		BootloaderDir:   bootloaders,
+		DiscoveryDir:    discovery, // exists and is empty
+		DefaultImageDir: defImage,
+		ImageDir:        imageRoot,
+	})
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hp.DiscoveryOS != core.AssetMissing {
+		t.Errorf("DiscoveryOS = %q, want missing for empty discovery dir", hp.DiscoveryOS)
+	}
+	for _, arch := range core.SupportedArches {
+		if got := hp.DiscoveryOSByArch[arch]; got != core.AssetMissing {
+			t.Errorf("DiscoveryOSByArch[%s] = %q, want missing for empty discovery dir", arch, got)
+		}
+	}
+}
+
 func TestHealthConflictSurfaced(t *testing.T) {
 	tftp := &fakeTFTP{
 		state:   core.StateConflict,

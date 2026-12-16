@@ -114,17 +114,20 @@ func (b *Builder) EnsureDefaults(ctx context.Context) ([]*core.Image, error) {
 
 	if arches := b.bundledDefaultArches(); len(arches) > 0 {
 		imgs := make([]*core.Image, 0, len(arches))
+		var lastErr error
 		for _, arch := range arches {
 			img, err := b.ensureBundledDefault(ctx, arch)
 			if err != nil {
 				log.Printf("default-image: seeding %s from bundle failed: %v", arch, err)
+				lastErr = err
 				continue
 			}
 			imgs = append(imgs, img)
 		}
-		if len(imgs) > 0 {
-			return imgs, nil
+		if len(imgs) == 0 {
+			return nil, lastErr
 		}
+		return imgs, nil
 	}
 	// No usable bundle: fall back to building the host-arch default.
 	arch := defaultHostArch()

@@ -97,7 +97,10 @@ tmp=$(mktemp -d)
 cleanup() {
     [ -n "${cid:-}" ] && docker rm -f "$cid" >/dev/null 2>&1 || true
     docker rmi -f "$tag" >/dev/null 2>&1 || true
-    [ -n "${tmp:-}" ] && rm -rf "$tmp" || true
+    if [ -n "${tmp:-}" ]; then
+        chmod -R u+w "$tmp/rootfs" >/dev/null 2>&1 || true
+        rm -rf "$tmp" || true
+    fi
 }
 trap cleanup EXIT
 
@@ -109,10 +112,17 @@ docker build \
     -t "$tag" \
     packaging/default-image/
 
-cid=$(docker create "$tag")
+cid=$(docker create --platform "linux/$oci" "$tag")
 docker export "$cid" -o "$tmp/rootfs.tar"
 mkdir -p "$tmp/rootfs"
-tar -xf "$tmp/rootfs.tar" -C "$tmp/rootfs"
+if [ "$(id -u)" -eq 0 ]; then
+    # Root (CI runs under sudo): preserve exact numeric UIDs/GIDs from the
+    # container image so /root, /etc/ssh/*, and daemon dirs keep their real
+    # ownership instead of mapping against the build host's /etc/passwd.
+    tar --numeric-owner -xf "$tmp/rootfs.tar" -C "$tmp/rootfs"
+else
+    tar -xf "$tmp/rootfs.tar" -C "$tmp/rootfs"
+fi
 rm -f "$tmp/rootfs.tar"
 
 # find_boot_file <rootfs-dir> <pattern...>: first sorted glob match under
@@ -150,10 +160,20 @@ echo "build-default: extracted $kernel → vmlinuz, $initrd → initrd.img"
 
 # Pack with the exact flags and exclusions of internal/builder/pack.go
 # (mksquashfs -comp zstd -noappend; exclusions relative to the source dir).
+# When invoked as non-root (local dev runs), pass -all-root so files inside
+# rootfs.squashfs are owned by 0:0 rather than the developer's UID (which
+# would cause OpenSSH StrictModes to reject root login on booted nodes).
+squash_extra=""
+if [ "$(id -u)" -ne 0 ]; then
+    echo "build-default: non-root invocation; packing squashfs with -all-root" >&2
+    squash_extra="-all-root"
+fi
+# shellcheck disable=SC2086
 mksquashfs "$tmp/rootfs" "$tmp/rootfs.squashfs" \
     -comp zstd \
     -noappend \
     -no-progress \
+    $squash_extra \
     -e boot \
     -e tmp \
     -e var/cache/apt \

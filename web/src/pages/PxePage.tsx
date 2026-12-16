@@ -117,20 +117,19 @@ export function PxePage() {
 
   // Mixed-arch DHCP snippets (docs/MIXED_ARCH_PXE.md): route by Option 93
   // client-arch — 7/9 → UEFI x86_64, 11 → UEFI arm64, default → Legacy BIOS.
-  // ISC dhcpd compares option 93 as the 2 raw bytes on the wire (00:07),
-  // never a bare integer.
+  // In dnsmasq, pass the server IP via dhcp-boot=<file>,,<ip> (sets BOOTP
+  // siaddr + Option 66). ISC dhcpd compares option 93 as the 2 raw bytes on
+  // the wire (00:07), never a bare integer.
   const dnsmasqSnippet = [
     '# /etc/dnsmasq.d/fastfarm-pxe.conf — FastFarm mixed-arch PXE',
     '# Option 93 (client-arch): 7/9 = UEFI x86_64, 11 = UEFI arm64, else BIOS.',
-    `next-server=${health.ip_address}`,
-    '',
     'dhcp-match=set:efi-x86-64,option:client-arch,7',
     'dhcp-match=set:efi-x86-64,option:client-arch,9',
     'dhcp-match=set:efi-arm64,option:client-arch,11',
     '',
-    'dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi',
-    'dhcp-boot=tag:efi-arm64,ipxe-arm64.efi',
-    'dhcp-boot=undionly.kpxe',
+    `dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,${health.ip_address}`,
+    `dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,${health.ip_address}`,
+    `dhcp-boot=undionly.kpxe,,${health.ip_address}`,
   ].join('\n');
 
   const iscSnippet = [

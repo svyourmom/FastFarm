@@ -121,19 +121,43 @@ func RenderExit() string {
 	return ipxeHeader + "\nexit"
 }
 
+// maxDiagnosticArchLen caps the length of a client-supplied architecture
+// string echoed in RenderArchMissing.
+const maxDiagnosticArchLen = 64
+
+// sanitizeArchForEcho strips/replaces any characters outside [A-Za-z0-9._-]
+// and caps length so an untrusted ?arch= query parameter can never break out
+// of the echo line or inject iPXE script commands/variables.
+func sanitizeArchForEcho(s string) string {
+	var b strings.Builder
+	for _, r := range s {
+		if b.Len() >= maxDiagnosticArchLen {
+			break
+		}
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('?')
+		}
+	}
+	return b.String()
+}
+
 // RenderArchMissing renders the diagnostic script served when a client's
 // requested architecture cannot be booted: either an unsupported arch
 // string (anything core.NormalizeArch rejects, e.g. true 32-bit x86 or
 // arm32) or a supported arch with no matching Discovery bundle staged on
-// this host. It names the requested arch, the arches FastFarm supports,
-// and the Discovery arches currently staged, then exits with status 1 so
-// iPXE falls through to local disk rather than hanging (D4). No trailing
+// this host. It names the requested arch (sanitized so untrusted query
+// values cannot inject iPXE commands), the arches FastFarm supports, and
+// the Discovery arches currently staged, then exits with status 1 so iPXE
+// falls through to local disk rather than hanging (D4). No trailing
 // newline.
 func RenderArchMissing(requestedArch string, availableArches []string) string {
 	var b strings.Builder
 	b.WriteString(ipxeHeader)
 	b.WriteByte('\n')
-	writeLine(&b, "echo FastFarm: no bootable image for architecture \""+requestedArch+"\"")
+	writeLine(&b, "echo FastFarm: no bootable image for architecture \""+sanitizeArchForEcho(requestedArch)+"\"")
 	b.WriteByte('\n')
 	writeLine(&b, "echo Supported architectures: "+strings.Join(core.SupportedArches, ", "))
 	b.WriteByte('\n')

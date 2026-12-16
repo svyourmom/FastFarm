@@ -79,20 +79,16 @@ flat: bootfiles are referenced by bare filename.
 ### dnsmasq
 
 ```text
-# /etc/dnsmasq.d/fastfarm.conf
-dhcp-option-force=66,192.168.1.50
-
+# /etc/dnsmasq.d/fastfarm-pxe.conf
 # Tag clients by their Option 93 client-arch report
-dhcp-match=set:efi-x86_64,option:client-arch,7
-dhcp-match=set:efi-x86_64,option:client-arch,9
+dhcp-match=set:efi-x86-64,option:client-arch,7
+dhcp-match=set:efi-x86-64,option:client-arch,9
 dhcp-match=set:efi-arm64,option:client-arch,11
 
-# Default bootfile: clients that don't report an arch (legacy BIOS path)
-dhcp-boot=undionly.kpxe
-
-# Per-arch UEFI bootfiles
-dhcp-boot=tag:efi-x86_64,ipxe-x86_64.efi
-dhcp-boot=tag:efi-arm64,ipxe-arm64.efi
+# Per-arch bootfiles + FastFarm host IP (sets BOOTP siaddr / Option 66)
+dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,192.168.1.50
+dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,192.168.1.50
+dhcp-boot=undionly.kpxe,,192.168.1.50
 ```
 
 ### ISC dhcpd
@@ -103,26 +99,16 @@ dhcp-boot=tag:efi-arm64,ipxe-arm64.efi
 # config parses but `option arch = ...` comparisons NEVER match.
 option arch code 93 = unsigned integer 16;   # RFC 4578
 
-class "pxe-uefi-x86_64" {
-  match if option arch = 00:07 or option arch = 00:09;
-}
-class "pxe-uefi-arm64" {
-  match if option arch = 00:0b;
-}
-
 subnet 192.168.1.0 netmask 255.255.255.0 {
   range 192.168.1.100 192.168.1.200;
+  next-server 192.168.1.50;                  # Option 66
 
-  next-server 192.168.1.50;        # Option 66
-  filename "undionly.kpxe";        # default: legacy BIOS
-
-  pool {
-    allow members of "pxe-uefi-x86_64";
+  if option arch = 00:07 or option arch = 00:09 {
     filename "ipxe-x86_64.efi";
-  }
-  pool {
-    allow members of "pxe-uefi-arm64";
+  } elsif option arch = 00:0b {
     filename "ipxe-arm64.efi";
+  } else {
+    filename "undionly.kpxe";
   }
 }
 ```
@@ -169,8 +155,8 @@ Kea fills the BOOTP `file` field from `boot-file-name` (Option 67) and
 pfSense, OPNsense, UniFi and most consumer routers expose a single global
 Option 67 filename. See §4 for how to run those setups against FastFarm.
 
-> The **PXE page** in the Web UI renders all three snippets live (with your
-> host IP baked in) under *Router DHCP Settings*.
+> The **PXE page** in the Web UI renders the dnsmasq and ISC dhcpd snippets
+> live (with your host IP baked in) under *Router DHCP Settings*.
 
 ---
 
@@ -184,10 +170,12 @@ Option 67 filename. See §4 for how to run those setups against FastFarm.
   the iPXE UEFI binary for the **FastFarm host's** architecture. It exists
   for routers that hardcode that filename; use it only when the host arch
   equals your nodes' arch.
-- **Mixed-arch fleet behind a router with no Option 93 support**: run the
-  dnsmasq snippet from §3 on a small box on the node VLAN, ProxyDHCP-style
-  (router keeps assigning addresses; the box answers only the PXE bits —
-  `dhcp-match`/`dhcp-boot`, no `dhcp-range`), or move DHCP to that box.
+- **Mixed-arch fleet behind a router with no Option 93 support**: run
+  dnsmasq in ProxyDHCP mode on a box on the node VLAN — add
+  `dhcp-range=<subnet>,proxy` (e.g. `dhcp-range=192.168.1.0,proxy`) plus the
+  `dhcp-match` / `dhcp-boot` rules from §3 so your existing router keeps
+  assigning IP addresses while dnsmasq supplies Option 66/67 per arch — or
+  move DHCP to that box.
 
 ## 5. Unsupported Architectures
 
@@ -202,9 +190,10 @@ What happens:
   the requested arch and the arches actually staged, then exits — the node
   drops to the iPXE shell instead of hanging or booting the wrong kernel.
 - **The operator** sees a `core.EventError` on the SSE stream — surfaced in
-  the PXE page's *Recent Errors* and the Live Activity feed — e.g.
+  the **Live PXE Activity Feed** on the Dashboard — e.g.
   `no bootable image for architecture "i386"; staged discovery arches:
-  [x86_64, arm64]`, plus a matching server log line.
+  [x86_64, arm64]`, plus a matching server log line (visible on the **Logs**
+  page).
 
 Typical fixes: verify the Option 67 ↔ Option 93 mapping in your DHCP config
 (a BIOS bootfile handed to a UEFI client, or vice versa, is the usual
@@ -225,9 +214,11 @@ the PXE page for missing Discovery/default bundles.
   registry manifest covers the node's architecture (a multi-arch manifest
   list), or maintain per-arch tags. Full rules live in
   [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md).
-- Image selection is tag-based and arch-agnostic — make sure the selected
-  image's architecture matches the node's reported `arch`; a mismatched
-  custom image will fail at kernel/exec time, not at selection time.
+- Automatic image selection strictly filters `image.arch == node.arch`: an
+  `arm64` node will never automatically select an `x86_64` custom image (it
+  skips mismatched images and falls back to `default-arm64`). Only an
+  explicit operator **pin** in Node Inventory bypasses architecture
+  filtering.
 
 ## 7. Notes & Limitations
 
@@ -240,10 +231,10 @@ the PXE page for missing Discovery/default bundles.
   bootfile mapping (§3) makes autoexec always report an arch, so this path
   is rarely hit.
 - **Upgrading an arm64 host** from a pre-mixed-arch release: the migrated
-  `default-arm64` row keeps the old hardcoded `ttyS0` kernel args instead
-  of the freshly seeded `ttyAMA0` ones. If serial console output is missing
-  after upgrade, edit the image's `kernel_args` (or delete the row to
-  re-seed).
+  `default-arm64` row copies the old row's `kernel_args` (which defaulted to
+  `ttyS0` before mixed-arch support). If serial console output is missing
+  after upgrade, edit `default-arm64`'s `kernel_args` on the **Images** page
+  to `console=tty0 console=ttyAMA0,115200` (builtin rows cannot be deleted).
 - **True 32-bit x86, arm32 and other arches are not bootable** by design —
   see §5.
 - **Local `docker build .`** (without CI bundles) builds the Discovery OS

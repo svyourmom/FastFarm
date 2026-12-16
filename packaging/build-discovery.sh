@@ -110,7 +110,7 @@ docker build \
     -t "$tag" \
     discovery/
 
-cid=$(docker create "$tag")
+cid=$(docker create --platform "linux/$oci" "$tag")
 cleanup() {
     docker rm -f "$cid" >/dev/null 2>&1 || true
     docker rmi -f "$tag" >/dev/null 2>&1 || true
