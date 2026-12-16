@@ -339,3 +339,234 @@ func TestReadyShFetchesSSHPubkeyFromServer(t *testing.T) {
 		t.Errorf("fetch path = %q, want /boot/ssh_pubkey", gets[0].Path)
 	}
 }
+
+// ------------------------------------------------------------- k8s-agent
+
+// k8sAgentTestEnv returns the standard environment for k8s-agent tests: a
+// known server/MAC, dry-run (no k3s binary needed), and zero-delay knobs so
+// the poll/backoff loops run instantly. Per-test knobs (e.g. poll caps) are
+// appended by the caller — never repeat a key here.
+func k8sAgentTestEnv(serverURL, mac string) []string {
+	return []string{
+		"FF_SERVER=" + serverURL,
+		"FF_MAC=" + mac,
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.50",
+		"FF_K8S_DRY_RUN=1",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+	}
+}
+
+// clusterTestServer scripts the node-facing cluster-config endpoint (D2) for
+// the k8s-agent tests. Only GETs of */cluster-config are scripted (statuses
+// and bodies index per fetch, last value repeats); the heartbeat agent's
+// /ready POSTs and kubeconfig uploads are answered with fixed codes and
+// recorded separately, so they never pollute the scripted index.
+type clusterTestServer struct {
+	mu         sync.Mutex
+	statuses   []int
+	bodies     []string
+	configGets int
+	readyPosts int
+	uploads    []recordedPost
+	srv        *httptest.Server
+}
+
+func newClusterTestServer(t *testing.T, statuses []int, bodies ...string) *clusterTestServer {
+	t.Helper()
+	cs := &clusterTestServer{statuses: statuses, bodies: bodies}
+	cs.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/cluster-config"):
+			cs.mu.Lock()
+			n := cs.configGets
+			cs.configGets++
+			code := cs.statuses[len(cs.statuses)-1]
+			if n < len(cs.statuses) {
+				code = cs.statuses[n]
+			}
+			resp := ""
+			if len(cs.bodies) > 0 {
+				resp = cs.bodies[len(cs.bodies)-1]
+				if n < len(cs.bodies) {
+					resp = cs.bodies[n]
+				}
+			}
+			cs.mu.Unlock()
+			w.WriteHeader(code)
+			_, _ = w.Write([]byte(resp))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/ready"):
+			cs.mu.Lock()
+			cs.readyPosts++
+			cs.mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/kubeconfig"):
+			body, _ := io.ReadAll(r.Body)
+			cs.mu.Lock()
+			cs.uploads = append(cs.uploads, recordedPost{Path: r.URL.Path, Body: body})
+			cs.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(cs.srv.Close)
+	return cs
+}
+
+func (cs *clusterTestServer) configFetchCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.configGets
+}
+
+func (cs *clusterTestServer) readyPostCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.readyPosts
+}
+
+func (cs *clusterTestServer) kubeconfigUploads() []recordedPost {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return append([]recordedPost(nil), cs.uploads...)
+}
+
+// runScriptExpectStatus runs a script and asserts its exit code, returning
+// the combined output. Unlike runScript it tolerates (and checks) failures —
+// used for the k8s-agent error paths.
+func runScriptExpectStatus(t *testing.T, script string, wantExit int, env ...string) []byte {
+	t.Helper()
+	cmd := exec.Command("sh", script)
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		if wantExit == 0 {
+			return out
+		}
+		t.Fatalf("%s exited 0, want %d\noutput: %s", script, wantExit, out)
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("%s: %v\noutput: %s", script, err, out)
+	}
+	if got := exitErr.ExitCode(); got != wantExit {
+		t.Fatalf("%s exit = %d, want %d\noutput: %s", script, got, wantExit, out)
+	}
+	return out
+}
+
+func TestK8sAgentPollsUntilAssignedThenCP(t *testing.T) {
+	// Two 404s (node not assigned yet), then the control-plane assignment:
+	// the agent must retry with backoff, then take the CP path (dry-run:
+	// no k3s launch, no kubeconfig wait/upload).
+	cs := newClusterTestServer(t,
+		[]int{http.StatusNotFound, http.StatusNotFound, http.StatusOK},
+		`{"id":"c1","name":"prod","role":"control-plane","token":"deadbeef"}`,
+	)
+
+	_, out := runScript(t, "k8s-agent.sh", append(k8sAgentTestEnv(cs.srv.URL, "52:54:00:aa:bb:10"), "FF_K8S_POLL_MAX_SEC=0")...)
+
+	if n := cs.configFetchCount(); n != 3 {
+		t.Errorf("cluster-config fetches = %d, want 3", n)
+	}
+	if n := cs.readyPostCount(); n != 1 {
+		t.Errorf("heartbeat ready posts = %d, want 1 (fastfarm-ready underneath)", n)
+	}
+	if uploads := cs.kubeconfigUploads(); len(uploads) != 0 {
+		t.Errorf("kubeconfig uploads = %d, want 0 in dry-run", len(uploads))
+	}
+	s := string(out)
+	if !strings.Contains(s, "assigned to cluster c1 (prod) as control-plane") {
+		t.Errorf("output missing assignment message: %s", s)
+	}
+	if !strings.Contains(s, "dry-run: would launch k3s server") {
+		t.Errorf("output missing CP dry-run message: %s", s)
+	}
+	if n := strings.Count(s, "no cluster assignment yet"); n != 2 {
+		t.Errorf("retry messages = %d, want 2", n)
+	}
+}
+
+func TestK8sAgentWorkerWaitsForLateCPEndpoint(t *testing.T) {
+	// The worker is assigned before the control-plane has heartbeated: the
+	// first config reply carries no cp_endpoint, so the agent must re-poll
+	// until the endpoint appears (the CP node may still be booting).
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK, http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"deadbeef"}`,
+		`{"id":"c1","name":"prod","role":"worker","token":"deadbeef","cp_endpoint":"https://10.0.0.60:6443"}`,
+	)
+
+	_, out := runScript(t, "k8s-agent.sh", append(k8sAgentTestEnv(cs.srv.URL, "52:54:00:aa:bb:11"), "FF_K8S_POLL_MAX_SEC=0")...)
+
+	if n := cs.configFetchCount(); n != 2 {
+		t.Errorf("cluster-config fetches = %d, want 2 (initial + re-poll)", n)
+	}
+	s := string(out)
+	if !strings.Contains(s, "waiting for the control-plane endpoint (cluster c1)") {
+		t.Errorf("output missing CP wait message: %s", s)
+	}
+	if !strings.Contains(s, "dry-run: would launch k3s agent --server https://10.0.0.60:6443") {
+		t.Errorf("output missing worker dry-run message: %s", s)
+	}
+}
+
+func TestK8sAgentWorkerRetriesUnassignedThenJoins(t *testing.T) {
+	// 404 while unassigned, then a worker assignment that already carries
+	// cp_endpoint: no wait loop needed, the agent launches straight away.
+	cs := newClusterTestServer(t,
+		[]int{http.StatusNotFound, http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"deadbeef","cp_endpoint":"https://10.0.0.60:6443"}`,
+	)
+
+	_, out := runScript(t, "k8s-agent.sh", append(k8sAgentTestEnv(cs.srv.URL, "52:54:00:aa:bb:12"), "FF_K8S_POLL_MAX_SEC=0")...)
+
+	if n := cs.configFetchCount(); n != 2 {
+		t.Errorf("cluster-config fetches = %d, want 2", n)
+	}
+	s := string(out)
+	if !strings.Contains(s, "assigned to cluster c1 (prod) as worker") {
+		t.Errorf("output missing assignment message: %s", s)
+	}
+	if !strings.Contains(s, "dry-run: would launch k3s agent --server https://10.0.0.60:6443") {
+		t.Errorf("output missing worker dry-run message: %s", s)
+	}
+}
+
+func TestK8sAgentWorkerGivesUpWithoutCPEndpoint(t *testing.T) {
+	// The CP never heartbeats: the worker must re-poll within the bounded
+	// FF_K8S_CP_WAIT_SEC budget and then exit loudly (exit 1) — the
+	// heartbeat agent underneath keeps the node Online meanwhile.
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"deadbeef"}`,
+	)
+
+	out := runScriptExpectStatus(t, "k8s-agent.sh", 1,
+		append(k8sAgentTestEnv(cs.srv.URL, "52:54:00:aa:bb:13"),
+			"FF_K8S_POLL_MAX_SEC=1", "FF_K8S_CP_WAIT_SEC=2")...)
+
+	if n := cs.configFetchCount(); n != 3 {
+		t.Errorf("cluster-config fetches = %d, want 3 (initial + 2 re-polls)", n)
+	}
+	if !strings.Contains(string(out), "control-plane endpoint never appeared after 2s") {
+		t.Errorf("output missing give-up message: %s", out)
+	}
+}
+
+func TestK8sAgentUnknownRoleExits(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"storage","token":"deadbeef"}`,
+	)
+
+	out := runScriptExpectStatus(t, "k8s-agent.sh", 1,
+		append(k8sAgentTestEnv(cs.srv.URL, "52:54:00:aa:bb:14"), "FF_K8S_POLL_MAX_SEC=0")...)
+
+	if !strings.Contains(string(out), "unknown cluster role storage") {
+		t.Errorf("output missing unknown-role error: %s", out)
+	}
+}

@@ -62,6 +62,7 @@ Every custom image receives these parameters on `/proc/cmdline` (and as PID 1 en
 A custom image conforms to FastFarm when it fulfills all four contracts below. Working, live-verified reference recipes are available in:
 - [`packaging/default-image/Containerfile`](../packaging/default-image/Containerfile) & [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh) (built-in Alpine 3.20 starter image)
 - [`examples/images/alpine-compute/`](../examples/images/alpine-compute/) (in-repo Alpine 3.20 compute recipe)
+- [`examples/images/k8s/`](../examples/images/k8s/) (in-repo Alpine 3.20 Kubernetes recipe: pinned k3s + cluster-join agent, `#k8s` tag; build-verified, live-hardware verification pending)
 - **[svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)** (ready-to-connect Git repository shipping live-verified `alpine-compute`, **`ubuntu-24.04`** LTS with `linux-image-generic` + real `systemd`, and direct-framebuffer `doom` recipes)
 
 ### 3.1 Netboot Initramfs Contract (`/boot/initramfs-*` or `/boot/initrd*`)
