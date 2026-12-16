@@ -56,7 +56,7 @@ jobs:
           path: |
             bundles/discovery/${{ matrix.arch }}
             bundles/default/${{ matrix.arch }}
-          key: bundles-v1-${{ matrix.arch }}-${{ hashFiles('discovery/**', 'packaging/default-image/**', 'packaging/build-discovery.sh', 'packaging/build-default.sh') }}
+          key: bundles-v1-${{ matrix.arch }}-${{ hashFiles('discovery/Dockerfile.discovery', 'discovery/init', 'discovery/scan.sh', 'discovery/fastfarm-ready.sh', 'discovery/default.script', 'packaging/default-image/**', 'packaging/build-discovery.sh', 'packaging/build-default.sh') }}
 
       - name: Ensure squashfs-tools installed
         if: steps.bundles-cache.outputs.cache-hit != 'true'
