@@ -1,0 +1,129 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>What is HPC? — FastFarm</title>
+<meta name="description" content="A plain-language introduction to high-performance computing, clusters, and network booting — and how FastFarm ties them together.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html" aria-current="page">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>What is HPC — and what does FastFarm do?</h1>
+<p class="lede">A plain-language introduction for people who have never built or managed a compute cluster. No prior knowledge assumed.</p>
+
+<h2>High-performance computing, in plain terms</h2>
+<p><strong>High-performance computing (HPC)</strong> just means using lots of computers working together to finish a big calculation faster than one computer could. Typical jobs include:</p>
+<ul>
+  <li>Weather and climate simulation</li>
+  <li>Simulating molecules for drug or materials discovery</li>
+  <li>Training AI models</li>
+  <li>Video rendering and 3D animation</li>
+  <li>Engineering simulations (crash tests, fluid flow, structures)</li>
+  <li>Genomics and other data-heavy science</li>
+</ul>
+<p>These jobs historically ran only on expensive supercomputers. But the same idea — split the work, run it on many machines at once — works perfectly well on racks of ordinary computers. That's the domain FastFarm serves.</p>
+
+<h2>What is a cluster?</h2>
+<p>A <strong>cluster</strong> is simply several computers — called <strong>nodes</strong> — connected by a network and running software that lets them cooperate as one system. In most clusters:</p>
+<ul>
+  <li>One machine acts as the <strong>control plane</strong> (the head): it keeps track of the cluster and makes decisions.</li>
+  <li>The rest are <strong>workers</strong>: they do the actual computing.</li>
+</ul>
+<p>You may know clusters from <strong>Kubernetes</strong>, a very popular system for running applications across many machines. FastFarm can boot nodes directly into a working Kubernetes cluster (see the <a href="kubernetes.html">Kubernetes guide</a>), but a cluster doesn't have to be Kubernetes — it can run scientific jobs, render farms, or anything else you choose.</p>
+
+<h2>Why building a cluster from spare hardware is hard</h2>
+<p>The hardware is often the easy part. The friction is everything around it:</p>
+<ul>
+  <li><strong>Every machine needs an operating system.</strong> Installing one traditionally means a monitor, a keyboard, and an install USB — per machine, one at a time.</li>
+  <li><strong>Hardware is inconsistent.</strong> Different CPUs, GPUs, and network cards; some machines boot in the modern <strong>UEFI</strong> mode, others in the older <strong>Legacy BIOS</strong> mode; 64-bit and (rarely) 32-bit machines get mixed in.</li>
+  <li><strong>Networking setup is fiddly.</strong> Machines need IP addresses, and a way to find the boot server on the network. That usually means touching your router's DHCP configuration.</li>
+  <li><strong>Keeping nodes consistent is annoying.</strong> Clocks drift, SSH keys don't match, and one machine with a stale OS poisons the whole cluster.</li>
+  <li><strong>Existing tools are heavy.</strong> Enterprise provisioning systems (Foreman, Beaker, and similar) exist, but they bring databases, days of configuration, and a steep learning curve — more overhead than most homelabs or small offices want.</li>
+</ul>
+
+<h2>What is PXE boot (network booting)?</h2>
+<p><strong>PXE</strong> ("Preboot eXecution Environment") is a feature built into nearly every server and desktop network card that lets a computer <strong>start up from the network instead of its local disk</strong>. When you power the machine on:</p>
+<ol>
+  <li>The network card contacts your router's <strong>DHCP</strong> server (the thing that hands out IP addresses) and gets an address plus instructions: "fetch your boot program from this server, this filename."</li>
+  <li>The card downloads a small boot program — typically via <strong>TFTP</strong>, a very simple file protocol used during early startup.</li>
+  <li>That program (often <strong>iPXE</strong>, a more capable, scriptable replacement for the basic firmware) downloads a full operating system over HTTP and boots it.</li>
+</ol>
+<p>The key property: <strong>nothing is installed on the machine</strong>. The OS runs from memory (RAM), so every boot starts clean, machines can be re-imaged in seconds, and one central server can serve every node. This is exactly how large clusters and internet cafés provision machines — FastFarm brings the same pattern to small environments.</p>
+
+<h2>Where FastFarm fits in</h2>
+<p>FastFarm automates the whole chain above with zero-friction defaults. You run one container on a Linux machine on your LAN. Then:</p>
+<ol>
+  <li><strong>You configure two DHCP options</strong> on your existing router, pointing PXE clients at the FastFarm host. The web UI shows you the exact values to copy (and per-vendor examples are in <a href="pxe-setup.html">Router &amp; PXE Setup</a>).</li>
+  <li><strong>Unknown machine boots → Discovery.</strong> FastFarm serves a tiny Linux system (the <em>Discovery OS</em>) that runs in RAM and scans the machine's hardware: CPU, RAM, GPUs, network cards, disks. It reports all of this back to FastFarm and reboots.</li>
+  <li><strong>FastFarm labels and chooses.</strong> The machine is registered and gets hardware tags derived from what was found — <span class="tag">#nvidia</span>, <span class="tag">#amd</span>, <span class="tag">#infiniband</span>, <span class="tag">#nvme</span>, <span class="tag">#x86_64</span> or <span class="tag">#arm64</span>, memory-size buckets like <span class="tag">#mem-64g+</span>. A simple, deterministic rule picks the best image for it: images declare which tags they fit, and FastFarm scores every candidate (matched tags × 10 + priority) and picks the winner. You can also <em>pin</em> a specific machine to a specific image at any time.</li>
+  <li><strong>The machine boots its OS and reports in.</strong> A small agent inside the booted OS phones home with its IP address, every 30 seconds. The node shows as <strong>Online</strong> in the dashboard with a copyable <code>ssh root@&lt;ip&gt;</code> command. If the heartbeat stops for 90 seconds, it flips to <strong>Offline</strong>.</li>
+</ol>
+<p>The built-in web UI (no login by default) gives you: a live node dashboard with a real-time boot activity feed, image management with a "preview selection" feature that shows which machine would get which image before you reboot anything, a hardware inventory per node, PXE health diagnostics with your router settings, a Kubernetes clustering page, and a live server log tail.</p>
+
+<h2>Key concepts at a glance</h2>
+<table>
+  <tr><th>Concept</th><th>What it means</th></tr>
+  <tr><td><strong>Node</strong></td><td>A physical machine FastFarm knows about. Identified by its network card address (MAC).</td></tr>
+  <tr><td><strong>Discovery</strong></td><td>The first-boot hardware scan described above. Delete a node's record and its next boot re-discovers it from scratch.</td></tr>
+  <tr><td><strong>Image</strong></td><td>A bootable operating system: a Linux kernel, an initial ramdisk, and a compressed root filesystem, all served over HTTP. Nodes boot it into RAM.</td></tr>
+  <tr><td><strong>Tag</strong></td><td>A label like <span class="tag">#nvidia</span>. Machines get them automatically from hardware; images declare which tags they need; you can add manual ones too.</td></tr>
+  <tr><td><strong>Pin</strong></td><td>A manual override: "this machine must always boot this image," regardless of tags.</td></tr>
+  <tr><td><strong>Default image</strong></td><td>FastFarm builds a minimal working Linux automatically on first launch, so the very first node you boot gets a usable OS immediately — one per architecture (<code>default-x86_64</code>, <code>default-arm64</code>).</td></tr>
+</table>
+
+<h2>What FastFarm does <em>not</em> do (yet)</h2>
+<ul>
+  <li><strong>Single network only.</strong> FastFarm assumes the machines and the host are on the same local network segment (VLAN/subnet). Split management/provisioning networks are on the roadmap.</li>
+  <li><strong>64-bit architectures only.</strong> x86_64 and arm64 are served; truly 32-bit machines get a clear diagnostic instead of a confusing hang.</li>
+  <li><strong>No authentication by default.</strong> The web UI is open on your LAN. That's a deliberate choice for isolated lab networks — don't expose it to the internet. Login and roles are on the roadmap.</li>
+  <li><strong>Custom images must follow a small contract.</strong> Your OS image needs a network-boot-capable ramdisk and a tiny "I'm up" callback so FastFarm can see it. Details in <a href="custom-images.html">Custom Images</a>.</li>
+  <li><strong>Kubernetes support is early.</strong> Currently: one control plane + any number of workers, x86_64 only, using k3s. See the <a href="kubernetes.html">Kubernetes guide</a> for exact scope.</li>
+</ul>
+
+<h2>Glossary</h2>
+<table>
+  <tr><th>Term</th><th>Meaning</th></tr>
+  <tr><td><strong>PXE</strong></td><td>Firmware feature that boots a computer from the network instead of a disk.</td></tr>
+  <tr><td><strong>DHCP</strong></td><td>The protocol that assigns IP addresses on a local network. Its options can also tell PXE clients where to boot from (options 66/67/93).</td></tr>
+  <tr><td><strong>TFTP</strong></td><td>A very simple file-transfer protocol, used by boot firmware because it's easy to implement in tiny amounts of code.</td></tr>
+  <tr><td><strong>iPXE</strong></td><td>A modern, scriptable network boot program that replaces the limited built-in PXE firmware and can download things over HTTP.</td></tr>
+  <tr><td><strong>UEFI / Legacy BIOS</strong></td><td>The two firmware styles a computer's hardware boots with. UEFI is the modern standard; Legacy BIOS is older. FastFarm serves bootloaders for both.</td></tr>
+  <tr><td><strong>MAC address</strong></td><td>The unique hardware address of a network card, like <code>aa:bb:cc:dd:ee:01</code>. FastFarm uses it to identify machines.</td></tr>
+  <tr><td><strong>initramfs</strong></td><td>A small temporary root filesystem loaded into RAM at boot; it sets up the real system and hands over. FastFarm's Discovery OS and custom images rely on this.</td></tr>
+  <tr><td><strong>rootfs / squashfs</strong></td><td>The root filesystem of an OS (everything under <code>/</code>). FastFarm packs it as a compressed <em>squashfs</em> image, downloads it over HTTP, and mounts it read-only with a writable overlay in RAM.</td></tr>
+  <tr><td><strong>Containerfile / OCI image</strong></td><td>A recipe (or prebuilt artifact) describing a container's filesystem. FastFarm can build bootable OS images from them — the same container ecosystem, repurposed for netbooting.</td></tr>
+  <tr><td><strong>k3s</strong></td><td>A lightweight, single-binary Kubernetes distribution — small enough to fit in a netboot image and simple enough to self-form on first boot.</td></tr>
+  <tr><td><strong>kubeconfig</strong></td><td>The credentials file that tells <code>kubectl</code> (the Kubernetes command-line tool) how to reach your cluster. FastFarm can host it for download.</td></tr>
+  <tr><td><strong>Control plane / worker</strong></td><td>The coordinating machine(s) vs. the computing machines in a cluster.</td></tr>
+</table>
+
+<p class="meta">Adapted for this site from the project's <code>docs/DESIGN_SPEC.md</code> and <code>docs/GETTING_STARTED.md</code>. The repository docs are the normative reference.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

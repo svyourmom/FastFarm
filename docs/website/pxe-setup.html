@@ -1,0 +1,178 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Router &amp; PXE Setup — FastFarm</title>
+<meta name="description" content="Configure DHCP options 66/67/93 so machines network-boot from FastFarm, including mixed x86_64 + arm64 fleets.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html" aria-current="page">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>Router &amp; PXE Setup</h1>
+<p class="lede">How to tell your network that PXE-booting machines should come to FastFarm — from the simplest single-firmware setup to mixed x86_64 + arm64 fleets.</p>
+
+<h2>Why configuration is needed</h2>
+<p>When a machine network-boots, its firmware knows almost nothing: it broadcasts a DHCP request and waits for instructions. Two DHCP options tell it what to do:</p>
+<ul>
+  <li><strong>Option 66 — "next-server":</strong> the IP address of the FastFarm host.</li>
+  <li><strong>Option 67 — "bootfile":</strong> the filename of the boot program to download (varies by firmware type — see the table below).</li>
+</ul>
+<p>Optionally, a third option helps when your network has mixed firmware types:</p>
+<ul>
+  <li><strong>Option 93 — "client architecture":</strong> the machine tells the DHCP server what kind of CPU/firmware it has, and the server can hand back the matching bootfile. This is how one FastFarm host serves x86_64 and arm64, UEFI and Legacy BIOS, at the same time.</li>
+</ul>
+<div class="note">
+<p>The FastFarm <strong>PXE page</strong> in the web UI shows your host IP live and renders ready-to-paste dnsmasq and ISC dhcpd snippets (with your IP baked in) under <em>Router DHCP Settings</em>.</p>
+</div>
+
+<h2>Boot files: which one for which machine</h2>
+<p>FastFarm's TFTP root is flat — bootfiles are referenced by bare filename. It stages:</p>
+<table>
+  <tr><th>File</th><th>For</th><th>DHCP Option 93 value</th></tr>
+  <tr><td><code>undionly.kpxe</code></td><td>Legacy BIOS (x86)</td><td><code>0</code></td></tr>
+  <tr><td><code>ipxe-x86_64.efi</code></td><td>UEFI x86_64</td><td><code>7</code> or <code>9</code></td></tr>
+  <tr><td><code>ipxe-arm64.efi</code></td><td>UEFI arm64</td><td><code>11</code></td></tr>
+  <tr><td><code>ipxe.efi</code></td><td>Alias: copy of the UEFI iPXE binary for the <em>FastFarm host's</em> architecture (for routers that hardcode this filename)</td><td>—</td></tr>
+  <tr><td><code>autoexec.ipxe</code></td><td>Generated at startup; breaks the boot loop and reports the client's architecture to FastFarm. You never configure this.</td><td>—</td></tr>
+</table>
+<div class="note">
+<p><strong>Why do both 7 and 9 mean x86_64 UEFI?</strong> The original RFC 4578 table swapped these two values (later corrected by erratum), and real-world firmware sends either. Both mean 64-bit x86 UEFI, so every configuration below matches both.</p>
+</div>
+
+<h2>Supported client architectures</h2>
+<table>
+  <tr><th>Option 93</th><th>Firmware</th><th>Bootfile served</th><th>Result</th></tr>
+  <tr><td><code>0</code></td><td>Legacy BIOS (x86)</td><td><code>undionly.kpxe</code></td><td>64-bit CPUs are promoted to <code>x86_64</code> automatically; a truly 32-bit-only CPU is refused with a diagnostic (§ Unsupported architectures)</td></tr>
+  <tr><td><code>6</code></td><td>UEFI IA-32 (32-bit x86)</td><td>—</td><td>Unsupported → diagnostic</td></tr>
+  <tr><td><code>7</code> / <code>9</code></td><td>UEFI x86_64</td><td><code>ipxe-x86_64.efi</code></td><td><code>x86_64</code></td></tr>
+  <tr><td><code>10</code></td><td>UEFI ARM32</td><td>—</td><td>Unsupported → diagnostic</td></tr>
+  <tr><td><code>11</code></td><td>UEFI arm64</td><td><code>ipxe-arm64.efi</code></td><td><code>arm64</code></td></tr>
+  <tr><td><em>(missing)</em></td><td>Old firmware without Option 93</td><td>whatever your single Option 67 says</td><td>Usually the BIOS path — fine for homogeneous fleets</td></tr>
+</table>
+
+<h2>DHCP server configurations (Option 93)</h2>
+<p>All snippets assume the FastFarm host is <code>192.168.1.50</code> — replace it with your host IP (the PXE page shows it live).</p>
+
+<h3>dnsmasq</h3>
+<pre><code># /etc/dnsmasq.d/fastfarm-pxe.conf
+# Tag clients by their Option 93 client-arch report
+dhcp-match=set:efi-x86-64,option:client-arch,7
+dhcp-match=set:efi-x86-64,option:client-arch,9
+dhcp-match=set:efi-arm64,option:client-arch,11
+
+# Per-arch bootfiles + FastFarm host IP (sets BOOTP siaddr / Option 66)
+dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,192.168.1.50
+dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,192.168.1.50
+dhcp-boot=undionly.kpxe,,192.168.1.50</code></pre>
+
+<h3>ISC dhcpd</h3>
+<pre><code># /etc/dhcp/dhcpd.conf
+# REQUIRED: declare Option 93 before using it. Without this declaration the
+# config parses but `option arch = ...` comparisons NEVER match.
+option arch code 93 = unsigned integer 16;   # RFC 4578
+
+subnet 192.168.1.0 netmask 255.255.255.0 {
+  range 192.168.1.100 192.168.1.200;
+  next-server 192.168.1.50;                  # Option 66
+
+  if option arch = 00:07 or option arch = 00:09 {
+    filename "ipxe-x86_64.efi";
+  } elsif option arch = 00:0b {
+    filename "ipxe-arm64.efi";
+  } else {
+    filename "undionly.kpxe";
+  }
+}</code></pre>
+<div class="warn">
+<p><strong>ISC gotcha:</strong> compare the <strong>raw bytes</strong> (<code>00:07</code>, <code>00:09</code>, <code>00:0b</code>), not a bare integer like <code>option arch = 7</code>. Option 93 is a 16-bit value; a bare-integer comparison parses but never matches, and nodes silently fall back to the default BIOS bootfile.</p>
+</div>
+
+<h3>Kea DHCPv4</h3>
+<pre><code>{
+  "Dhcp4": {
+    "client-classes": [
+      {
+        "name": "pxe-uefi-x86_64",
+        "test": "option[93].hex == 0x0007 or option[93].hex == 0x0009",
+        "next-server": "192.168.1.50",
+        "boot-file-name": "ipxe-x86_64.efi"
+      },
+      {
+        "name": "pxe-uefi-arm64",
+        "test": "option[93].hex == 0x000b",
+        "next-server": "192.168.1.50",
+        "boot-file-name": "ipxe-arm64.efi"
+      },
+      {
+        "name": "pxe-bios",
+        "test": "option[93].hex == 0x0000",
+        "next-server": "192.168.1.50",
+        "boot-file-name": "undionly.kpxe"
+      }
+    ]
+  }
+}</code></pre>
+<p>Kea fills the BOOTP <code>file</code> field from <code>boot-file-name</code> (Option 67) and <code>siaddr</code> from <code>next-server</code> (Option 66), so one class covers both.</p>
+
+<h2>Routers without Option 93 support</h2>
+<p>pfSense, OPNsense, UniFi, and most consumer routers expose only a single global Option 67 filename. Three ways to cope:</p>
+<ul>
+  <li><strong>Homogeneous fleet:</strong> if every node has the same firmware type, just set the single Option 67 to the matching binary — <code>ipxe-x86_64.efi</code> (x86_64 UEFI), <code>ipxe-arm64.efi</code> (arm64 UEFI), or <code>undionly.kpxe</code> (BIOS). No Option 93 matching needed.</li>
+  <li><strong>The <code>ipxe.efi</code> alias:</strong> for routers that hardcode that filename, use it only when the FastFarm host's architecture equals your nodes' architecture.</li>
+  <li><strong>Mixed fleet, no Option 93:</strong> run dnsmasq in <strong>ProxyDHCP</strong> mode on a box on the node network — add <code>dhcp-range=&lt;subnet&gt;,proxy</code> (e.g. <code>dhcp-range=192.168.1.0,proxy</code>) plus the <code>dhcp-match</code>/<code>dhcp-boot</code> rules above. Your existing router keeps assigning IP addresses while dnsmasq supplies the per-architecture bootfile — or move DHCP entirely to that box.</li>
+</ul>
+
+<h2>Unsupported architectures</h2>
+<p>A client is refused when it reports an architecture FastFarm cannot boot — truly 32-bit x86, 32-bit ARM, RISC-V, IA-64, anything unknown — or when it asks for a supported architecture whose Discovery bundle isn't staged on this host. What happens:</p>
+<ul>
+  <li><strong>The machine</strong> receives a diagnostic iPXE script: it prints the requested architecture and the ones actually staged, then drops to the iPXE shell instead of hanging or booting the wrong kernel.</li>
+  <li><strong>You</strong> see an error in the Live PXE Activity Feed on the dashboard — e.g. <code>no bootable image for architecture "i386"; staged discovery arches: [x86_64, arm64]</code> — plus a matching line on the Logs page.</li>
+</ul>
+<p>Typical fixes: verify your Option 67 ↔ Option 93 mapping (a BIOS bootfile handed to a UEFI client, or vice versa, is the usual cause), and check the <em>Bootloaders &amp; Built-In Images</em> readiness indicators on the PXE page for missing bundles.</p>
+
+<h2>Custom images and architecture</h2>
+<ul>
+  <li>The built-in starter images are per-architecture: <code>default-x86_64</code> and <code>default-arm64</code>, seeded from prebuilt bundles (or built locally when no bundle is present). Upgrades from older releases migrate the legacy <code>default</code> row automatically.</li>
+  <li><strong>Custom images built from a Containerfile are host-native only:</strong> the builder runs inside the FastFarm container, so an x86_64 host produces x86_64 images and an arm64 host produces arm64 images. There is no cross-compiling.</li>
+  <li><strong>Cross-architecture custom images:</strong> point <code>image.yaml</code> at an <code>oci_ref</code> whose registry manifest covers the target architecture (a multi-arch manifest list), or keep per-arch tags.</li>
+  <li>Automatic selection strictly matches <code>image.arch == node.arch</code>: an arm64 node will never pick an x86_64 image by itself — it skips mismatched images and falls back to <code>default-arm64</code>. Only an explicit operator <strong>pin</strong> bypasses architecture filtering.</li>
+</ul>
+
+<h2>Notes and limitations</h2>
+<ul>
+  <li><strong>Empty <code>?arch=</code> fallback:</strong> a client that chains to FastFarm without reporting an architecture (hand-rolled scripts, very old firmware) gets the host-architecture Discovery bundle with x86_64-style console arguments. Harmless on x86_64 hosts; on arm64 hosts the serial-console arguments would be wrong. Proper Option 93 → bootfile mapping makes this path rare.</li>
+  <li><strong>Upgrading an arm64 host</strong> from a pre-mixed-arch release: the migrated <code>default-arm64</code> row keeps the old <code>kernel_args</code> (which assumed a different serial console). If serial output is missing after upgrade, edit <code>default-arm64</code>'s kernel args on the Images page to <code>console=tty0 console=ttyAMA0,115200</code> (built-in rows cannot be deleted).</li>
+  <li><strong>True 32-bit x86, arm32, and other architectures are not bootable</strong> — by design, with a clear diagnostic instead of a wrong-arch hang.</li>
+  <li><strong>Local <code>docker build .</code></strong> (without CI-published bundles) builds the Discovery OS for the build host's architecture only. Mixed-architecture serving uses the CI-published image plus the per-arch <code>bundles/</code> directory.</li>
+</ul>
+
+<p class="meta">Adapted for this site from the project's <code>docs/MIXED_ARCH_PXE.md</code> and <code>docs/GETTING_STARTED.md</code>.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

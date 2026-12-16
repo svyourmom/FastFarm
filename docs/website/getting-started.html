@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Getting Started — FastFarm</title>
+<meta name="description" content="Install FastFarm and boot your first node over the network, end to end.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html" aria-current="page">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>Getting Started</h1>
+<p class="lede">From an empty machine to a booted node in the dashboard. About fifteen minutes if your router cooperates.</p>
+
+<h2>What you need</h2>
+<ul>
+  <li>A Linux host on the <strong>same local network</strong> (VLAN/subnet) as the machines you want to boot.</li>
+  <li>Docker and Docker Compose v2 (<code>docker compose</code>).</li>
+  <li>At least one target machine with network boot (PXE) enabled in its BIOS/UEFI settings. FastFarm serves both x86_64 and arm64, UEFI and Legacy BIOS — see <a href="pxe-setup.html">Router &amp; PXE Setup</a> for mixed-firmware networks.</li>
+  <li>Access to your router's DHCP settings, so you can point PXE boot requests at the FastFarm host (DHCP options 66 and 67).</li>
+</ul>
+
+<h2>Step 1 — Launch FastFarm</h2>
+<p>Create a <code>docker-compose.yml</code> file:</p>
+<pre><code>services:
+  fastfarm:
+    image: ghcr.io/svyourmom/fastfarm:latest
+    container_name: fastfarm
+    network_mode: host
+    restart: unless-stopped
+    # Required: the built-in image builder (buildah) creates containers
+    # inside this one. FastFarm itself only needs NET_BIND_SERVICE (TFTP).
+    privileged: true
+    cap_add:
+      - NET_BIND_SERVICE
+    volumes:
+      - ./data:/data</code></pre>
+<p>Then start it:</p>
+<pre><code>docker compose up -d
+docker compose logs -f fastfarm</code></pre>
+
+<h3>What happens automatically</h3>
+<ol>
+  <li><strong>Network auto-detection.</strong> Unless you set <code>FF_BIND_INTERFACE</code>, FastFarm finds the host's main LAN interface and IPv4 address. (Set <code>FF_BIND_INTERFACE=enp3s0</code> if the host has several network cards and auto-detection picks the wrong one.)</li>
+  <li><strong>Boot services start.</strong> The embedded TFTP server (UDP port 69) and HTTP server (TCP port 8080) bind automatically, and the bootloaders for BIOS (<code>undionly.kpxe</code>) and UEFI x86_64/arm64 (<code>ipxe-x86_64.efi</code>, <code>ipxe-arm64.efi</code>) are staged.</li>
+  <li><strong>Built-in images prepare.</strong> The Discovery OS is bundled and staged immediately. The default starter images (<code>default-x86_64</code>, <code>default-arm64</code>) are prepared on first launch — seeded from prebuilt bundles when available, otherwise built locally (~1–2 minutes; progress shows on the Logs page).</li>
+  <li><strong>Startup banner.</strong> The logs print something like:</li>
+</ol>
+<pre><code>FastFarm ready
+Web UI:      http://&lt;host-ip&gt;:8080  (no login required)
+Interface:   &lt;detected-iface&gt; (&lt;host-ip&gt;)
+TFTP:        udp://0.0.0.0:69 (next-server: &lt;host-ip&gt;)
+Bootfiles:   undionly.kpxe (BIOS) | ipxe.efi (UEFI)
+Default OS:  ready</code></pre>
+
+<h2>Step 2 — Point your router at FastFarm</h2>
+<p>Open <code>http://&lt;host-ip&gt;:8080</code> in your browser (no login). Go to the <strong>PXE</strong> page: it shows a <strong>Router DHCP Settings</strong> card with the exact values to enter in your router:</p>
+<ul>
+  <li><strong>Option 66 (next-server / TFTP):</strong> the FastFarm host IP.</li>
+  <li><strong>Option 67 (bootfile):</strong> <code>ipxe.efi</code> for UEFI machines, or <code>undionly.kpxe</code> for older Legacy BIOS machines. Mixed-firmware networks should use per-architecture bootfiles — see <a href="pxe-setup.html">Router &amp; PXE Setup</a>.</li>
+</ul>
+
+<h2>Step 3 — Verify PXE health</h2>
+<p>Still on the <strong>PXE</strong> page, check the indicators:</p>
+<ul>
+  <li><strong>TFTP (UDP/69):</strong> green <em>Listening</em>. If another service already holds port 69, a yellow warning names the conflict.</li>
+  <li><strong>HTTP (TCP/8080):</strong> green <em>Reachable</em>.</li>
+  <li><strong>Detected interface / IP:</strong> the interface and address FastFarm is serving from.</li>
+  <li><strong>Bootloaders &amp; images:</strong> bootloaders, Discovery OS, and default image all <em>Ready</em> (the default image may still show progress on very first run).</li>
+</ul>
+<p>Two optional niceties while you're here:</p>
+<ul>
+  <li><strong>Set a default SSH key:</strong> click <em>+ Set Default SSH Key</em> in the top health bar (or set <code>FF_SSH_PUBKEY</code> in the compose file) so every node booting the default image accepts your SSH login automatically.</li>
+  <li><strong>Open the Logs page</strong> (<code>/logs</code>) to watch the first-run image build or live boot requests in real time.</li>
+</ul>
+<p>When everything is green and your router points PXE at the host IP, FastFarm is ready to boot nodes.</p>
+
+<h2>Step 4 — Boot your first node</h2>
+<p>Power on a bare-metal machine and choose <strong>PXE / Network Boot</strong> from its boot menu (BIOS or UEFI — both work). You do <em>not</em> need to pre-register its MAC address.</p>
+<p>Watch the <strong>Node Status</strong> dashboard and the live activity feed as the machine moves through four automatic states:</p>
+<table>
+  <tr><th>Step</th><th>State</th><th>What the machine is doing</th><th>What you see</th></tr>
+  <tr>
+    <td>1</td>
+    <td><strong>Discovering</strong> (blue)</td>
+    <td>The router points it at FastFarm; it downloads and runs the Discovery OS, which scans CPU, RAM, GPUs, network cards, and disks.</td>
+    <td>The node appears immediately, identified by MAC address; the activity feed logs "serving Discovery OS".</td>
+  </tr>
+  <tr>
+    <td>2</td>
+    <td><strong>Booting</strong> (amber)</td>
+    <td>The Discovery OS reports the hardware to FastFarm, receives its image assignment (the default image, or a matching custom one), and reboots into it.</td>
+    <td>Hardware summary and derived tags (<span class="tag">#x86_64</span>, <span class="tag">#nvidia</span>, <span class="tag">#nvme</span>…) populate; the feed logs the image assignment.</td>
+  </tr>
+  <tr>
+    <td>3</td>
+    <td><strong>Online</strong> (green)</td>
+    <td>The OS finishes booting into RAM and calls back with its live IP address, then sends a heartbeat every 30 seconds.</td>
+    <td>Badge turns green, showing the node's IP, the booted image name, uptime, and a copyable <code>ssh root@&lt;node-ip&gt;</code> command.</td>
+  </tr>
+  <tr>
+    <td>4</td>
+    <td><strong>Offline</strong> (gray)</td>
+    <td>The machine is powered off or has missed heartbeats for more than 90 seconds.</td>
+    <td>Badge goes gray; the last hardware inventory and tags are kept.</td>
+  </tr>
+</table>
+
+<h3>You know it worked when…</h3>
+<ol>
+  <li>The node's badge on the dashboard is green <strong>Online</strong>.</li>
+  <li>The <strong>Active Image</strong> column shows <code>default</code> (or your custom image's name).</li>
+  <li>The IP address is populated — and copying the SSH button gives you a working <code>ssh root@&lt;node-ip&gt;</code> session.</li>
+</ol>
+
+<h2>Step 5 — Inspect and manage nodes</h2>
+<ul>
+  <li>Open the <strong>Inventory</strong> page and click a node to see its full hardware report (CPU model/cores, RAM, GPUs, network cards, disks) and its tags.</li>
+  <li>Add manual tags (like <span class="tag">#rack-1</span>) or pin a specific image to a node, from the node's detail drawer.</li>
+  <li>Changed the hardware (added a GPU, swapped a disk) or want a clean re-scan? Click <strong>Delete Node</strong>. On its next network boot, FastFarm treats it as unknown and runs Discovery again.</li>
+</ul>
+
+<h2>If something goes wrong</h2>
+<p>The three most common first-boot problems, in brief:</p>
+<ul>
+  <li><strong>Node never appears:</strong> check the router's option 66/67 values against the PXE page, confirm TFTP is green, and make sure the host firewall allows UDP/69 and TCP/8080.</li>
+  <li><strong>Stuck in Discovering:</strong> look for HTTP fetch or check-in errors on the Logs page; confirm <code>FF_BIND_INTERFACE</code> resolved to the interface facing the nodes (not a VPN/Docker/loopback one).</li>
+  <li><strong>Stuck in Booting:</strong> check the Logs page for the rootfs download and the "ready" callback, and look at the node's own console output.</li>
+</ul>
+<p>Full details: <a href="troubleshooting.html">Troubleshooting</a>.</p>
+
+<h2>Next steps</h2>
+<ul>
+  <li><a href="custom-images.html">Custom Images</a> — build and boot your own tagged OS images (GPU drivers, Kubernetes, a specific distro).</li>
+  <li><a href="kubernetes.html">Kubernetes</a> — boot nodes straight into a k3s cluster.</li>
+  <li><a href="pxe-setup.html">Router &amp; PXE Setup</a> — per-vendor DHCP configuration, including mixed x86_64/arm64 fleets.</li>
+</ul>
+
+<p class="meta">Adapted for this site from the project's <code>docs/GETTING_STARTED.md</code>, which is the normative user-workflow contract.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

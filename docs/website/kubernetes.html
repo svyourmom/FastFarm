@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kubernetes Clusters — FastFarm</title>
+<meta name="description" content="Boot bare-metal nodes straight into a working k3s Kubernetes cluster with FastFarm: create, assign, boot, kubectl.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html" aria-current="page">Kubernetes</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>Kubernetes Clusters (k3s)</h1>
+<p class="lede">Define a cluster in the web UI, PXE-boot your machines into it, and download the kubeconfig when it's formed. FastFarm provisions; k3s clusters.</p>
+
+<h2>What this does</h2>
+<p>On the <strong>Clustering</strong> page you create a cluster, assign nodes to <strong>control-plane</strong> and <strong>worker</strong> roles, and PXE-boot them. Each assigned node boots a dedicated <code>k8s</code> image whose boot agent fetches its role and join token from FastFarm, starts k3s, and joins the cluster — automatically, in any boot order. The control plane uploads its kubeconfig back to FastFarm, so you can download it and start using <code>kubectl</code>.</p>
+
+<h2>Current scope (what's implemented today)</h2>
+<ul>
+  <li><strong>One k3s cluster at a time:</strong> exactly <strong>one control plane</strong> + <strong>any number of workers</strong>, x86_64 only.</li>
+  <li><strong>Server-computed status:</strong> <code>provisioning</code> → <code>forming</code> → <code>ready</code>, derived from member heartbeats — never stored, never set by hand.</li>
+  <li><strong>Join tokens with rotation:</strong> generated server-side per cluster; only a 4-character prefix is shown in the UI; rotation regenerates the token.</li>
+  <li><strong>k3s version pinned</strong> in the image recipe (<code>v1.37.3+k3s1</code>, SHA-256 verified at build time), so builds are reproducible and airgap-mirrorable.</li>
+</ul>
+<div class="note">
+<p><strong>Not included yet:</strong> high-availability / multi-control-plane clusters, NVIDIA/AMD GPU operator day-1 add-ons, Talos/kubeadm image flavors, and arm64 k3s. These are planned follow-up slices.</p>
+</div>
+
+<h2>Prerequisites</h2>
+<ul>
+  <li><strong>x86_64 nodes</strong> (the k3s image ships x86_64-only for now).</li>
+  <li><strong>The <code>k8s</code> image built and enabled.</strong> The recipe lives at <code>examples/images/k8s/</code> in the repository (<code>image.yaml</code> + <code>Containerfile</code>). Register it via the Images page (inline Containerfile) or connect a synced Git repo containing it.</li>
+  <li><strong>Optional:</strong> a manual <span class="tag">#k8s</span> tag on candidate nodes. Not required to assign nodes, but it powers the Clustering page's bulk "Add all #k8s nodes" action and matches the image's required-tag convention.</li>
+</ul>
+
+<h2>Workflow: create → boot → kubectl</h2>
+<ol>
+  <li><strong>Create the cluster.</strong> Clustering page → enter a name → pick the <code>k8s</code> image → <strong>Create cluster</strong>. A join token is generated server-side (only its 4-char prefix is shown).</li>
+  <li><strong>Tag and assign nodes.</strong> Either type a node's MAC + role (<strong>control-plane first</strong>, workers for the rest) and hit <strong>Assign</strong>, or hit <strong>Add all #k8s nodes</strong> to bulk-assign every unassigned <span class="tag">#k8s</span>-tagged node (the first becomes control-plane when the cluster has none yet). Assignment <strong>pins</strong> each node to the cluster's image automatically.</li>
+  <li><strong>PXE-boot the members.</strong> Order doesn't matter: workers that boot before the control plane keep re-polling for its address until it appears.</li>
+  <li><strong>Watch it form.</strong> The cluster card moves <code>provisioning</code> → <code>forming</code> → <code>ready</code>; the detail panel shows control-plane-online and workers-joined counts, plus the members table (MAC, role, node status, k3s node name).</li>
+  <li><strong>Use the cluster.</strong> Once the control plane uploads its kubeconfig, the download button enables. Point kubectl at it:</li>
+</ol>
+<pre><code>$ kubectl --kubeconfig alpha-kubeconfig.yaml get nodes
+NAME        STATUS   ROLES         AGE   VERSION
+node-01     Ready    control-plane 2m    v1.37.3+k3s1
+node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
+<ol start="6">
+  <li><strong>Node Status</strong> shows every member with a violet cluster badge (<code>cluster-id · CP</code> / <code>· worker</code>).</li>
+</ol>
+
+<h2>How a node joins (the mechanics)</h2>
+<ol>
+  <li>The node PXE-boots; normal image selection picks an image — cluster members are pinned to the cluster's image at assignment time, so they deterministically boot the <code>k8s</code> recipe.</li>
+  <li>The image's init runs a small <strong>k8s agent</strong> that:
+    <ul>
+      <li>starts the standard FastFarm ready/heartbeat agent underneath — so the node shows <strong>Online</strong> in Node Status even before a cluster assignment lands;</li>
+      <li>polls FastFarm for its cluster config (role, join token, and — once the control plane is up — the control-plane endpoint), with capped exponential backoff. "Not assigned yet" just means keep retrying.</li>
+    </ul>
+  </li>
+  <li>When the config arrives, the agent acts on the role:
+    <ul>
+      <li><strong>control-plane:</strong> launches <code>k3s server</code>, waits for k3s to write its kubeconfig, then uploads it back to FastFarm.</li>
+      <li><strong>worker:</strong> waits until the control-plane endpoint is published (the CP may still be booting — this "CP-late" race is handled natively), then launches <code>k3s agent --server &lt;endpoint&gt; --token &lt;token&gt;</code>. k3s retries from there on.</li>
+    </ul>
+  </li>
+  <li>FastFarm computes cluster status from member heartbeats: no members or CP not online → <code>provisioning</code>; CP online and every worker online → <code>ready</code>; otherwise → <code>forming</code>.</li>
+</ol>
+
+<h2>Cluster operations</h2>
+<ul>
+  <li><strong>Download kubeconfig</strong> — enabled only after the control plane has uploaded one (the server answers 409 before that). The default <code>127.0.0.1:6443</code> server URL is rewritten to the control-plane node's LAN IP (via <code>--tls-san</code> at server start), so the downloaded file works directly on your LAN.</li>
+  <li><strong>Rotate token</strong> — regenerates the join token; the old one is invalidated. Nodes pick up the new token whenever they next fetch their config (next boot, or worker re-poll); nodes that already joined keep their connection. After rotation, <strong>re-provision any worker that hasn't joined yet</strong> — it would otherwise be rejected with the old token.</li>
+  <li><strong>Remove a member</strong> — the node returns to the unassigned pool (cluster fields and k8s state cleared), and its pin is cleared when it matches the cluster's image, so it rejoins normal tag selection.</li>
+  <li><strong>Delete cluster</strong> — members return to the unassigned pool; each member's pin is dropped only when it points at the deleted cluster's image.</li>
+  <li><strong>Single control-plane rule</strong> — a cluster holds exactly one CP; assigning a second is rejected with <code>409 cluster already has a control-plane</code>. Re-assigning the node that already <em>is</em> the CP is a no-op refresh. High availability is a documented non-goal for now.</li>
+  <li><strong>Pin interaction</strong> — if you manually re-pin a cluster member to a <em>different</em> image, it silently leaves the cluster image on its next boot (and fails its config fetch for its role). The Images page's Selection Preview shows <strong>Pinned</strong> rows so pin state is always visible; re-assignment is idempotent and re-pins correctly.</li>
+</ul>
+
+<h2>Troubleshooting</h2>
+<table>
+  <tr><th>Symptom</th><th>Cause &amp; fix</th></tr>
+  <tr>
+    <td>Worker boots, console shows config re-polling</td>
+    <td>Normal "CP-late" race: the worker waits (bounded by <code>FF_K8S_CP_WAIT_SEC</code>, default 600 s) for the control-plane endpoint. When the budget expires the agent exits loudly — but the heartbeat agent keeps the node <strong>Online</strong>, so just re-boot (or re-assign + reboot) the node once the CP is up. No bootloop, no manual intervention needed in the common case.</td>
+  </tr>
+  <tr>
+    <td>Cluster stuck <code>provisioning</code></td>
+    <td>No members assigned, or the CP isn't online yet. Check the members table and Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one.</td>
+  </tr>
+  <tr>
+    <td>Cluster degrades after a node dies</td>
+    <td>The 90 s offline sweeper flips the node <code>offline</code>; status drops <code>ready</code> → <code>forming</code> (or <code>provisioning</code> if the CP was the dead node). Recovers on reboot.</td>
+  </tr>
+  <tr>
+    <td>Worker joins with "token rejected"</td>
+    <td>The join token was rotated after the worker last fetched its config. Re-provision the worker.</td>
+  </tr>
+  <tr>
+    <td><code>409 cluster already has a control-plane</code></td>
+    <td>Single-CP rule. Remove the existing CP from the cluster first, or pick another cluster.</td>
+  </tr>
+  <tr>
+    <td>Node boots a non-k8s image</td>
+    <td>Its pin was changed or deleted with the cluster. Re-assign it (assignment re-pins) or pin manually in Images.</td>
+  </tr>
+  <tr>
+    <td>kubeconfig button disabled</td>
+    <td>The CP hasn't uploaded yet (409 by design). Wait for CP <strong>Online</strong> + k3s start, or check the CP console.</td>
+  </tr>
+</table>
+
+<h3>Agent knobs</h3>
+<p>Environment variables or kernel args understood by the k8s agent (<code>discovery/k8s-agent.sh</code> in the repo):</p>
+<table>
+  <tr><th>Knob</th><th>Default</th><th>Meaning</th></tr>
+  <tr><td><code>FF_K8S_DRY_RUN</code></td><td><code>0</code></td><td><code>1</code> = skip launching k3s and the kubeconfig wait/upload (for CI/tests).</td></tr>
+  <tr><td><code>FF_K8S_POLL_BASE_SEC</code> / <code>FF_K8S_POLL_MAX_SEC</code></td><td><code>2</code> / <code>30</code></td><td>Cluster-config poll backoff floor/cap (seconds).</td></tr>
+  <tr><td><code>FF_K8S_CP_WAIT_SEC</code></td><td><code>600</code></td><td>Worker: max seconds to wait for the control-plane endpoint.</td></tr>
+  <tr><td><code>FF_CLUSTER_CONFIG_URL</code></td><td>derived</td><td>Full cluster-config URL override (tests).</td></tr>
+  <tr><td><code>FF_KUBECONFIG_FILE</code></td><td><code>/etc/rancher/k3s/k3s.yaml</code></td><td>Kubeconfig path the CP waits for.</td></tr>
+  <tr><td><code>FF_K3S_BIN</code></td><td><code>k3s</code></td><td>k3s binary override (image installs <code>/usr/local/bin/k3s</code>).</td></tr>
+</table>
+<p>The control-plane kubeconfig wait itself is a hard 300 s budget (not a knob) — k3s server writes the file, or the CP tail gives up loudly.</p>
+
+<h2>Airgapped networks and version bumps</h2>
+<p>The image recipe pins the exact k3s release and verifies its SHA-256 at build time:</p>
+<pre><code>ARG FF_K3S_MIRROR=https://github.com/k3s-io/k3s/releases/download
+ARG FF_K3S_VERSION=v1.37.3%2Bk3s1
+ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c</code></pre>
+<ul>
+  <li><strong>Airgapped LAN:</strong> host the binary at the same <code>&lt;mirror&gt;/&lt;version&gt;/k3s</code> path on an internal mirror and override the base at build time — the SHA-256 check still applies:</li>
+</ul>
+<pre><code>buildah bud --build-arg FF_K3S_MIRROR=https://mirror.internal/k3s \
+  -t fastfarm-k8s examples/images/k8s/</code></pre>
+<ul>
+  <li><strong>Version bump:</strong> fetch the new release's amd64 SHA-256 from the <a href="https://github.com/k3s-io/k3s/releases">k3s releases page</a>, then update <strong>both</strong> <code>FF_K3S_VERSION</code> (note the <code>%2B</code> encoding for <code>+</code>) and <code>FF_K3S_SHA256</code> in the same commit. A mismatched pair fails the build loudly — by design.</li>
+</ul>
+
+<h2>API reference</h2>
+<table>
+  <tr><th>Route</th><th>Purpose</th></tr>
+  <tr><td><code>GET /api/v1/clusters</code> · <code>POST /api/v1/clusters</code></td><td>List / create (201; duplicate name → 409)</td></tr>
+  <tr><td><code>GET</code> · <code>PATCH</code> · <code>DELETE /api/v1/clusters/{id}</code></td><td>Read / rename·re-image·rotate / delete (204)</td></tr>
+  <tr><td><code>GET</code> · <code>POST /api/v1/clusters/{id}/nodes</code></td><td>Members / assign (pins to cluster image; second CP → 409)</td></tr>
+  <tr><td><code>DELETE /api/v1/clusters/{id}/nodes/{mac}</code></td><td>Unassign (204)</td></tr>
+  <tr><td><code>GET /api/v1/clusters/{id}/kubeconfig</code></td><td>Download (409 before CP upload)</td></tr>
+  <tr><td><code>POST /api/v1/clusters/{id}/kubeconfig?mac=</code></td><td><em>Node-facing</em> — CP agent upload (≤256 KB)</td></tr>
+  <tr><td><code>GET /api/v1/nodes/{mac}/cluster-config</code></td><td><em>Node-facing</em> — post-boot config fetch</td></tr>
+</table>
+
+<p class="meta">Adapted for this site from the project's <code>docs/KUBERNETES.md</code> (Slice A). Live-hardware verification for this slice is still in progress; the execution plan lives in <code>docs/PLANS/kubernetes-clustering.md</code> in the repository.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

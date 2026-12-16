@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>FastFarm — turn bare-metal machines into a compute cluster</title>
+<meta name="description" content="FastFarm is a single container that boots bare-metal machines over the network into a working compute cluster. Documentation and guides.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html" aria-current="page">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>FastFarm</h1>
+<p class="lede">Turn ordinary computers into a working compute cluster in minutes. Plug machines into your network, boot them over the network, and they appear in your browser ready to use — no per-machine OS installs, no setup marathons.</p>
+
+<h2>What is this?</h2>
+<p>FastFarm is a single container you run on a Linux machine on your local network — at home, in a small office, or in a compact research lab. It handles everything needed to boot bare-metal machines over the network: it detects each machine's hardware, picks the right operating system image for it, boots it, and tracks which nodes are online in a built-in web dashboard. There is no login required out of the box, because it is designed for isolated lab networks.</p>
+
+<h2>How it works</h2>
+<ol>
+  <li><strong>Point your router at FastFarm.</strong> Two small DHCP settings on your existing router tell network-booting machines where to find FastFarm. The web UI shows you the exact values to copy. (<a href="pxe-setup.html">Router &amp; PXE Setup</a>)</li>
+  <li><strong>Boot any machine over the network.</strong> Power on a machine and choose "network boot" in its boot menu. You do not need to pre-register it. FastFarm serves it a tiny discovery system that scans its CPU, RAM, GPUs, disks, and network cards.</li>
+  <li><strong>FastFarm matches hardware to an OS image.</strong> It labels the machine with hardware tags (like <span class="tag">#nvidia</span> or <span class="tag">#nvme</span>) and deterministically picks the best matching image — a built-in default, or one of your own.</li>
+  <li><strong>The machine boots and reports in.</strong> It appears in the web UI as <strong>Online</strong>, with its IP address and a one-click copyable SSH command.</li>
+</ol>
+
+<h2>Quickstart</h2>
+<pre><code>docker compose up -d
+docker compose logs -f fastfarm</code></pre>
+<p>Then open <code>http://&lt;host-ip&gt;:8080</code> in your browser. On first launch, the built-in default OS image builds automatically (~1–2 minutes — watch the Logs page). Full step-by-step: <a href="getting-started.html">Getting Started</a>.</p>
+
+<h2>Where to go next</h2>
+<ul class="cards">
+  <li><a class="card" href="what-is-hpc.html">
+    <strong>What is HPC?</strong>
+    <span>New to clusters? Plain-language explanations of clusters, network booting, and how FastFarm works — plus a glossary.</span>
+  </a></li>
+  <li><a class="card" href="getting-started.html">
+    <strong>Getting Started</strong>
+    <span>Install FastFarm and boot your first node, end to end.</span>
+  </a></li>
+  <li><a class="card" href="pxe-setup.html">
+    <strong>Router &amp; PXE Setup</strong>
+    <span>Configure DHCP options 66/67/93 on your router, including mixed x86_64 + arm64 networks.</span>
+  </a></li>
+  <li><a class="card" href="custom-images.html">
+    <strong>Custom Images</strong>
+    <span>Build your own bootable OS images from a Containerfile or an existing container image, and target them at the right machines with tags.</span>
+  </a></li>
+  <li><a class="card" href="kubernetes.html">
+    <strong>Kubernetes Clusters</strong>
+    <span>Boot nodes straight into a working k3s Kubernetes cluster, with kubeconfig download and join-token rotation.</span>
+  </a></li>
+  <li><a class="card" href="troubleshooting.html">
+    <strong>Troubleshooting</strong>
+    <span>What to check when a node never appears, gets stuck, or an image fails to build.</span>
+  </a></li>
+</ul>
+
+<h2>Project status</h2>
+<div class="note">
+<p><strong>Alpha / early testing.</strong> End-to-end network boot is verified live on x86_64 UEFI hardware: discovery, the built-in default image, SSH key injection, and custom images (including Ubuntu 24.04 LTS with systemd). Mixed-architecture support (x86_64 + arm64) and Kubernetes clustering are implemented and CI-tested, with live-hardware verification still in progress on those paths.</p>
+</div>
+
+<p>
+  Source code and issue tracker: <a href="https://github.com/svyourmom/FastFarm">github.com/svyourmom/FastFarm</a><br>
+  Ready-to-sync example OS image recipes: <a href="https://github.com/svyourmom/fastfarm-images">github.com/svyourmom/fastfarm-images</a>
+</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

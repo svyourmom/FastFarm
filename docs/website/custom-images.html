@@ -1,0 +1,212 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Custom Images — FastFarm</title>
+<meta name="description" content="Build your own bootable OS images for FastFarm from a Containerfile or an existing container image, and target them at the right nodes with tags.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html" aria-current="page">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>Custom Images</h1>
+<p class="lede">The built-in default image gets you booting in minutes. Custom images let you decide <em>what</em> each machine runs — a GPU compute stack, a specific distro, a Kubernetes node image — and make FastFarm put the right one on the right machines automatically.</p>
+
+<h2>What an "image" is here</h2>
+<p>A FastFarm image is a bootable operating system made of three files, served over HTTP:</p>
+<ul>
+  <li><code>vmlinuz</code> — the Linux kernel.</li>
+  <li><code>initrd.img</code> — the initial ramdisk: a tiny temporary system that sets up networking, downloads the real filesystem, and hands over.</li>
+  <li><code>rootfs.squashfs</code> — the compressed root filesystem (everything under <code>/</code>).</li>
+</ul>
+<p>Nodes boot the image <strong>into RAM</strong>: the squashfs mounts read-only, with a writable overlay in memory on top. Nothing is written to the machine's disk by default, so every boot starts clean and machines are interchangeable.</p>
+
+<h2>Where images come from</h2>
+<ul>
+  <li><strong>Built-in defaults</strong> — <code>default-x86_64</code> and <code>default-arm64</code> are prepared automatically on first launch. Protected from deletion; a good fallback and a working baseline.</li>
+  <li><strong>The web UI</strong> — create an image inline with a <strong>Containerfile</strong> (built inside FastFarm) or point at an existing <strong>OCI container image</strong> in a registry (<code>oci_ref</code>).</li>
+  <li><strong>Git repositories</strong> — keep image definitions as code: a repo of <code>image.yaml</code> + <code>Containerfile</code> directories that FastFarm syncs (by polling or webhook) and builds automatically.</li>
+</ul>
+
+<h2>How the build works</h2>
+<p>For every custom image, FastFarm's builder runs four steps:</p>
+<ol>
+  <li><strong>Acquire the root filesystem.</strong> A <code>Containerfile</code> is built locally (buildah); an <code>oci_ref</code> is pulled from the registry (skopeo) for the image's architecture.</li>
+  <li><strong>Extract boot artifacts.</strong> It finds the kernel under <code>/boot/</code> (<code>vmlinuz*</code>) and the ramdisk (<code>initrd.img*</code>, <code>initramfs*</code>, … in that preference order) and copies them out. Backup-style files (<code>.old</code>, <code>.bak</code>, …) are ignored.</li>
+  <li><strong>Pack the rootfs.</strong> The rest becomes <code>rootfs.squashfs</code> (zstd compression), excluding <code>/boot</code>, <code>/tmp</code>, and package caches.</li>
+  <li><strong>Validate and swap.</strong> All three artifacts must exist and be non-empty; the result is swapped into place atomically so booting nodes never see a partial build.</li>
+</ol>
+<div class="warn">
+<p><strong>Important:</strong> the kernel and ramdisk are taken <strong>verbatim</strong>. FastFarm does <em>not</em> rewrite your image or inject its own boot logic into it. Your image must therefore follow the boot contracts below — this is the single biggest source of custom-image mistakes.</p>
+</div>
+<p>Rule of thumb for step 2: make sure <code>/boot/</code> contains <strong>exactly one</strong> active kernel and <strong>exactly one</strong> netboot-capable ramdisk. If you build your own initramfs, remove the stock distro one (e.g. Alpine's <code>/boot/initramfs-lts</code>) so the right file is picked deterministically.</p>
+
+<h2>The <code>image.yaml</code> reference</h2>
+<p>Git-synced images are declared in an <code>image.yaml</code> next to their <code>Containerfile</code>:</p>
+<pre><code>name: gpu-cuda-ubuntu24        # Required. Unique image name in FastFarm.
+arch: x86_64                   # Required. "x86_64" or "arm64" (case-insensitive).
+priority: 20                   # Optional integer (default: 0). Tie-breaker weight.
+source:                        # Required. EXACTLY ONE of containerfile or oci_ref:
+  containerfile: ./Containerfile
+  # oci_ref: ghcr.io/org/hpc-cuda:24.04
+tags:                          # Optional list. Normalized to lowercase with leading "#".
+  - "#nvidia"
+  - "#cuda"
+required_tags:                 # Optional list. Node MUST carry every listed tag to match.
+  - "#nvidia"
+kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args.</code></pre>
+<p>Validation rules:</p>
+<ul>
+  <li><code>name</code> must be unique across all images in FastFarm.</li>
+  <li><code>source</code>: exactly one of <code>containerfile</code> (path relative to the <code>image.yaml</code>) or <code>oci_ref</code> (bare refs default to <code>docker://</code>). Neither or both fails sync validation.</li>
+  <li>Tags are trimmed, lowercased, auto-prefixed with <code>#</code> (<code>NVIDIA</code> → <span class="tag">#nvidia</span>), and deduplicated. Anything listed in <code>required_tags</code> is treated as required even if not repeated in <code>tags</code>.</li>
+  <li>Unknown YAML keys are ignored (forward compatibility).</li>
+  <li>When a synced repo gets a new commit that changes an image, FastFarm updates the record and queues a rebuild automatically.</li>
+</ul>
+
+<h2>What your image must do (the four contracts)</h2>
+<p>A custom image conforms to FastFarm when it fulfills these. Working reference implementations: the built-in default image recipe (<code>packaging/default-image/</code> in the repo), <code>examples/images/alpine-compute/</code>, <code>examples/images/k8s/</code>, and the live-verified recipes in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a>.</p>
+
+<h3>1. Netboot initramfs</h3>
+<p>The ramdisk in <code>/boot/</code> must:</p>
+<ul>
+  <li>Mount the pseudo-filesystems <code>/proc</code>, <code>/sys</code>, <code>/dev</code> (devtmpfs), <code>/dev/pts</code>, and a real <strong>tmpfs on <code>/tmp</code></strong> (e.g. <code>mount -t tmpfs -o size=80% tmpfs /tmp</code>). Note: overlayfs refuses the initramfs root as upper/work dir, so <code>/tmp</code> must be its own tmpfs.</li>
+  <li>Load (or build in) the needed kernel modules: <code>loop</code>, <code>squashfs</code>, <code>overlay</code>; <code>af_packet</code> (DHCP raw sockets — without it <code>udhcpc</code> fails with "AF_PACKET: Address family not supported by protocol"); your NIC drivers plus any firmware blobs; the dynamic loader if using dynamically linked BusyBox.</li>
+  <li>Bring each non-loopback NIC up (including on <code>udhcpc</code> "deconfig" events) and obtain an IPv4 lease via DHCP.</li>
+  <li>Read <code>rootfs=&lt;url&gt;</code> from the kernel command line, download the squashfs into the tmpfs, loop-mount it read-only, stack a writable overlayfs on top, and <code>exec switch_root</code> into the real init (e.g. <code>/sbin/init</code> or <code>/lib/systemd/systemd</code>).</li>
+  <li>Fail loudly: on any hard error, print a diagnostic banner, recent <code>dmesg</code>, and network state, then drop to a shell on the console — never panic silently.</li>
+</ul>
+
+<h3>2. Target OS: init and networking</h3>
+<p>After handoff, the target system must bring up loopback and DHCP networking itself, and work with a read-only root + ephemeral RAM overlay (no writes to persistent disks required).</p>
+
+<h3>3. Boot-ready callback and heartbeat</h3>
+<p>To turn the node <strong>Online</strong> in the dashboard, the booted OS must run a small agent that:</p>
+<ol>
+  <li>Waits for a global IPv4 address on a non-loopback interface.</li>
+  <li>Reads <code>FF_SERVER</code>, <code>FF_MAC</code>, <code>FF_IMAGE</code> (from the environment or <code>/proc/cmdline</code>).</li>
+  <li>POSTs JSON to <code>$FF_SERVER/api/v1/nodes/$FF_MAC/ready</code>:</li>
+</ol>
+<pre><code>{
+  "ip": "192.168.1.42",
+  "image": "my-custom-image",
+  "uptime_sec": 18
+}</code></pre>
+<p><code>ip</code> is required (non-empty IPv4); <code>image</code> records what the node booted; <code>uptime_sec</code> is optional.</p>
+<ol start="4">
+  <li>Repeats the POST every <strong>30 seconds</strong>. FastFarm marks the node <strong>Offline</strong> if no heartbeat arrives for over <strong>90 seconds</strong>.</li>
+</ol>
+<div class="warn">
+<p><strong>systemd gotcha:</strong> systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments. On systemd distros (e.g. Ubuntu 24.04), your ready-agent must read <code>FF_SERVER</code>, <code>FF_MAC</code>, and <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly.</p>
+</div>
+
+<h3>4. SSH access and key injection (recommended)</h3>
+<p>For the one-click <code>ssh root@&lt;node-ip&gt;</code> workflow to work out of the box:</p>
+<ul>
+  <li>Install <code>openssh-server</code> and generate host keys <strong>at build time</strong> (<code>ssh-keygen -A</code>) — the rootfs is read-only at runtime.</li>
+  <li>Configure key-only root login (<code>PermitRootLogin prohibit-password</code>, <code>PubkeyAuthentication yes</code>, <code>PasswordAuthentication no</code>).</li>
+  <li>At boot, fetch the operator's public key from <code>GET $FF_SERVER/boot/ssh_pubkey</code> (200 when a key is configured via the UI health bar or <code>FF_SSH_PUBKEY</code>; 404 when unset) and append it to <code>/root/.ssh/authorized_keys</code> (0700 dir, 0600 file).</li>
+</ul>
+<p>The reference <code>fastfarm-ready.sh</code> in the built-in default image handles all of this — copy from it rather than reinventing.</p>
+
+<h2>What FastFarm passes to your image</h2>
+<p>When a node boots your image, it receives these kernel command-line parameters (also available as PID 1 environment variables):</p>
+<table>
+  <tr><th>Parameter</th><th>Set by</th><th>Meaning</th></tr>
+  <tr><td><code>rootfs=&lt;url&gt;</code></td><td>FastFarm (always)</td><td>Absolute HTTP URL to <code>rootfs.squashfs</code>. The initramfs must download and mount it.</td></tr>
+  <tr><td><code>FF_SERVER=&lt;url&gt;</code></td><td>FastFarm (always)</td><td>Base URL of the FastFarm HTTP server (used for the SSH pubkey and the ready callback).</td></tr>
+  <tr><td><code>FF_IMAGE=&lt;name&gt;</code></td><td>FastFarm (always)</td><td>Name of the selected image; echoed back in the ready callback.</td></tr>
+  <tr><td><code>FF_MAC=&lt;mac&gt;</code></td><td>FastFarm (always)</td><td>Lowercase colon-separated boot MAC address.</td></tr>
+  <tr><td><em>your kernel args</em></td><td>Image definition (optional)</td><td>Anything from <code>image.yaml</code> / the UI, e.g. console settings.</td></tr>
+</table>
+<div class="note">
+<p><strong>Console tip:</strong> <code>console=tty0 console=ttyS0,115200</code> (serial last) mirrors kernel output to both the monitor and serial, and attaches the system console to serial — ideal for headless servers. arm64 boards use <code>console=ttyAMA0,115200</code> instead of <code>ttyS0</code>.</p>
+</div>
+
+<h2>Adding an image via the web UI</h2>
+<ol>
+  <li>Open <strong>Images</strong> (<code>/images</code>) and click <strong>+ Add Image</strong>.</li>
+  <li>Enter a unique <strong>Name</strong>, target <strong>Architecture</strong>, <strong>Tags</strong> (mark hardware-specific tags like <span class="tag">#nvidia</span> as <strong>Required</strong> so non-matching nodes never pick it), <strong>Priority</strong>, and kernel args.</li>
+  <li>Provide <strong>either</strong> an OCI reference (<code>ghcr.io/...</code>) <strong>or</strong> an inline Containerfile that satisfies the contracts above.</li>
+  <li>Click <strong>Create Image</strong>, then <strong>Build</strong>.</li>
+  <li>Watch the build log (image row's <strong>Logs</strong> button, or <code>/logs</code> for full buildah errors) until the badge turns <strong>Ready</strong> (green).</li>
+</ol>
+
+<h2>Adding images via a Git repository</h2>
+<p>Repository layout — one directory per image:</p>
+<pre><code>my-fastfarm-images/
+├── alpine-compute/
+│   ├── image.yaml
+│   └── Containerfile
+└── gpu-cuda/
+    ├── image.yaml
+    └── Containerfile</code></pre>
+<ol>
+  <li>Create a Git repo with one or more <code>&lt;dir&gt;/image.yaml</code> (+ <code>Containerfile</code> for local builds) following the schema above.</li>
+  <li>On the <strong>Images</strong> page, under <strong>Connected Git Repositories</strong>, click <strong>+ Connect Git Repo</strong>, enter URL, branch, and poll interval, then <strong>Sync All</strong>.</li>
+  <li>FastFarm imports each manifest and builds automatically; later commits trigger rebuilds.</li>
+</ol>
+
+<h2>Preview and verify</h2>
+<ol>
+  <li>Click <strong>Preview Selection</strong> on the Images page to see which discovered nodes would switch to your image on their next reboot (rows that would change are highlighted).</li>
+  <li>Reboot a matching node — or pin a test node in Inventory to be certain.</li>
+  <li>Watch <strong>Node Status</strong> and <strong>Logs</strong>: the node skips Discovery, downloads its three artifacts, boots into RAM, calls the ready endpoint, and turns <strong>Online</strong> with your image name in the Active Image column.</li>
+</ol>
+
+<h2>How selection works (recap)</h2>
+<ol>
+  <li><strong>Disabled nodes</strong> exit network boot to their local disk.</li>
+  <li><strong>Manual pins</strong> always win (if the pinned image is ready).</li>
+  <li><strong>Eligibility:</strong> image must be enabled, built (ready), same architecture as the node, and carry every <code>required_tag</code> the node has.</li>
+  <li><strong>Scoring:</strong> <code>score = (matched_tags × 10) + priority</code>. Non-default images with zero matched tags are excluded.</li>
+  <li><strong>Tie-breakers:</strong> highest score → most matched tags → highest priority → most recently updated → the default image.</li>
+</ol>
+<p>Common auto-derived tags you can target: <span class="tag">#x86_64</span> <span class="tag">#arm64</span> <span class="tag">#nvidia</span> <span class="tag">#amd</span> <span class="tag">#infiniband</span> <span class="tag">#nvme</span> <span class="tag">#mem-64g+</span> <span class="tag">#mem-256g+</span>, plus any manual tag you add (e.g. <span class="tag">#rack-1</span>).</p>
+
+<h2>Existing recipes to learn from</h2>
+<ul>
+  <li><code>examples/images/alpine-compute/</code> — in-repo Alpine compute recipe.</li>
+  <li><code>examples/images/k8s/</code> — the Kubernetes node recipe (see the <a href="kubernetes.html">Kubernetes guide</a>).</li>
+  <li><code>examples/images/gpu-cuda/</code> — example GPU recipe shape.</li>
+  <li><a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> — ready-to-connect Git repo with live-verified recipes: <code>alpine-compute</code>, <strong>Ubuntu 24.04 LTS with real systemd</strong>, and a direct-framebuffer <code>doom</code> image.</li>
+</ul>
+
+<h2>Common failures</h2>
+<ul>
+  <li><strong>Build fails: "no vmlinuz* file found"</strong> (or initrd) — your Containerfile/OCI image must install a kernel package that places <code>/boot/vmlinuz*</code> and a netboot initramfs under <code>/boot/</code>.</li>
+  <li><strong>Build fails pulling an oci_ref</strong> — confirm the registry image is reachable from the FastFarm host and has a manifest for the target architecture.</li>
+  <li><strong>Node drops to <code>(initramfs)</code> or hangs before handoff</strong> — the ramdisk didn't handle <code>rootfs=&lt;url&gt;</code> (a stock distro initramfs got extracted instead of your netboot one).</li>
+  <li><strong>Node pings/SSHes but stays Booting (amber)</strong> — the ready callback isn't running or can't reach <code>FF_SERVER</code>.</li>
+</ul>
+<p>Full symptom-by-symptom list: <a href="troubleshooting.html">Troubleshooting</a>.</p>
+
+<p class="meta">Adapted for this site from the project's <code>docs/CUSTOM_IMAGES.md</code>, which is the normative custom-image contract.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

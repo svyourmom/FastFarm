@@ -1,0 +1,207 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Troubleshooting — FastFarm</title>
+<meta name="description" content="Symptom-by-symptom troubleshooting for FastFarm: nodes that never appear or get stuck, DHCP/PXE problems, image build and boot failures, and Kubernetes issues.">
+<link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="troubleshooting.html" aria-current="page">Troubleshooting</a>
+    </nav>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>Troubleshooting</h1>
+<p class="lede">Symptom-first guide: find what you're seeing, follow the checks.</p>
+
+<h2>First, know where to look</h2>
+<ul>
+  <li><strong>PXE page</strong> — service health (TFTP/HTTP listeners, detected interface, staged bootloaders and images) and your router's Option 66/67 values.</li>
+  <li><strong>Logs page</strong> (<code>/logs</code>) — live server log tail: raw TFTP requests, HTTP boot/check-in/ready events, and image-build output. Has pause, filter, copy, and download.</li>
+  <li><strong><code>docker compose logs -f fastfarm</code></strong> — the same logs from the host, useful when the UI itself is unreachable.</li>
+  <li><strong>The node's own console</strong> — kernel and boot messages on the monitor or serial port (<code>ttyS0,115200</code> on x86_64; <code>ttyAMA0,115200</code> on arm64). FastFarm's boot failures are designed to print loudly here.</li>
+</ul>
+
+<h2>Nodes: never appear or get stuck</h2>
+
+<h3>Node never appears in the dashboard at all</h3>
+<p>No TFTP request ever reaches FastFarm, so the problem is before FastFarm:</p>
+<ul>
+  <li><strong>Router options:</strong> Option 66 = FastFarm host IP, Option 67 = the right bootfile for the machine's firmware (see the bootfile table in <a href="pxe-setup.html">Router &amp; PXE Setup</a>). A mismatch is the most common cause.</li>
+  <li><strong>Firewall:</strong> the FastFarm host must accept <strong>UDP/69</strong> (TFTP) and <strong>TCP/8080</strong> (HTTP) from the LAN. Check <code>ufw</code>/<code>firewalld</code>/cloud security groups.</li>
+  <li><strong>Port 69 conflict:</strong> if another DHCP/TFTP service already holds UDP/69, the PXE page shows a yellow warning naming the conflict. Stop the other service and restart FastFarm.</li>
+  <li><strong>Wrong interface:</strong> multi-homed host? Set <code>FF_BIND_INTERFACE=enp3s0</code> (or the interface facing the nodes) and restart. Auto-detection can pick VPN, Docker bridge, or loopback interfaces.</li>
+  <li><strong>Different subnet/VLAN:</strong> FastFarm serves one broadcast domain; DHCP requests don't cross routers by default. Either put nodes on the same VLAN or run a DHCP relay/ProxyDHCP box (see <a href="pxe-setup.html">Router &amp; PXE Setup</a>).</li>
+  <li><strong>Machine not actually PXE-booting:</strong> enable it in the machine's BIOS/UEFI (often "Network Stack", "PXE Boot", or per-NIC "Boot Agent"), and pick the network device in the one-time boot menu.</li>
+</ul>
+
+<h3>Node stuck in Discovering (blue)</h3>
+<p>The Discovery OS started but never reported back:</p>
+<ul>
+  <li><strong>Check the Logs page</strong> for TFTP/HTTP activity from that MAC. If you see the Discovery request but no check-in, the discovery initramfs couldn't reach FastFarm over HTTP — usually a wrong <code>next-server</code> IP baked into the boot script (interface mismatch again).</li>
+  <li><strong>Look at the node's console</strong> — the Discovery OS prints what it's doing and fails loudly with a diagnostic banner and shell if something is wrong.</li>
+  <li><strong>Missing Discovery bundle for the architecture:</strong> the PXE page's <em>Bootloaders &amp; Built-In Images</em> indicators show if the Discovery bundle for the client's arch isn't staged. Mixed-arch serving needs the CI-published image with per-arch <code>bundles/</code> — a local <code>docker build .</code> only builds the host architecture.</li>
+</ul>
+
+<h3>Node stuck in Booting (amber)</h3>
+<p>Discovery worked; the assigned OS image isn't coming up:</p>
+<ul>
+  <li><strong>Logs page:</strong> look for the rootfs download and the <code>/ready</code> callback for that MAC. If the rootfs was never requested, the handoff failed — check the node console for an <code>(initramfs)</code> prompt or a kernel panic.</li>
+  <li><strong>Common causes on custom images:</strong> a stock distro initramfs was picked instead of your netboot one (make sure <code>/boot/</code> has exactly one kernel and one netboot-capable ramdisk); the image's ready-agent isn't running or can't reach <code>FF_SERVER</code>; kernel args don't match the console.</li>
+  <li><strong>Wrong image for the hardware:</strong> a GPU image without required drivers, or an image whose required tags don't match, can boot but fail to come up. Check the Images page's <strong>Preview Selection</strong> to see what the node should get.</li>
+</ul>
+
+<h3>Node shows Online, then flaps to Offline</h3>
+<ul>
+  <li>The heartbeat agent POSTs every 30 s; FastFarm marks the node Offline after 90 s of silence. Flapping usually means the node's OS crashed/rebooted, or its network dropped.</li>
+  <li>Check the node's console for a panic or the k8s agent exiting (see the <a href="kubernetes.html">Kubernetes</a> page's troubleshooting table for cluster-specific cases).</li>
+</ul>
+
+<h3>Node boots the wrong image</h3>
+<ul>
+  <li><strong>A manual pin wins over tags.</strong> Check the node's detail drawer in Inventory for a pin, or the <strong>Pinned</strong> column in Images → Preview Selection.</li>
+  <li><strong>Tag mismatch:</strong> auto-derived tags come from hardware (<span class="tag">#nvidia</span>, <span class="tag">#nvme</span>, …). If a required tag is missing, the image is skipped. Re-discover the node (Delete Node, reboot) if hardware changed.</li>
+  <li><strong>Architecture:</strong> selection strictly matches <code>image.arch == node.arch</code>; a mismatched image is never auto-selected — only an explicit pin bypasses this.</li>
+</ul>
+<h2>DHCP / PXE problems</h2>
+
+<h3>Machines get an IP but never boot</h3>
+<ul>
+  <li>Confirm Option 66 and 67 are set <em>on the DHCP server that answers the PXE client</em>. If your router does normal DHCP and you added a separate dnsmasq, make sure the two agree (or use dnsmasq in ProxyDHCP mode — see <a href="pxe-setup.html">Router &amp; PXE Setup</a>).</li>
+  <li>Some firmwares ignore Option 66 and use only the DHCP relay's own address — verify the client console shows the expected next-server IP.</li>
+</ul>
+
+<h3>UEFI machine gets the BIOS bootfile (or vice versa)</h3>
+<ul>
+  <li>This is the classic mixed-firmware symptom: the machine hangs after "PXE-E..." or boots into an undionly chain that can't load an EFI kernel.</li>
+  <li>Fix: use per-architecture Option 93 matching (dnsmasq <code>dhcp-match</code>/<code>dhcp-boot</code>, ISC <code>option arch</code>, or Kea client classes — all in <a href="pxe-setup.html">Router &amp; PXE Setup</a>), or set a single Option 67 matching your homogeneous fleet.</li>
+</ul>
+
+<h3>ISC dhcpd: option arch comparisons never match</h3>
+<ul>
+  <li>Option 93 is a 16-bit value. Declare it first (<code>option arch code 93 = unsigned integer 16;</code>) and compare <strong>raw bytes</strong>: <code>00:07</code>, <code>00:09</code>, <code>00:0b</code> — not bare integers like <code>7</code>. A bare-integer comparison parses but never matches, and nodes silently fall back to the default BIOS bootfile.</li>
+</ul>
+
+<h3>Node drops to the iPXE shell with a diagnostic</h3>
+<ul>
+  <li>This is by design for unsupported clients: truly 32-bit x86, 32-bit ARM, RISC-V, IA-64, or an unknown architecture — or a supported arch whose Discovery bundle isn't staged on this host. The script prints the requested arch and the staged ones.</li>
+  <li>Check the Live PXE Activity Feed on the dashboard and the <em>Bootloaders &amp; Built-In Images</em> readiness indicators on the PXE page; fix the Option 67 ↔ Option 93 mapping or stage the missing bundle.</li>
+</ul>
+
+<h3>Hand-rolled iPXE script chains and gets the wrong console args</h3>
+<ul>
+  <li>A client that chains to FastFarm without reporting an architecture gets the host-architecture Discovery bundle with x86_64-style console arguments. Harmless on x86_64 hosts; on arm64 hosts the serial-console args would be wrong. Use proper Option 93 → bootfile mapping.</li>
+</ul>
+
+<h3>Web UI unreachable, but nodes boot</h3>
+<ul>
+  <li>HTTP is TCP/8080. Check the firewall rule for that port specifically, and that <code>FF_HTTP_PORT</code> wasn't changed. TFTP working while HTTP fails is almost always a firewall rule gap, not a FastFarm bug.</li>
+</ul>
+
+<h2>Image builds</h2>
+
+<h3>Build fails: "no vmlinuz* file found" (or initrd)</h3>
+<ul>
+  <li>Your Containerfile/OCI image must install a kernel package that places <code>/boot/vmlinuz*</code> and a netboot initramfs under <code>/boot/</code>. Alpine: <code>apk add linux-lts</code> plus your own initramfs generation; Debian/Ubuntu: a <code>linux-image</code> package. Backup-style files (<code>.old</code>, <code>.bak</code>) are ignored by design.</li>
+</ul>
+
+<h3>Build fails pulling an oci_ref</h3>
+<ul>
+  <li>Confirm the registry image is reachable <em>from inside the FastFarm container</em> (DNS, proxy, credentials), and that its manifest list covers the image's target architecture. Bare refs default to <code>docker://</code>.</li>
+</ul>
+
+<h3>image.yaml rejected at sync</h3>
+<ul>
+  <li>Check: <code>name</code> unique and non-empty; <code>arch</code> is <code>x86_64</code> or <code>arm64</code>; exactly one of <code>containerfile</code> / <code>oci_ref</code> (both or neither fails); the Containerfile path is relative to the <code>image.yaml</code> and exists in the repo. Unknown keys are ignored, so a typo'd key won't fail sync — a missing required one will.</li>
+</ul>
+
+<h3>Custom image builds on the wrong architecture</h3>
+<ul>
+  <li>Containerfile builds are <strong>host-native only</strong> (buildah runs inside the FastFarm container): an x86_64 host produces x86_64 images, an arm64 host arm64. No cross-compiling. For the other architecture, use an <code>oci_ref</code> with a multi-arch manifest list, or keep per-arch tags.</li>
+</ul>
+
+<h3>Build stays queued / never finishes</h3>
+<ul>
+  <li>Watch the image row's <strong>Logs</strong> button and <code>/logs</code>. Buildah needs the container to run <code>privileged: true</code> — without it, container creation inside FastFarm fails with permission errors in the build log.</li>
+</ul>
+<h2>Custom image boot failures</h2>
+
+<h3>Node drops to <code>(initramfs)</code> or hangs before handoff</h3>
+<ul>
+  <li>The ramdisk didn't handle <code>rootfs=&lt;url&gt;</code>. The usual cause: a <strong>stock distro initramfs</strong> got extracted instead of your netboot one. Keep exactly one netboot-capable ramdisk in <code>/boot/</code> — if you build your own, remove the stock distro one (e.g. Alpine's <code>/boot/initramfs-lts</code>).</li>
+  <li>Less common: the squashfs URL is unreachable from the node (wrong bind interface), or required kernel modules (<code>loop</code>, <code>squashfs</code>, <code>overlay</code>, NIC drivers + firmware) are missing from the ramdisk.</li>
+</ul>
+
+<h3>udhcpc fails with "AF_PACKET: Address family not supported by protocol"</h3>
+<ul>
+  <li>The <code>af_packet</code> kernel module isn't loaded in the initramfs. Load (or build in) it — DHCP raw sockets need it.</li>
+</ul>
+
+<h3>overlayfs errors in the initramfs</h3>
+<ul>
+  <li>overlayfs refuses the initramfs root as upper/work dir. Mount a real <strong>tmpfs on <code>/tmp</code></strong> (e.g. <code>mount -t tmpfs -o size=80% tmpfs /tmp</code>) and use that for the overlay work dir.</li>
+</ul>
+
+<h3>Node boots but the console is blank / wrong port</h3>
+<ul>
+  <li>x86_64: use <code>console=tty0 console=ttyS0,115200</code> (serial last) to mirror kernel output to monitor and serial. arm64 boards: <code>console=ttyAMA0,115200</code> instead of <code>ttyS0</code>.</li>
+  <li><strong>Upgraded an arm64 host?</strong> The migrated <code>default-arm64</code> row keeps old kernel args from pre-mixed-arch releases. If serial output is missing after an upgrade, edit <code>default-arm64</code>'s kernel args on the Images page to <code>console=tty0 console=ttyAMA0,115200</code> (built-in rows cannot be deleted).</li>
+</ul>
+
+<h2>SSH and the ready callback</h2>
+
+<h3>Node is Online but <code>ssh root@&lt;ip&gt;</code> is refused</h3>
+<ul>
+  <li><strong>No SSH key configured:</strong> set one via the PXE page health bar (<em>+ Set Default SSH Key</em>) or <code>FF_SSH_PUBKEY</code> in the compose file. Nodes fetch it at boot from <code>GET $FF_SERVER/boot/ssh_pubkey</code> — a node booted <em>before</em> you set a key won't have it; reboot the node.</li>
+  <li><strong>Custom image doesn't run sshd:</strong> install <code>openssh-server</code>, generate host keys <strong>at build time</strong> (<code>ssh-keygen -A</code> — the rootfs is read-only at runtime), and configure key-only root login (<code>PermitRootLogin prohibit-password</code>, <code>PubkeyAuthentication yes</code>, <code>PasswordAuthentication no</code>).</li>
+  <li><strong>Image doesn't fetch the key:</strong> the boot-time step that appends <code>/root/.ssh/authorized_keys</code> (0700 dir, 0600 file) is part of the recommended contract — see <a href="custom-images.html">Custom Images</a> §4. The reference <code>fastfarm-ready.sh</code> in the built-in default image handles all of this.</li>
+</ul>
+
+<h3>Node boots fine but stays Booting (amber) forever</h3>
+<ul>
+  <li>The ready callback isn't running or can't reach <code>FF_SERVER</code>. The agent needs a global IPv4 on a non-loopback interface, then POSTs JSON to <code>$FF_SERVER/api/v1/nodes/$FF_MAC/ready</code> — check the Logs page for the request.</li>
+  <li><strong>systemd gotcha:</strong> systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments. On systemd distros (e.g. Ubuntu 24.04), the ready-agent must read <code>FF_SERVER</code>, <code>FF_MAC</code>, <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly.</li>
+</ul>
+
+<h2>Kubernetes</h2>
+<p>The cluster-specific cases (worker re-polling, "CP-late" race, token rotation, 409s, kubeconfig download) have their own table on the <a href="kubernetes.html">Kubernetes page</a>. Quick map:</p>
+<ul>
+  <li><strong>Cluster stuck <code>provisioning</code>:</strong> no members assigned, or the control plane isn't online. Check the members table and Node Status — a member that never heartbeats is a PXE/network problem (above), not a cluster one.</li>
+  <li><strong>Worker "token rejected":</strong> the join token was rotated after the worker last fetched its config. Re-provision the worker.</li>
+  <li><strong>kubeconfig button disabled:</strong> the control plane hasn't uploaded one yet (409 by design). Wait for CP Online + k3s start, or check the CP console.</li>
+  <li><strong>Node boots a non-k8s image:</strong> its pin was changed or dropped. Re-assign it (assignment re-pins) or pin manually.</li>
+</ul>
+
+<h2>Still stuck?</h2>
+<ul>
+  <li>Reproduce with the Logs page open (pause + filter by MAC makes this easy), grab the node's console output, and note the exact state transitions you saw.</li>
+  <li>Open an issue: <a href="https://github.com/svyourmom/FastFarm/issues">github.com/svyourmom/FastFarm/issues</a>. For custom-image contract questions, the normative reference is <code>docs/CUSTOM_IMAGES.md</code> in the repo.</li>
+</ul>
+
+<p class="meta">Adapted for this site from the troubleshooting sections of the project's <code>docs/GETTING_STARTED.md</code>, <code>docs/CUSTOM_IMAGES.md</code>, <code>docs/KUBERNETES.md</code>, and <code>docs/MIXED_ARCH_PXE.md</code>.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>
