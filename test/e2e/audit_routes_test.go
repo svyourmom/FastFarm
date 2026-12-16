@@ -34,17 +34,18 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-14 (custom-images e2e): client +1 for
-	// deleteGitRepo (DELETE /api/v1/git/repos/{id}); server +1 for the
-	// matching handleDeleteGitRepo route.
+	// Counts re-audited 2026-12-15 (kubernetes-clustering Slice A, Track B):
+	// server +11 for the cluster routes (9 UI + 2 node-facing). The 9 UI
+	// cluster routes are not yet in client.ts — Track D wires them; see
+	// uiPendingClientWiring below.
 	if len(clientRoutes) != 19 {
 		t.Fatalf("parsed %d client request() routes, want 19 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 26 {
-		t.Fatalf("parsed %d server routes, want 26 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 37 {
+		t.Fatalf("parsed %d server routes, want 37 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -67,15 +68,33 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 		return strings.HasPrefix(p, "/boot/") || strings.HasPrefix(p, "/assets/")
 	}
 	nodeFacing := map[string]bool{ // docs/DESIGN_SPEC.md §7 "Boot & Discovery"; keys normalized
-		"GET /boot/{}":                true,
-		"POST /api/v1/checkin":        true,
-		"POST /api/v1/nodes/{}/ready": true,
-		"GET /assets/{}/{}":           true,
-		"GET /{}":                     true, // SPA fallback
+		"GET /boot/{}":                        true,
+		"POST /api/v1/checkin":                true,
+		"POST /api/v1/nodes/{}/ready":         true,
+		"GET /api/v1/nodes/{}/cluster-config": true, // k8s agent post-boot fetch (clustering Slice A, D2)
+		"POST /api/v1/clusters/{}/kubeconfig": true, // CP agent kubeconfig upload (clustering Slice A, D7)
+		"GET /assets/{}/{}":                   true,
+		"GET /{}":                             true, // SPA fallback
+	}
+	// uiPendingClientWiring: bounded allowance for the 9 cluster UI routes
+	// added in clustering Slice A (Track B) whose client.ts wiring lands in
+	// Track D — client.ts is Track D-owned and cannot be touched here. When
+	// Track D wires them, DELETE this allowance and bump the client count
+	// above (the audit's own failure messages say "re-audit").
+	uiPendingClientWiring := map[string]bool{
+		"GET /api/v1/clusters":                true,
+		"POST /api/v1/clusters":               true,
+		"GET /api/v1/clusters/{}":             true,
+		"PATCH /api/v1/clusters/{}":           true,
+		"DELETE /api/v1/clusters/{}":          true,
+		"GET /api/v1/clusters/{}/nodes":       true,
+		"POST /api/v1/clusters/{}/nodes":      true,
+		"DELETE /api/v1/clusters/{}/nodes/{}": true,
+		"GET /api/v1/clusters/{}/kubeconfig":  true,
 	}
 	for _, r := range serverRoutes {
 		key := r.method + " " + normalizeServerPath(r.path)
-		if covered[key] || nodeFacing[key] {
+		if covered[key] || nodeFacing[key] || uiPendingClientWiring[key] {
 			continue
 		}
 		if prefixCovered(r.path) {

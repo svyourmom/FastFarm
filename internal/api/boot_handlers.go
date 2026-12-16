@@ -199,6 +199,17 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// Cluster k8s state (Slice A): additive optional ReadyRequest fields —
+	// old agents omit both and keep the pre-clustering behavior. Best effort:
+	// the heartbeat itself must not fail on a k8s-state write error.
+	if req.K8sNode != "" || req.K8sReady {
+		if err := s.st.MarkK8sState(ctx, mac, req.K8sNode, req.K8sReady); err != nil {
+			log.Printf("boot: mark k8s state for %s: %v", mac, err)
+		}
+		node.K8sNode = req.K8sNode
+		node.K8sReady = req.K8sReady
+	}
+
 	s.readyCallbacks.Add(1)
 	if prev.Status != core.StatusOnline || prev.IPAddress != req.IP || node.LastBootedImageID != prev.LastBootedImageID {
 		log.Printf("boot: ready %s ip=%s image=%s status=%s->%s (remote=%s)",

@@ -168,6 +168,20 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH /api/v1/settings", s.handleUpdateSettings)
 
+	// Clustering (docs/PLANS/kubernetes-clustering.md Slice A): management
+	// API for the Web UI, plus the node-facing cluster-config fetch.
+	mux.HandleFunc("GET /api/v1/clusters", s.handleListClusters)
+	mux.HandleFunc("POST /api/v1/clusters", s.handleCreateCluster)
+	mux.HandleFunc("GET /api/v1/clusters/{id}", s.handleGetCluster)
+	mux.HandleFunc("PATCH /api/v1/clusters/{id}", s.handleUpdateCluster)
+	mux.HandleFunc("DELETE /api/v1/clusters/{id}", s.handleDeleteCluster)
+	mux.HandleFunc("GET /api/v1/clusters/{id}/nodes", s.handleListClusterNodes)
+	mux.HandleFunc("POST /api/v1/clusters/{id}/nodes", s.handleAssignClusterNode)
+	mux.HandleFunc("DELETE /api/v1/clusters/{id}/nodes/{mac}", s.handleUnassignClusterNode)
+	mux.HandleFunc("GET /api/v1/clusters/{id}/kubeconfig", s.handleGetClusterKubeconfig)
+	mux.HandleFunc("GET /api/v1/nodes/{mac}/cluster-config", s.handleClusterConfig)
+	mux.HandleFunc("POST /api/v1/clusters/{id}/kubeconfig", s.handleUploadClusterKubeconfig)
+
 	// SPA fallback for everything else (catch-all last: the mux prefers the
 	// most specific pattern, so all routes above win).
 	mux.HandleFunc("GET /{path...}", s.handleSPA)
