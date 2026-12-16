@@ -33,8 +33,8 @@ It automates bare-metal node onboarding and stateless OS provisioning with a **z
 | **Discovery** | Bundled minimal Linux initramfs gathering core hardware basics | Pluggable custom metric probes & benchmarks |
 | **Images** | Auto-prepared default image + Web UI & Git-defined OCI (`Containerfile` / registry) → `squashfs` pipeline | Image import/export (QCOW2, offline `.tar.zst` bundles) & registry caching |
 | **Scheduling** | Web UI-managed tag-weighted image selection + manual node pinning | Policy rules, cluster pools, quota limits |
-| **Web UI & Auth** | Embedded Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering WIP, Logs) with **no login/auth by default** | Multi-user management, authentication & RBAC, Log Export / Shipping |
-| **Clustering** | Placeholder **Clustering** page in Web UI marked WIP | Boot bare-metal nodes directly into a managed **Kubernetes (K8s)** cluster with Day-1 Helm & GPU operator options |
+| **Web UI & Auth** | Embedded Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering, Logs) with **no login/auth by default** | Multi-user management, authentication & RBAC, Log Export / Shipping |
+| **Clustering** | Working **Clustering** page (Slice A): k3s clusters — control-plane/worker roles, server-computed status, join tokens with rotation, kubeconfig upload/download ([KUBERNETES.md](./KUBERNETES.md)) | High-availability multi-CP clusters, Talos/kubeadm images, Day-1 Helm & GPU operator options |
 | **Node Health** | `discovering` / `booting` / `online` / `offline` / `disabled` states; delete node to force re-discovery | `warning` flag in Node Inventory forcing dedicated **Diagnostics Image** boot |
 | **Secrets** | Optional default SSH public key injected via Web UI or `FF_SSH_PUBKEY` | Cross-image **Key Broker** (SSH, Munge, WireGuard, K8s join tokens, API tokens) |
 | **Time & Clocks** | Non-intrusive default (node BIOS/UEFI clocks and timezones left untouched) | Dedicated **Time** page showing cluster time source of truth, per-node clock skew, stateless NTP config, and opt-in hardware RTC sync (key for K8s) |
@@ -226,7 +226,7 @@ FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`
   2. **Image Management**: Create, edit, enable/disable, and delete custom images; configure OCI refs or Git repositories (`image.yaml` + `Containerfile`); edit `#tags`, `required_tags`, priority, and default image; trigger builds and view build logs; run the live tag-selection preview against discovered nodes.
   3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot. *(v2 Roadmap: this view will also expose the **Flag Warning / Diagnostics Next Boot** control.)*
   4. **PXE Management**: Detailed PXE service health panel showing TFTP (`UDP/69`) and HTTP (`TCP/8080`) listener status, detected interface/IP, staged bootloaders (`undionly.kpxe`, `ipxe.efi`), Discovery OS & Default Image readiness, live TFTP/iPXE request counters & recent errors, and a copy-ready **Router DHCP Settings** card (Options `66` & `67`). *(v2 Roadmap: interactive router DHCP/PXE setup guides, router auto-config integrations, and dual-network / built-in DHCP controls.)*
-  5. **Clustering *(WIP in MVP)***: Dedicated top-level page present in navigation and clearly marked as a work-in-progress placeholder in MVP, laying out the upcoming **Kubernetes (K8s) cluster bootstrapping** workflow.
+  5. **Clustering**: Dedicated top-level page for **Kubernetes (k3s) cluster bootstrapping** (Slice A): create clusters, assign nodes to `control-plane`/`worker` roles (bulk `#k8s` add), watch server-computed formation status, download the CP-uploaded kubeconfig, and rotate join tokens — see [KUBERNETES.md](./KUBERNETES.md) and [UI_LAYOUT.md §4.5](./UI_LAYOUT.md).
   6. **Logs (`/logs`)**: Live server-log tail backed by a bounded in-memory log ring (`GET /api/v1/logs`), surfacing TFTP `RRQ`/`OACK`, HTTP boot/checkin/ready events, and `buildah`/`skopeo` image-build output with pause/resume, substring filter, and copy/download controls.
 
 ---
@@ -390,6 +390,9 @@ services:
 - **Router Setup Assistance (PXE Page)**: Interactive vendor-specific setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and optional router API integrations to configure DHCP Options `66`/`67` directly from the **PXE Management** page.
 
 ### 9.2 Kubernetes (K8s) Cluster Bootstrapping
+
+> **Status (Slice A)**: The k3s MVP has landed per [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) — cluster persistence, the cluster API + node-facing `cluster-config`/kubeconfig endpoints, the pinned-k3s `k8s` image recipe with its join agent, and the working Clustering page (single control-plane + N workers, x86_64-only, plaintext join token with rotation). Operator guide: [KUBERNETES.md](./KUBERNETES.md). The bullets below describe the full v2 vision beyond Slice A.
+
 - Managed from the **Clustering** page in the Web UI: define a cluster, assign nodes (manually or via `#tags`) to `control-plane` and `worker` roles (e.g., `#nvidia` and `#amd` nodes auto-labeled as GPU workers), and select a K8s-ready netboot image (such as k3s, Talos-style, or kubeadm-based OCI image).
 - On boot, FastFarm delivers role config and join tokens via the Key Broker so bare-metal nodes automatically initialize or join the Kubernetes cluster and expose a downloadable `kubeconfig` in the UI.
 - **Day-1 Add-ons**: Clusters bootstrap ready for benchmarking and standard Helm-based installs, with opt-in Day-1 deployment of the **NVIDIA GPU Operator** and/or **AMD ROCm GPU Operator** matched to discovered cluster hardware.

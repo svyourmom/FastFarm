@@ -50,7 +50,7 @@ FastFarm follows a **Modular Monolith (Ports & Adapters)** architecture with an 
 - `internal/api/` — Management REST API, node boot/checkin/ready endpoints, and embedded Web UI server
 - `discovery/` — Reproducible Discovery OS `initramfs` build
 - `packaging/` — Container entrypoint, built-in `default` starter image `Containerfile`, and Discovery recipe drift check
-- `web/` — Embedded single-page Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering WIP, Logs)
+- `web/` — Embedded single-page Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering, Logs)
 - `examples/images/` — Community OCI image recipes (`image.yaml` + `Containerfile`)
 
 ## Roadmap Highlights (Next Up & v2+)

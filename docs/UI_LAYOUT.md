@@ -59,7 +59,7 @@ Fixed `220px` width on desktop. Items in exact order:
 2. **Images** (`/images`) — Image Management & Git sync.
 3. **Inventory** (`/inventory`) — Detailed hardware inventory & node actions.
 4. **PXE** (`/pxe`) — PXE health, counters, and Router DHCP Settings card.
-5. **Clustering** (`/clustering`) — Displays muted `WIP` pill.
+5. **Clustering** (`/clustering`) — Kubernetes (k3s) cluster bootstrapping: create clusters, assign control-plane/worker nodes, watch formation, download kubeconfig (Slice A, [KUBERNETES.md](./KUBERNETES.md)).
 6. **Logs** (`/logs`) — Live server-log tail for lightweight troubleshooting & tuning: bounded in-memory ring buffer served via `GET /api/v1/logs`, polled auto-tail with pause/resume, substring filter, and copy/download of the visible lines.
 - *(v2 Roadmap)*: **Log Export Setup** (on the Logs page) — export the server-log buffer as filtered downloads (NDJSON / CSV / plain text) and configure continuous shipping to an external destination (e.g. syslog or HTTP webhook endpoint).
 - *(v2 Roadmap)*: **Time** (`/time`) — Dedicated cluster time management view showing the cluster time source of truth, per-node clock skew, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (see [DESIGN_SPEC.md §9.8](./DESIGN_SPEC.md#98-time-management--cluster-clock-sync)).
@@ -249,13 +249,17 @@ Build status badges (Image Management):
 
 ---
 
-### 4.5 Clustering (`/clustering`) — WIP in MVP
+### 4.5 Clustering (`/clustering`) — Kubernetes (k3s) Bootstrapping
 
-**Layout**: Centered structured roadmap card (clearly badged `Work in Progress — v2`) so the navigation slot is live without dead links:
-- **Header**: `Kubernetes (K8s) Cluster Bootstrapping` + `Planned for v2` badge.
-- **Preview Summary**:
-  - Visual 3-step preview of the planned flow: `1. Select Control-Plane & Worker Nodes (by #tag)` → `2. Choose Day-1 Add-ons (NVIDIA GPU Operator / AMD ROCm Operator / Helm)` → `3. Boot Bare-Metal Nodes & Download kubeconfig`.
-- **Disabled Preview Controls** (non-interactive, clearly labeled preview) or link back to **Node Status** and **Image Management**.
+**Layout**: create form on top, cluster card grid, and an expandable detail panel for the selected cluster. Operator guide: [KUBERNETES.md](./KUBERNETES.md).
+
+- **① Create cluster**: name input + image picker (ready & enabled images; the `#k8s` recipe is the cluster image) → `POST /api/v1/clusters`. The join token is generated server-side — the UI only ever shows its 4-char prefix (D3).
+- **Cluster cards**: name, computed status badge (D6 — `provisioning` amber / `forming` blue pulsing / `ready` green, §3-style tokens; the server computes, the UI only renders), node count, CP online indicator, workers-ready count, kubeconfig ✓ flag. Click to open/close the detail panel.
+- **② Detail — status cards**: Status, Control-plane (online / not online yet), Workers joined (`ready / expected`), Join token prefix (copyable).
+- **② Detail — assign members**: MAC input + role select (the `control-plane` option disables once a CP exists — single-CP rule, D4) → `POST .../nodes`; bulk **Add all #k8s nodes** assigns every unassigned `#k8s`-tagged node (first becomes CP when the cluster has none). Assignment pins nodes to the cluster image server-side.
+- **② Detail — members table**: MAC, role badge, node status (`NodeStatusBadge` + hostname), k3s node name, per-row **Remove** (`DELETE .../nodes/{mac}`).
+- **③ Detail — actions**: **Download kubeconfig** (disabled until `has_kubeconfig`; raw YAML via `GET .../kubeconfig`), **Rotate token** (confirm → `PATCH {rotate_token:true}`), **Delete cluster** (confirm → `DELETE`; members return to the unassigned pool).
+- **Data**: `GET /api/v1/clusters` + `GET /api/v1/clusters/{id}/nodes` polled ~10 s; no cluster events in the Live Feed (`core.EventType` frozen). Node Status (`/`) shows a violet cluster badge (`cluster-id · CP`/`· worker`) on rows with a `cluster_id`.
 
 ---
 
@@ -305,6 +309,6 @@ web/
         ├── ImagesPage.tsx        # Image table, Git repos, modals, log viewer, preview
         ├── InventoryPage.tsx     # Inventory table + Node Inspector Drawer
         ├── PxePage.tsx           # PXE health, counters, Router DHCP card
-        ├── ClusteringPage.tsx    # WIP placeholder view
+        ├── ClusteringPage.tsx    # Cluster create/assign/status flow (§4.5)
         └── LogsPage.tsx          # Live server-log tail console (/logs)
 ```
