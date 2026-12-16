@@ -473,6 +473,13 @@ function mkHealth(): PXEHealth {
     option_66: '192.168.1.50',
     option_67_uefi: 'ipxe.efi',
     option_67_bios: 'undionly.kpxe',
+    // Mixed-arch additions (dto.go PXEHealth omitempty fields).
+    option_67_uefi_x86_64: 'ipxe-x86_64.efi',
+    option_67_uefi_arm64: 'ipxe-arm64.efi',
+    bootloaders_uefi_x86_64: 'ready',
+    bootloaders_uefi_arm64: 'ready',
+    discovery_os_by_arch: { x86_64: 'ready', arm64: 'ready' },
+    default_image_by_arch: { x86_64: 'ready', arm64: 'ready' },
   };
   // Optional conflict scenario: open the app with ?ff_mock=conflict to render
   // the amber UDP/69 conflict state (health bar pill + PXE page warning box).

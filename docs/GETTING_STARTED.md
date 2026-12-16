@@ -8,7 +8,7 @@
 
 - A Linux host on the same Layer-2 network (VLAN/subnet) as the bare-metal nodes you want to boot.
 - Docker and Docker Compose v2 (`docker compose`).
-- At least one target node with PXE/Network Boot enabled in BIOS/UEFI. *(Current v1 MVP limitation: host and target node must share the same CPU architecture — e.g. `x86_64` host for `x86_64` nodes, `arm64` host for `arm64` nodes. Mixed-arch PXE is planned next.)*
+- At least one target node with PXE/Network Boot enabled in BIOS/UEFI. *(Mixed-arch PXE is supported: a single FastFarm host serves `x86_64` and `arm64` nodes — UEFI and Legacy BIOS — at the same time. See [MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md) for the router DHCP Option 93 setup.)*
 - An existing router/DHCP server configured to point PXE boot requests (DHCP Options `66` and `67`) at your FastFarm host IP.
 
 ---
@@ -41,10 +41,10 @@ docker compose up -d
 
 ### What Happens Automatically on Startup
 1. **Network Auto-Detection**: If `FF_BIND_INTERFACE` is not set, FastFarm automatically detects the host's primary LAN interface and IPv4 address (override with `FF_BIND_INTERFACE=enp3s0` if your host has multiple NICs).
-2. **PXE Boot Services Start**: Embedded TFTP (`UDP/69`) and HTTP (`TCP/8080`) bind automatically and stage BIOS (`undionly.kpxe`) and UEFI (`ipxe.efi`) bootloaders.
+2. **PXE Boot Services Start**: Embedded TFTP (`UDP/69`) and HTTP (`TCP/8080`) bind automatically and stage the BIOS (`undionly.kpxe`), UEFI x86_64 (`ipxe-x86_64.efi`) and UEFI arm64 (`ipxe-arm64.efi`) bootloaders (plus the `ipxe.efi` host-arch alias for single-arch routers).
 3. **Built-In Images Ready**:
    - The **Discovery OS** is bundled inside the container and staged to `/data/discovery/` immediately.
-   - The **Default Starter Image** (`default`) is automatically prepared into `/data/images/default/` on first launch (takes ~1–2 minutes on first run; live build progress is visible on the **Logs** page and in `docker compose logs`).
+   - The **Default Starter Image** rows (`default-x86_64`, `default-arm64`) are automatically prepared into `/data/images/default-<arch>/` on first launch — seeded from the per-arch bundles when present, otherwise built natively (~1–2 minutes; live build progress is visible on the **Logs** page and in `docker compose logs`).
 4. **Startup Log Output**: Running `docker compose logs -f fastfarm` prints a clear banner:
    ```text
    FastFarm ready

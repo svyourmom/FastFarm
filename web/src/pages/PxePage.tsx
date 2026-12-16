@@ -1,6 +1,7 @@
 /**
- * PXE Boot (/pxe) — service health, router DHCP settings, bootloaders and
- * live request telemetry (docs/UI_LAYOUT.md §4.4).
+ * PXE Boot (/pxe) — service health, router DHCP settings (mixed-arch
+ * Option 67/93 bootfiles + DHCP snippets), bootloaders and live request
+ * telemetry (docs/UI_LAYOUT.md §4.4, docs/MIXED_ARCH_PXE.md).
  *
  * Counters come from GET /api/v1/pxe/health, incremented client-side by the
  * events seen since page mount (tftp→tftp_requests, boot→ipxe_scripts_served,
@@ -10,7 +11,7 @@
 import { useRef, type ReactNode } from 'react';
 import { pxeHealth } from '../api/client';
 import { useEventStream } from '../api/events';
-import type { PXECounters } from '../api/types';
+import type { AssetReadiness, PXECounters } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
 import { relTime } from '../lib/format';
 import { CopyButton } from '../components/CopyButton';
@@ -34,6 +35,37 @@ function Readiness({ value }: { value: string }) {
   return (
     <span className={`text-xs font-medium ${ok ? 'text-green-400' : value === 'preparing' ? 'text-amber-400' : 'text-red-400'}`}>
       {value === 'ready' ? '● Ready' : value === 'preparing' ? '◌ Preparing…' : '✗ Missing'}
+    </span>
+  );
+}
+
+// Per-arch readiness pills (x86_64 / arm64) for Discovery OS and the Default
+// Starter Image. Falls back to the aggregate top-level readiness when the
+// per-arch maps are absent (older servers).
+function ArchPills({ byArch, fallback }: { byArch?: Record<string, AssetReadiness>; fallback: AssetReadiness }) {
+  if (!byArch || Object.keys(byArch).length === 0) {
+    return <Readiness value={fallback} />;
+  }
+  const pill = (v: AssetReadiness) =>
+    v === 'ready'
+      ? 'border-green-500/40 bg-green-500/10 text-green-400'
+      : v === 'preparing'
+        ? 'border-amber-500/40 bg-amber-500/10 text-amber-400'
+        : 'border-red-500/40 bg-red-500/10 text-red-400';
+  const text = (v: AssetReadiness) => (v === 'ready' ? '● Ready' : v === 'preparing' ? '◌ Preparing…' : '✗ Missing');
+  return (
+    <span className="flex flex-wrap items-center gap-1.5">
+      {(['x86_64', 'arm64'] as const).map((arch) => {
+        const v = byArch[arch] ?? fallback;
+        return (
+          <span
+            key={arch}
+            className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-[11px] font-medium ${pill(v)}`}
+          >
+            {arch}&nbsp;{text(v)}
+          </span>
+        );
+      })}
     </span>
   );
 }
@@ -82,6 +114,43 @@ export function PxePage() {
     ? health.http.addr.slice(health.http.addr.lastIndexOf(':') + 1)
     : '';
   const httpUrl = httpPort ? `http://${health.ip_address}:${httpPort}` : '';
+
+  // Mixed-arch DHCP snippets (docs/MIXED_ARCH_PXE.md): route by Option 93
+  // client-arch — 7/9 → UEFI x86_64, 11 → UEFI arm64, default → Legacy BIOS.
+  // ISC dhcpd compares option 93 as the 2 raw bytes on the wire (00:07),
+  // never a bare integer.
+  const dnsmasqSnippet = [
+    '# /etc/dnsmasq.d/fastfarm-pxe.conf — FastFarm mixed-arch PXE',
+    '# Option 93 (client-arch): 7/9 = UEFI x86_64, 11 = UEFI arm64, else BIOS.',
+    `next-server=${health.ip_address}`,
+    '',
+    'dhcp-match=set:efi-x86-64,option:client-arch,7',
+    'dhcp-match=set:efi-x86-64,option:client-arch,9',
+    'dhcp-match=set:efi-arm64,option:client-arch,11',
+    '',
+    'dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi',
+    'dhcp-boot=tag:efi-arm64,ipxe-arm64.efi',
+    'dhcp-boot=undionly.kpxe',
+  ].join('\n');
+
+  const iscSnippet = [
+    '# /etc/dhcp/dhcpd.conf — FastFarm mixed-arch PXE',
+    '# Option 93 is 2 bytes on the wire: compare 00:07 / 00:09 / 00:0b, never a bare number.',
+    'option arch code 93 = unsigned integer 16;',
+    '',
+    'subnet 192.168.1.0 netmask 255.255.255.0 {',
+    '  range 192.168.1.100 192.168.1.200;',
+    `  next-server ${health.ip_address};`,
+    '',
+    '  if option arch = 00:07 or option arch = 00:09 {',
+    '    filename "ipxe-x86_64.efi";',
+    '  } elsif option arch = 00:0b {',
+    '    filename "ipxe-arm64.efi";',
+    '  } else {',
+    '    filename "undionly.kpxe";',
+    '  }',
+    '}',
+  ].join('\n');
 
   return (
     <div className="flex flex-col gap-4">
@@ -172,24 +241,59 @@ export function PxePage() {
                 </div>
               </div>
               <div>
-                <div className="mb-1 text-slate-500">Option 67 (Bootfile — UEFI)</div>
-                <div className="flex items-center gap-1">
-                  <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-sm text-slate-200">
-                    {health.option_67_uefi}
-                  </code>
-                  <CopyButton text={health.option_67_uefi} title="Copy UEFI bootfile" />
+                <div className="mb-1 text-slate-500">Option 67 (Bootfile — per client arch, Option 93)</div>
+                <div className="flex flex-col gap-1.5">
+                  {(
+                    [
+                      { label: 'UEFI x86_64 (93 = 7/9)', file: health.option_67_uefi_x86_64 ?? 'ipxe-x86_64.efi' },
+                      { label: 'UEFI arm64 (93 = 11)', file: health.option_67_uefi_arm64 ?? 'ipxe-arm64.efi' },
+                      { label: 'Legacy BIOS x86_64 (93 = 0)', file: health.option_67_bios },
+                    ] as const
+                  ).map(({ label, file }) => (
+                    <div key={label} className="flex items-center gap-1">
+                      <span className="w-44 shrink-0 font-mono text-[11px] leading-tight text-slate-500">{label}</span>
+                      <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-sm text-slate-200">
+                        {file}
+                      </code>
+                      <CopyButton text={file} title={`Copy ${file}`} />
+                    </div>
+                  ))}
                 </div>
-              </div>
-              <div>
-                <div className="mb-1 text-slate-500">Option 67 (Bootfile — Legacy BIOS)</div>
-                <div className="flex items-center gap-1">
-                  <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-sm text-slate-200">
-                    {health.option_67_bios}
-                  </code>
-                  <CopyButton text={health.option_67_bios} title="Copy BIOS bootfile" />
-                </div>
+                <p className="mt-1.5 text-[11px] text-slate-600">
+                  <code className="text-slate-500">{health.option_67_uefi}</code> also stays staged
+                  as a host-arch alias for single-arch routers.
+                </p>
               </div>
             </div>
+
+            {/* Mixed-arch DHCP snippets — collapsible (docs/MIXED_ARCH_PXE.md) */}
+            <details className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60">
+              <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200">
+                Mixed-Arch DHCP Snippets (Option 93)
+              </summary>
+              <div className="flex flex-col gap-3 border-t border-slate-800 px-3 py-3">
+                {(
+                  [
+                    { name: 'dnsmasq', snippet: dnsmasqSnippet },
+                    { name: 'ISC DHCP (dhcpd.conf)', snippet: iscSnippet },
+                  ] as const
+                ).map(({ name, snippet }) => (
+                  <div key={name}>
+                    <div className="mb-1 flex items-center justify-between">
+                      <span className="text-slate-500">{name}</span>
+                      <CopyButton text={snippet} title={`Copy ${name} snippet`} />
+                    </div>
+                    <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-300">
+                      {snippet}
+                    </pre>
+                  </div>
+                ))}
+                <p className="text-[11px] text-slate-600">
+                  Full guide (Kea, pfSense/OPNsense, UniFi):{' '}
+                  <code className="text-slate-500">docs/MIXED_ARCH_PXE.md</code>
+                </p>
+              </div>
+            </details>
           </div>
         </section>
 
@@ -200,14 +304,17 @@ export function PxePage() {
             <Row label="undionly.kpxe (BIOS)">
               <Readiness value={health.bootloaders_bios} />
             </Row>
-            <Row label="ipxe.efi (UEFI)">
-              <Readiness value={health.bootloaders_uefi} />
+            <Row label="ipxe-x86_64.efi (UEFI x86_64)">
+              <Readiness value={health.bootloaders_uefi_x86_64 ?? health.bootloaders_uefi} />
+            </Row>
+            <Row label="ipxe-arm64.efi (UEFI arm64)">
+              <Readiness value={health.bootloaders_uefi_arm64 ?? health.bootloaders_uefi} />
             </Row>
             <Row label="Discovery OS">
-              <Readiness value={health.discovery_os} />
+              <ArchPills byArch={health.discovery_os_by_arch} fallback={health.discovery_os} />
             </Row>
             <Row label="Default Starter Image">
-              <Readiness value={health.default_image} />
+              <ArchPills byArch={health.default_image_by_arch} fallback={health.default_image} />
             </Row>
           </div>
         </section>

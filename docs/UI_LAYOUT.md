@@ -218,21 +218,33 @@ Build status badges (Image Management):
 |   http://192.168.1.50:8080             | Option 66 (Next-Server / TFTP)     |
 | ● Interface   enp3s0 (192.168.1.50)    | [ 192.168.1.50         ] [Copy ⧉]  |
 |   Override via FF_BIND_INTERFACE       |                                    |
-|                                        | Option 67 (Bootfile — UEFI)        |
-| (If UDP/69 conflict: Amber warning     | [ ipxe.efi             ] [Copy ⧉]  |
-|  box naming conflicting listener/err)  |                                    |
-|                                        | Option 67 (Bootfile — Legacy BIOS) |
-|                                        | [ undionly.kpxe        ] [Copy ⧉]  |
+|                                        | Option 67 (Bootfile — per client   |
+| (If UDP/69 conflict: Amber warning     |  arch, Option 93)                  |
+|  box naming conflicting listener/err)  | UEFI x86_64 (93 = 7/9)             |
+|                                        | [ ipxe-x86_64.efi    ] [Copy ⧉]    |
+|                                        | UEFI arm64 (93 = 11)               |
+|                                        | [ ipxe-arm64.efi     ] [Copy ⧉]    |
+|                                        | Legacy BIOS x86_64 (93 = 0)        |
+|                                        | [ undionly.kpxe       ] [Copy ⧉]   |
+|                                        | ipxe.efi also stays staged as a    |
+|                                        | host-arch alias for single-arch    |
+|                                        | routers.                           |
+|                                        | ▸ Mixed-Arch DHCP Snippets:        |
+|                                        |   dnsmasq / ISC dhcpd [Copy ⧉]     |
+|                                        |   (full guide: MIXED_ARCH_PXE.md)  |
 +----------------------------------------+------------------------------------+
 | BOOTLOADERS & BUILT-IN IMAGES          | LIVE REQUEST COUNTERS & ERRORS     |
-| ● undionly.kpxe (BIOS)     Ready       | TFTP Requests: 14                  |
-| ● ipxe.efi (UEFI)          Ready       | iPXE Scripts Served: 14            |
-| ● Discovery OS             Ready       | Checkins / Ready Callbacks: 6 / 42 |
-| ● Default Starter Image    Ready       | Recent Errors: None                |
+| ● undionly.kpxe (BIOS)          Ready  | TFTP Requests: 14                  |
+| ● ipxe-x86_64.efi (UEFI x86_64) Ready  | iPXE Scripts Served: 14            |
+| ● ipxe-arm64.efi (UEFI arm64)   Ready  | Checkins / Ready Callbacks: 6 / 42 |
+| ● Discovery OS   [x86_64 ●] [arm64 ●]  | Recent Errors: None                |
+| ● Default Starter Image                   |                                    |
+|     [x86_64 ●] [arm64 ●]                |                                    |
 +----------------------------------------+------------------------------------+
 ```
 
-- **Data Source**: `GET /api/v1/pxe/health` + live increments via `GET /api/v1/events`.
+- **Data Source**: `GET /api/v1/pxe/health` + live increments via `GET /api/v1/events`. Per-arch bootfile/readiness rows use the additive mixed-arch health fields (`option_67_uefi_x86_64`, `option_67_uefi_arm64`, `bootloaders_uefi_x86_64`, `bootloaders_uefi_arm64`, `discovery_os_by_arch`, `default_image_by_arch`) and fall back to the aggregate fields (`option_67_uefi`, `bootloaders_uefi`, `discovery_os`, `default_image`) when absent.
+- **Mixed-Arch DHCP Snippets**: collapsible `<details>` block with copyable dnsmasq and ISC dhcpd Option 93 snippets rendered from the live `ip_address`; links to `docs/MIXED_ARCH_PXE.md` for the full guide (Kea, pfSense/OPNsense, UniFi).
 - **v2 Placeholder Footer**: Subtle muted note indicating upcoming v2 vendor router setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and dual-network/ProxyDHCP settings.
 
 ---
