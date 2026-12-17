@@ -29,9 +29,10 @@ feed, selection preview with changed/unchanged rows). Mutations
 
 - Mock mode is OFF by default. Enable it for dev with `VITE_USE_MOCKS=true`
   (e.g. in `.env.local`; see `.env.example`).
-- Production builds always pin it off: `.env.production` sets
-  `VITE_USE_MOCKS=false`, and the Dockerfile / `make ui-build` pass it
-  explicitly, so the shipped bundle can never default to mock data.
+- Production builds can never ship mock data: with the flag off, vite
+  aliases `./mocks` to a throwing stub (`src/api/mocks.stub.ts`), so the
+  fixture module is physically absent from the built JS — not just dead code
+  behind a runtime flag. CI grep-checks the bundle as a tripwire.
 - Extra mock scenario: append `?ff_mock=conflict` to the URL to render the
   UDP/69 port-conflict state (red pulsing badge on the health bar, amber
   warning box on the PXE page).
@@ -40,7 +41,6 @@ feed, selection preview with changed/unchanged rows). Mutations
 
 `src/api/types.ts` mirrors `internal/core/dto.go` + `types.go` field-for-field
 (frozen Wave 0 contract). `src/api/client.ts` is the typed fetch wrapper for
-all `/api/v1/*` endpoints plus `/boot/{mac}.ipxe` and `/assets/{id}/{file}`
-URL builders. `src/api/events.ts` provides the SSE stream (auto-reconnect with
-backoff; timer-simulated feed in mock mode) as a singleton store consumed via
-`useEventStream()`.
+all `/api/v1/*` endpoints. `src/api/events.ts` provides the SSE stream
+(auto-reconnect with backoff; timer-simulated feed in mock mode) as a
+singleton store consumed via `useEventStream()`.

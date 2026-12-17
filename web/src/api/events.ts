@@ -2,8 +2,8 @@
  * Live PXE Activity Feed stream (GET /api/v1/events, SSE).
  *
  * Singleton store consumed via useEventStream(). Real mode reconnects with
- * 1s→30s exponential backoff; mock mode seeds 210 replay events (exercising
- * the 200-event ring cap) and emits timer-generated events every 2.5–6s.
+ * 1s→30s exponential backoff; mock mode emits timer-generated events every
+ * 2.5–6s (plus anything queued by mock mutations).
  * start() is idempotent (React StrictMode-safe) and the stream lives for the
  * app's lifetime (matches the server ring's replay semantics).
  *
@@ -93,11 +93,6 @@ export function startEventStream() {
   } else {
     openSSE();
   }
-}
-
-/** Latest published snapshot (immutable; safe to read outside React). */
-export function getEventStream(): EventStore {
-  return published;
 }
 
 /** React hook: returns { events (newest-last), status }. */

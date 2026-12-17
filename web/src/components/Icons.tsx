@@ -121,13 +121,6 @@ export const IconPlayCircle = ({ className }: IconProps) => (
   </svg>
 );
 
-export const IconKey = ({ className }: IconProps) => (
-  <svg {...base} className={className} aria-hidden>
-    <circle cx="5" cy="10.5" r="2.8" />
-    <path d="m7.2 8.4 6-6M11 4.6l1.8 1.8M9.2 6.4l1.6 1.6" />
-  </svg>
-);
-
 export const IconAlert = ({ className }: IconProps) => (
   <svg {...base} className={className} aria-hidden>
     <path d="M8 1.8 15 13.5H1L8 1.8Z" />
@@ -141,22 +134,9 @@ export const IconStar = ({ className }: IconProps) => (
   </svg>
 );
 
-export const IconArrowLeft = ({ className }: IconProps) => (
-  <svg {...base} className={className} aria-hidden>
-    <path d="M13.5 8h-11M6.5 4 2.5 8l4 4" />
-  </svg>
-);
-
 export const IconChevronRight = ({ className }: IconProps) => (
   <svg {...base} className={className} aria-hidden>
     <path d="m6 3.5 4.5 4.5L6 12.5" />
-  </svg>
-);
-
-export const IconPin = ({ className }: IconProps) => (
-  <svg {...base} className={className} aria-hidden>
-    <path d="M9.5 1.8 14.2 6.5l-2.3.6-3.6 3.6-.6 3-4.8-4.8 3-.6L9.5 4.7l0-2.9Z" transform="rotate(0)" />
-    <path d="m4.5 11.5-2.7 2.7" />
   </svg>
 );
 

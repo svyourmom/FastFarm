@@ -509,9 +509,6 @@ export interface PXEHealth {
   default_image_by_arch?: Record<string, AssetReadiness>;
 }
 
-/** PXEHealthDTO is the frozen contract alias of PXEHealth. */
-export type PXEHealthDTO = PXEHealth;
-
 // ---------------------------------------------------------------------------
 // Events (SSE) — types.go Event, serialized directly (EventDTO = Event)
 // ---------------------------------------------------------------------------

@@ -2,10 +2,11 @@ package e2e
 
 // audit_routes_test.go — Wave 3B contract audit part 1: every route the web
 // client calls (web/src/api/client.ts request() paths + the SSE EventSource
-// in events.ts + the two node-facing URL builders) must exist in the
-// internal/api server route table. Drift in either direction of the frozen
-// MVP API surface (docs/DESIGN_SPEC.md §7) fails the build even though no Go
-// code compiles against the TypeScript.
+// in events.ts) must exist in the internal/api server route table, and every
+// server route must be covered by the client or be a documented node-facing
+// endpoint. Drift in either direction of the frozen MVP API surface
+// (docs/DESIGN_SPEC.md §7) fails the build even though no Go code compiles
+// against the TypeScript.
 
 import (
 	"os"
@@ -34,13 +35,12 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-16 (kubernetes-clustering Slice A, Track D):
-	// client +9 — the cluster UI routes wired in Track D (list/create/get/
-	// update/delete cluster, members list/assign/unassign, kubeconfig
-	// download). Server unchanged at 37 (9 UI + 2 node-facing cluster routes
-	// landed in Track B).
-	if len(clientRoutes) != 28 {
-		t.Fatalf("parsed %d client request() routes, want 28 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-17 (dead-code sweep): client −1 — the unused
+	// getCluster detail route was removed from client.ts (the UI refreshes
+	// cluster state via list + PATCH); see serverOnly below for the server
+	// route it leaves behind. Server unchanged at 37.
+	if len(clientRoutes) != 27 {
+		t.Fatalf("parsed %d client request() routes, want 27 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
@@ -63,10 +63,20 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 	for _, r := range append(clientRoutes, eventRoutes...) {
 		covered[r.method+" "+normalizeServerPath(r.path)] = true
 	}
-	// URL builders in client.ts: ipxeScriptUrl → /boot/{mac}.ipxe and
-	// assetUrl → /assets/{id}/{file} are link targets, matched by prefix.
+	// /boot/ and /assets/ are node-facing fetch prefixes (iPXE scripts,
+	// image files): PXE clients fetch them at boot; the browser never links
+	// to them, so they are covered by prefix rather than by a client route.
 	prefixCovered := func(p string) bool {
 		return strings.HasPrefix(p, "/boot/") || strings.HasPrefix(p, "/assets/")
+	}
+	// Server routes intentionally kept even though the UI never calls them
+	// (re-audited 2026-12-17):
+	//   GET /api/v1/clusters/{id} — detail route kept for API completeness;
+	//   the UI refreshes cluster state via list + PATCH. Candidate for
+	//   removal in a dedicated contract-slimming change (docs/DESIGN_SPEC.md
+	//   §7 update included), not in a hygiene pass.
+	serverOnly := map[string]bool{
+		"GET /api/v1/clusters/{}": true,
 	}
 	nodeFacing := map[string]bool{ // docs/DESIGN_SPEC.md §7 "Boot & Discovery"; keys normalized
 		"GET /boot/{}":                        true,
@@ -82,7 +92,7 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 	// must now be covered directly, be node-facing, or be a URL-builder prefix.
 	for _, r := range serverRoutes {
 		key := r.method + " " + normalizeServerPath(r.path)
-		if covered[key] || nodeFacing[key] {
+		if covered[key] || nodeFacing[key] || serverOnly[key] {
 			continue
 		}
 		if prefixCovered(r.path) {
@@ -92,40 +102,25 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 	}
 }
 
-// TestClientURLBuildersMatchServer verifies the two node-facing URL builders
-// in client.ts point at real server routes (prefix match, since the server
-// uses wildcard segments).
-func TestClientURLBuildersMatchServer(t *testing.T) {
+// TestNodeFetchRoutesExist verifies the server still exposes the GET routes
+// under /boot/ (iPXE scripts) and /assets/ (image files) that PXE clients
+// fetch at boot. The web UI no longer builds these URLs itself — client.ts's
+// former ipxeScriptUrl/assetUrl builders were removed as dead code (nothing
+// imported them) — so this audit checks the server side of the contract only.
+func TestNodeFetchRoutesExist(t *testing.T) {
 	root := repoRoot(t)
-	src, err := os.ReadFile(filepath.Join(root, "web/src/api/client.ts"))
-	if err != nil {
-		t.Fatalf("read client.ts: %v", err)
-	}
 	serverRoutes := parseServerRoutes(t, filepath.Join(root, "internal/api/server.go"))
 
-	// ipxeScriptUrl builds `/boot/${mac}.ipxe`; assetUrl builds
-	// `/assets/${id}/${file}`.
-	builders := []struct {
-		fn     string
-		prefix string
-	}{
-		{"ipxeScriptUrl", "/boot/"},
-		{"assetUrl", "/assets/"},
-	}
-	for _, b := range builders {
-		if !strings.Contains(string(src), b.fn) {
-			t.Errorf("client.ts no longer defines %s", b.fn)
-			continue
-		}
+	for _, prefix := range []string{"/boot/", "/assets/"} {
 		found := false
 		for _, r := range serverRoutes {
-			if r.method == "GET" && strings.HasPrefix(r.path, b.prefix) {
+			if r.method == "GET" && strings.HasPrefix(r.path, prefix) {
 				found = true
 				break
 			}
 		}
 		if !found {
-			t.Errorf("no GET server route starts with %q (client %s builds URLs there)", b.prefix, b.fn)
+			t.Errorf("no GET server route starts with %q (node-facing fetch surface)", prefix)
 		}
 	}
 }

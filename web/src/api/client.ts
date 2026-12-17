@@ -3,9 +3,9 @@
  *
  * Mirrors internal/core/dto.go exactly. Mock fixture mode is opt-in: set
  * VITE_USE_MOCKS=true to serve every call from src/api/mocks.ts; otherwise
- * all calls go to the real backend at /api/v1/*. Production builds pin the
- * flag off via web/.env.production so the shipped bundle can never default
- * to fixture data.
+ * all calls go to the real backend at /api/v1/*. Builds without the flag
+ * alias ./mocks to a throwing stub (vite.config.ts), so fixture data never
+ * enters the shipped bundle.
  */
 
 import { mockApi } from './mocks';
@@ -175,11 +175,6 @@ export async function createCluster(req: CreateClusterRequest): Promise<ClusterD
   return USE_MOCKS ? mockApi.createCluster(req) : request<ClusterDTO>('/clusters', jsonPost(req));
 }
 
-/** GET /api/v1/clusters/{id} */
-export async function getCluster(id: string): Promise<ClusterDTO> {
-  return USE_MOCKS ? mockApi.getCluster(id) : request<ClusterDTO>(`/clusters/${encodeURIComponent(id)}`);
-}
-
 /** PATCH /api/v1/clusters/{id} — rename, re-point the image, or rotate the join token. */
 export async function updateCluster(id: string, req: UpdateClusterRequest): Promise<ClusterDTO> {
   return USE_MOCKS
@@ -249,12 +244,3 @@ export async function updateSettings(req: UpdateSettingsRequest): Promise<Settin
 export async function listLogs(after: number, limit: number): Promise<LogsResponse> {
   return USE_MOCKS ? mockApi.listLogs(after, limit) : request<LogsResponse>(`/logs?after=${after}&limit=${limit}`);
 }
-
-// --- Node-facing URL builders (not fetch wrappers — used for links) -------------
-
-/** iPXE script for a MAC (served by the Go server at /boot/{mac}.ipxe). */
-export const ipxeScriptUrl = (mac: string) => `/boot/${mac}.ipxe`;
-
-/** Asset download URL: /assets/{image_id}/{file}. */
-export const assetUrl = (imageId: string, file: string) =>
-  `/assets/${encodeURIComponent(imageId)}/${encodeURIComponent(file)}`;

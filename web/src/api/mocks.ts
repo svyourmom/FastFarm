@@ -1,7 +1,9 @@
 /**
  * Mock fixture mode (Wave 1): in-memory stand-in for internal/api (Wave 2C).
  *
- * Enabled by default (VITE_USE_MOCKS unset or "true"). Fixtures exercise every
+ * Strictly opt-in (VITE_USE_MOCKS=true): with the flag off, vite.config.ts
+ * aliases this module to src/api/mocks.stub.ts, so these fixtures never
+ * enter the built bundle. Fixtures exercise every
  * UI state from docs/UI_LAYOUT.md:
  *   - all 5 MVP node statuses (discovering/booting/online/offline/disabled),
  *   - all 4 build statuses (pending/building/ready/failed),
@@ -10,8 +12,7 @@
  *     page end-to-end (docs/PLANS/kubernetes-clustering.md Slice A),
  *   - selection-preview rows with Changed true AND false (plus every Reason
  *     string from the contract: Pinned / Score / Fallback default / No eligible image),
- *   - 210 seeded feed events (> the 200-event ring, exercising replay capping)
- *     plus a timer-driven live feed simulating GET /api/v1/events,
+ *   - a timer-driven live feed simulating GET /api/v1/events,
  *   - a seeded server log ring + live ambient tail simulating
  *     GET /api/v1/logs (docs/PLANS/logs-page.md).
  *
@@ -62,7 +63,7 @@ const DAY = 24 * HOUR;
 const delay = (ms = 90 + Math.random() * 90) => new Promise((r) => setTimeout(r, ms));
 const clone = <T>(v: T): T => structuredClone(v);
 
-/** Deterministic PRNG (mulberry32) so seeded feed events are stable per load. */
+/** Small PRNG (mulberry32) for jittered mock feed/log events. */
 function mulberry32(seed: number) {
   let a = seed >>> 0;
   return () => {
@@ -704,86 +705,6 @@ const mkEvent = (partial: Omit<EventDTO, 'id'>): EventDTO => ({
   ...partial,
 });
 
-/** 210 seeded events (> the 200-event ring window) spread over ~45 minutes. */
-export function mockEventSeed(): EventDTO[] {
-  const rand = mulberry32(0xfa57f4);
-  const macs = [...seedNodes.map((n) => n.mac), ...UNKNOWN_MACS];
-  const events: EventDTO[] = [];
-  const kinds: Array<[EventDTO['type'], number]> = [
-    ['tftp', 24],
-    ['discovery', 15],
-    ['checkin', 11],
-    ['boot', 16],
-    ['online', 10],
-    ['offline', 8],
-    ['build', 7],
-    ['error', 5],
-  ];
-  const total = kinds.reduce((s, [, w]) => s + w, 0); // 96 per round
-  for (let round = 0; round < Math.ceil(210 / total); round++) {
-    for (const [type, weight] of kinds) {
-      for (let i = 0; i < weight; i++) {
-        if (events.length >= 210) break;
-        const mac = macs[Math.floor(rand() * macs.length)];
-        const node = seedNodes.find((n) => n.mac === mac);
-        const host = node?.hostname ?? mac;
-        const img = ['gpu-ubuntu24', 'default', 'cpu-compute'][Math.floor(rand() * 3)];
-        const at = ago(Math.floor(rand() * 45 * MIN) + round * 1000);
-        let message = '';
-        switch (type) {
-          case 'tftp':
-            message = rand() < 0.5
-              ? `PXE request from ${mac} — serving iPXE script`
-              : `TFTP: sent undionly.kpxe to ${mac}`;
-            break;
-          case 'discovery':
-            message = rand() < 0.5
-              ? `Discovery OS booting for ${mac} — hardware scan starting`
-              : `Serving Discovery OS to ${mac}`;
-            break;
-          case 'checkin':
-            message = rand() < 0.5
-              ? `Hardware report received from ${host} — extracting #tags`
-              : `Assigned image: ${img} → ${host}`;
-            break;
-          case 'boot':
-            message = rand() < 0.5
-              ? `${host} fetching kernel/initrd (${img})`
-              : `${host} fetching rootfs.squashfs (${img})`;
-            break;
-          case 'online':
-            message = rand() < 0.5
-              ? `${host} ready on 192.168.1.${40 + Math.floor(rand() * 20)} — image ${img}`
-              : `Heartbeat OK from ${host}`;
-            break;
-          case 'offline':
-            message = `${host} missed heartbeats (>90s) — marked offline`;
-            break;
-          case 'build':
-            message = `Image ${img}: ${['pulling base layer', 'running build steps', 'packing rootfs.squashfs', 'build complete'][Math.floor(rand() * 4)]}`;
-            break;
-          case 'error':
-            message = rand() < 0.5
-              ? `TFTP timeout from ${mac} — no response to RRQ`
-              : `HTTP fetch failed for ${mac}: connection reset by peer`;
-            break;
-        }
-        events.push(
-          mkEvent({
-            type,
-            time: at,
-            node_id: node?.id,
-            mac: node ? undefined : mac,
-            image: type === 'build' ? img : type === 'boot' || type === 'online' || type === 'checkin' ? img : undefined,
-            message,
-          }),
-        );
-      }
-    }
-  }
-  return events.sort((a, b) => a.time.localeCompare(b.time));
-}
-
 type MockListener = (e: EventDTO) => void;
 const listeners = new Set<MockListener>();
 /** Events queued by mock mutations (e.g. build progress), drained by the feed. */
@@ -1294,13 +1215,6 @@ export const mockApi = {
       created_at: nowISO(),
     };
     state.clusters.push(c);
-    return clone(c);
-  },
-
-  async getCluster(id: string): Promise<ClusterDTO> {
-    await delay(60);
-    const c = findClusterOrThrow(id);
-    refreshCluster(c);
     return clone(c);
   },
 

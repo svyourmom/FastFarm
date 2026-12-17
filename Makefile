@@ -45,6 +45,7 @@ docker-run:
 	docker run --rm -it --privileged --network host --cap-add NET_BIND_SERVICE \
 		-v ./data:/data fastfarm:dev
 
-## clean: remove build outputs
+## clean: remove build outputs (keeps the tracked web/dist/index.html placeholder)
 clean:
-	rm -rf bin web/dist coverage.txt
+	rm -rf bin coverage.txt
+	if [ -d web/dist ]; then find web/dist -mindepth 1 -maxdepth 1 ! -name index.html -exec rm -rf {} +; fi
