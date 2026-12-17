@@ -185,11 +185,18 @@ func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	// Drop the staged build sources (<sourcesDir>/<id>) with the row: the
-	// image can never be rebuilt, so its staged Containerfile is dead weight
-	// (and stale credentials would be a liability). Best effort: a leftover
-	// directory must not fail the delete.
+	// Drop the row's on-disk footprint with it. Best effort for both: a
+	// leftover directory must not fail the delete.
+	//   - <sourcesDir>/<id>: the staged build sources. The image can never
+	//     be rebuilt, so the staged Containerfile is dead weight (and stale
+	//     credentials would be a liability).
+	//   - <imageDir>/<id>: the published build artifacts. The builder swaps
+	//     each build in here and the row's artifact paths point inside it,
+	//     so without this the squashfs/kernel/initrd of a deleted image stay
+	//     on disk forever. Operator-set artifact paths that point outside
+	//     imageDir are deliberately left alone.
 	_ = os.RemoveAll(filepath.Join(s.sourcesDir, id))
+	_ = os.RemoveAll(filepath.Join(s.imageDir, id))
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -221,9 +228,22 @@ func (s *Server) handleBuildImage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	building := core.BuildBuilding
-	updated, err := s.st.UpdateImageBuild(ctx, id, core.ImageBuildPatch{Status: &building})
-	if notFound(w, err) {
+	// Claim the build atomically. The pre-check above is only a cheap fast
+	// path: two concurrent requests can both pass it, so the store's
+	// conditional UPDATE (WHERE build_status <> 'building') is what actually
+	// guarantees a single build per image.
+	updated, claimed, err := s.st.ClaimImageBuild(ctx, id)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	if !claimed {
+		// Lost the race: a concurrent request claimed the build first.
+		writeError(w, http.StatusConflict, "image %s is already building", img.Name)
 		return
 	}
 	writeJSON(w, http.StatusAccepted, imageDTO(*updated))

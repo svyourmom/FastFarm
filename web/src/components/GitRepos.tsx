@@ -98,7 +98,9 @@ export function GitReposSection() {
     setSyncing(true);
     try {
       await syncGitRepos();
-      toast('Git sync complete', 'success');
+      // The endpoint answers 202 and syncs in the background; rows update
+      // via the 30s poll and the event stream as each repo finishes.
+      toast('Git sync started', 'success');
       refresh();
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Sync failed', 'error');

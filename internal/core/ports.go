@@ -145,6 +145,14 @@ type Store interface {
 	// the corresponding pointer in patch is set.
 	UpdateImageBuild(ctx context.Context, id string, patch ImageBuildPatch) (*Image, error)
 
+	// ClaimImageBuild atomically flips an image to building, but only when it
+	// is not already building: it reports (img, true, nil) for the claim that
+	// wins, (nil, false, nil) when a concurrent claim already holds it, and
+	// sql.ErrNoRows when the image is gone. The conditional UPDATE closes the
+	// check-then-claim race between concurrent build requests, which an
+	// unconditional status write cannot.
+	ClaimImageBuild(ctx context.Context, id string) (*Image, bool, error)
+
 	// ListReadyImages returns enabled images with build_status = ready, tags
 	// populated. Backs the selection engine and /api/v1/selection/preview.
 	ListReadyImages(ctx context.Context) ([]Image, error)

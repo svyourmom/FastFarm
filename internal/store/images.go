@@ -380,6 +380,37 @@ func (s *Store) UpdateImageBuild(ctx context.Context, id string, patch core.Imag
 	return s.GetImageByID(ctx, id)
 }
 
+// ClaimImageBuild atomically marks an image as building. The UPDATE is
+// conditional on the image not already building, so concurrent build requests
+// cannot both win: exactly one caller gets (img, true, nil), the others
+// (nil, false, nil). A vanished row surfaces sql.ErrNoRows from the
+// follow-up read (the conditional UPDATE itself matches nothing).
+func (s *Store) ClaimImageBuild(ctx context.Context, id string) (*core.Image, bool, error) {
+	res, err := s.db.ExecContext(ctx,
+		`UPDATE images SET build_status = ?, updated_at = ? WHERE id = ? AND build_status <> ?`,
+		string(core.BuildBuilding), nowString(), id, string(core.BuildBuilding))
+	if err != nil {
+		return nil, false, fmt.Errorf("store: claim image build %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return nil, false, fmt.Errorf("store: claim image build %s: %w", id, err)
+	}
+	if n == 0 {
+		// Nothing claimed: either a concurrent claim won or the row is gone.
+		// The read distinguishes the two (sql.ErrNoRows for the latter).
+		if _, err := s.GetImageByID(ctx, id); err != nil {
+			return nil, false, err
+		}
+		return nil, false, nil
+	}
+	img, err := s.GetImageByID(ctx, id)
+	if err != nil {
+		return nil, false, err
+	}
+	return img, true, nil
+}
+
 // capBuildLog keeps only the tail of oversized build logs.
 func capBuildLog(log string) string {
 	if len(log) > maxBuildLogBytes {

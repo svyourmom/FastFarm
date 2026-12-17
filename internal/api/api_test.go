@@ -588,28 +588,32 @@ func TestGitReposAndSync(t *testing.T) {
 		t.Errorf("no url: %d, want 400", w.Code)
 	}
 
-	// Sync-all: every repo is synced, refreshed list comes back (200).
+	// Sync-all: answers 202 immediately and syncs every repo in the
+	// background; the response carries the list as it stands at trigger time.
 	w = request(t, ts, http.MethodPost, "/api/v1/git/sync", nil)
-	if w.Code != http.StatusOK {
+	if w.Code != http.StatusAccepted {
 		t.Fatalf("sync: %d %s", w.Code, w.Body.String())
 	}
 	env := decode[core.GitRepoListResponse](t, w)
 	if len(env.Repos) != 1 || env.Repos[0].ID != repo.ID {
 		t.Errorf("sync response = %+v", env)
 	}
-	if calls := gs.Calls(); len(calls) != 1 || calls[0] != repo.ID {
-		t.Errorf("sync calls = %v", calls)
+	if !waitFor(t, 3*time.Second, func() bool {
+		calls := gs.Calls()
+		return len(calls) == 1 && calls[0] == repo.ID
+	}) {
+		t.Errorf("sync calls = %v, want [%s]", gs.Calls(), repo.ID)
 	}
 
-	// A failing repo sync is best effort: the endpoint still answers 200
+	// A failing repo sync is best effort: the endpoint still answers 202
 	// (gitsync records LastError on the repo row itself).
 	gs.SetErr(repo.ID, errors.New("git clone failed"))
 	w = request(t, ts, http.MethodPost, "/api/v1/git/sync", nil)
-	if w.Code != http.StatusOK {
-		t.Errorf("sync with failing repo: %d, want 200", w.Code)
+	if w.Code != http.StatusAccepted {
+		t.Errorf("sync with failing repo: %d, want 202", w.Code)
 	}
-	if calls := gs.Calls(); len(calls) != 2 {
-		t.Errorf("sync calls = %v, want 2", calls)
+	if !waitFor(t, 3*time.Second, func() bool { return len(gs.Calls()) == 2 }) {
+		t.Errorf("sync calls = %v, want 2", gs.Calls())
 	}
 
 	// Without a syncer configured → 501.

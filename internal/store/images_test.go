@@ -6,6 +6,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -357,6 +358,74 @@ func TestUpdateImageBuildPointerSemantics(t *testing.T) {
 
 	if _, err := s.UpdateImageBuild(ctx, "ghost", core.ImageBuildPatch{Status: &ready}); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("UpdateImageBuild(missing) = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestClaimImageBuild(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	img := mustCreateImage(t, s, core.Image{Name: "claimable", Enabled: true})
+
+	// First claim on a pending image wins and flips it to building.
+	claimed, won, err := s.ClaimImageBuild(ctx, img.ID)
+	if err != nil {
+		t.Fatalf("ClaimImageBuild: %v", err)
+	}
+	if !won || claimed == nil || claimed.BuildStatus != core.BuildBuilding {
+		t.Fatalf("first claim = (won=%v, img=%+v), want a building image", won, claimed)
+	}
+
+	// A second claim while building loses without touching the row.
+	claimed, won, err = s.ClaimImageBuild(ctx, img.ID)
+	if err != nil {
+		t.Fatalf("ClaimImageBuild(again): %v", err)
+	}
+	if won || claimed != nil {
+		t.Errorf("second claim = (won=%v, img=%+v), want (false, nil)", won, claimed)
+	}
+
+	// Claiming an unknown image surfaces sql.ErrNoRows.
+	if _, _, err := s.ClaimImageBuild(ctx, "ghost"); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("ClaimImageBuild(missing) = %v, want sql.ErrNoRows", err)
+	}
+
+	// After the build finishes, the image is claimable again.
+	failed := core.BuildFailed
+	if _, err := s.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &failed}); err != nil {
+		t.Fatalf("UpdateImageBuild: %v", err)
+	}
+	if _, won, err = s.ClaimImageBuild(ctx, img.ID); err != nil || !won {
+		t.Errorf("claim after failure = (won=%v, err=%v), want (true, nil)", won, err)
+	}
+
+	// The point of the conditional UPDATE: racing claims admit exactly one
+	// winner (an unconditional write would let every goroutine through).
+	racer := mustCreateImage(t, s, core.Image{Name: "raced", Enabled: true})
+	const racers = 8
+	var wg sync.WaitGroup
+	results := make([]bool, racers)
+	wg.Add(racers)
+	for i := 0; i < racers; i++ {
+		go func(i int) {
+			defer wg.Done()
+			_, won, err := s.ClaimImageBuild(ctx, racer.ID)
+			if err != nil {
+				t.Errorf("raced claim %d: %v", i, err)
+				return
+			}
+			results[i] = won
+		}(i)
+	}
+	wg.Wait()
+	wins := 0
+	for _, won := range results {
+		if won {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Errorf("raced claims: %d winners, want exactly 1", wins)
 	}
 }
 

@@ -473,7 +473,8 @@ func (s *Server) negotiateOptions(opts map[string]string, fileSize int64) (blksi
 
 // transfer optionally negotiates RFC 2347 OACK options, then sends the file
 // as DATA blocks of size blksize, waiting for each ACK (retransmitting up to
-// Retries times on timeout). An empty file is a single zero-length DATA block.
+// Retries times per block on timeouts and unexpected ACKs). An empty file is
+// a single zero-length DATA block.
 func (s *Server) transfer(ctx context.Context, tid *net.UDPConn, client *net.UDPAddr, f *os.File, fileSize int64, filename string, opts map[string]string) {
 	defer func() {
 		_ = tid.Close()
@@ -542,7 +543,17 @@ func (s *Server) transfer(ctx context.Context, tid *net.UDPConn, client *net.UDP
 				if ackBlock == block {
 					break
 				}
-				// Unexpected block number: retransmit and keep waiting.
+				// Unexpected block number: retransmit and keep waiting —
+				// but within the same retry budget as timeouts, so a client
+				// stuck ACKing the wrong block (or spoofing ACKs) cannot
+				// hold the transfer, its session, and its goroutine open
+				// forever.
+				if attempt >= s.retries {
+					s.errored.Add(1)
+					s.recordError("transfer abandoned (unexpected ACK " + strconv.Itoa(int(ackBlock)) +
+						", want " + strconv.Itoa(int(block)) + ") for " + filename + " from " + client.String())
+					return
+				}
 				continue
 			}
 			if ctx.Err() != nil {

@@ -181,6 +181,157 @@ func TestTFTPRoundTripEmptyFile(t *testing.T) {
 	}
 }
 
+// dialTFTPClient opens an ephemeral loopback UDP socket for raw TFTP client
+// exchanges (the ACK helpers cannot express wrong-ACK scenarios).
+func dialTFTPClient(t *testing.T) *net.UDPConn {
+	t.Helper()
+	laddr, err := net.ResolveUDPAddr("udp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := net.ListenUDP("udp", laddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	return conn
+}
+
+// sendRRQ writes an octet-mode RRQ for filename.
+func sendRRQ(t *testing.T, conn *net.UDPConn, addr *net.UDPAddr, filename string) {
+	t.Helper()
+	req := append([]byte{0, byte(opRRQ)}, filename...)
+	req = append(req, 0)
+	req = append(req, "octet"...)
+	req = append(req, 0)
+	if _, err := conn.WriteTo(req, addr); err != nil {
+		t.Fatalf("send RRQ: %v", err)
+	}
+}
+
+// A client that keeps ACKing the wrong block must not be able to hold the
+// transfer open forever: the server retransmits within the configured retry
+// budget (newTestServer uses Retries: 2), then abandons the transfer and
+// records the error.
+func TestTFTPUnexpectedACKCapped(t *testing.T) {
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "blob.bin"), []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, root)
+	addr := testServerAddr(t, srv)
+	conn := dialTFTPClient(t)
+	sendRRQ(t, conn, addr, "blob.bin")
+
+	// ACK the wrong block (always 0) every time: the server must give up
+	// after the initial send plus Retries retransmissions.
+	const wantData = 3 // initial DATA + 2 retries
+	for i := 0; i < wantData; i++ {
+		buf := make([]byte, 4+tftpBlockSize)
+		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read DATA %d: %v", i, err)
+		}
+		if n < 4 || binary.BigEndian.Uint16(buf[:2]) != opDATA {
+			t.Fatalf("packet %d: n=%d, want DATA", i, n)
+		}
+		ack := []byte{0, byte(opACK), 0, 0} // wrong block: always 0
+		if _, err := conn.WriteTo(ack, from); err != nil {
+			t.Fatalf("send ACK: %v", err)
+		}
+	}
+
+	// Budget exhausted: the server must go silent (no further retransmits).
+	// The 900ms window comfortably exceeds the server's 500ms ACK timeout,
+	// so a buggy uncapped loop would still be caught.
+	buf := make([]byte, 4+tftpBlockSize)
+	if err := conn.SetReadDeadline(time.Now().Add(900 * time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+	if n, _, err := conn.ReadFrom(buf); err == nil {
+		t.Fatalf("server sent %d more bytes after abandoning; want silence", n)
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return srv.RequestsErrored() == 1 }) {
+		t.Fatalf("RequestsErrored = %d, want 1", srv.RequestsErrored())
+	}
+	found := false
+	for _, e := range srv.RecentErrors() {
+		if strings.Contains(e.Message, "unexpected ACK") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Errorf("no 'unexpected ACK' entry in recent errors: %+v", srv.RecentErrors())
+	}
+}
+
+// A sporadic wrong ACK (a duplicate or stale packet) must not kill the
+// transfer: the retry budget is per block, and a correct ACK resumes it.
+func TestTFTPRecoversFromSporadicWrongACK(t *testing.T) {
+	root := t.TempDir()
+	want := make([]byte, 600) // 2 blocks: 512 + 88
+	if _, err := rand.Read(want); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "two.bin"), want, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestServer(t, root)
+	addr := testServerAddr(t, srv)
+	conn := dialTFTPClient(t)
+	sendRRQ(t, conn, addr, "two.bin")
+
+	// First DATA: answer with a wrong ACK once; every later block gets the
+	// block number the server actually sent. Retransmitted blocks are
+	// deduped by block number, as a real client would.
+	var got []byte
+	nextBlock := uint16(1)
+	wrongOnce := false
+	for {
+		buf := make([]byte, 4+tftpBlockSize)
+		if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		n, from, err := conn.ReadFrom(buf)
+		if err != nil {
+			t.Fatalf("read: %v", err)
+		}
+		if n < 4 || binary.BigEndian.Uint16(buf[:2]) != opDATA {
+			t.Fatalf("short/non-DATA packet: n=%d", n)
+		}
+		block := binary.BigEndian.Uint16(buf[2:4])
+		if block == nextBlock {
+			got = append(got, buf[4:n]...)
+			nextBlock++
+		}
+		ackBlock := block
+		if !wrongOnce {
+			ackBlock = 0 // wrong on purpose, once
+			wrongOnce = true
+		}
+		ack := []byte{0, byte(opACK), byte(ackBlock >> 8), byte(ackBlock)}
+		if _, err := conn.WriteTo(ack, from); err != nil {
+			t.Fatalf("send ACK: %v", err)
+		}
+		if len(buf[4:n]) < tftpBlockSize {
+			break // final (partial) block ACKed
+		}
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("reassembled %d bytes, want %d (mismatch)", len(got), len(want))
+	}
+	if !waitFor(t, 2*time.Second, func() bool { return srv.RequestsServed() == 1 }) {
+		t.Fatalf("RequestsServed = %d, want 1 (errored=%d)", srv.RequestsServed(), srv.RequestsErrored())
+	}
+	if errs := srv.RequestsErrored(); errs != 0 {
+		t.Fatalf("RequestsErrored = %d, want 0", errs)
+	}
+}
+
 func TestTFTPFileNotFound(t *testing.T) {
 	srv := newTestServer(t, t.TempDir())
 	res := tftpRRQ(t, testServerAddr(t, srv), "nope.bin", "octet", 5*time.Second)

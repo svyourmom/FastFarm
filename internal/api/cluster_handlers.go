@@ -222,10 +222,39 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 	clusterID := r.PathValue("id")
 	// Guard against pinning a node to a wrong-architecture cluster image:
 	// SelectImage intentionally ignores image.arch on manual pins, so reject
-	// arch mismatches at assignment time.
-	if cluster, err := s.st.GetClusterByID(ctx, clusterID); err == nil && cluster.ImageID != "" {
-		if img, err := s.st.GetImageByID(ctx, cluster.ImageID); err == nil && img.Arch != "" {
-			if target, err := s.st.GetNodeByMAC(ctx, mac); err == nil && target.Arch != "" {
+	// arch mismatches at assignment time. Fail closed: every lookup error is
+	// surfaced (404 for a missing row, 500 otherwise) instead of being
+	// swallowed, which would silently downgrade the guard to "allow".
+	cluster, err := s.st.GetClusterByID(ctx, clusterID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not found")
+		} else {
+			writeError(w, http.StatusInternalServerError, "%v", err)
+		}
+		return
+	}
+	if cluster.ImageID != "" {
+		img, err := s.st.GetImageByID(ctx, cluster.ImageID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				writeError(w, http.StatusNotFound, "cluster image %q not found", cluster.ImageID)
+			} else {
+				writeError(w, http.StatusInternalServerError, "%v", err)
+			}
+			return
+		}
+		if img.Arch != "" {
+			target, err := s.st.GetNodeByMAC(ctx, mac)
+			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					writeError(w, http.StatusNotFound, "not found")
+				} else {
+					writeError(w, http.StatusInternalServerError, "%v", err)
+				}
+				return
+			}
+			if target.Arch != "" {
 				imgArch, okI := core.NormalizeArch(img.Arch)
 				nodeArch, okN := core.NormalizeArch(target.Arch)
 				if okI && okN && imgArch != nodeArch {
