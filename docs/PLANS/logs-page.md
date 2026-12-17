@@ -1,6 +1,6 @@
 # Plan — Logs Page (`/logs`) + Server/Subprocess Log Capture
 
-**Status**: Draft for review (not yet implemented)
+**Status**: ✅ **Completed** — implemented and merged to `main` (in-memory log ring, `/api/v1/logs` + SSE tailing, and `/logs` page).
 **Date**: 2026-12-13
 **Related**: docs/UI_LAYOUT.md §2.2 (nav slot #6 + Log Export roadmap bullet)
 

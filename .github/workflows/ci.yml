@@ -19,14 +19,10 @@ jobs:
       - uses: actions/setup-go@v5
         with:
           go-version: "1.23"
-      - name: Run Go tests (when go.mod exists)
+      - name: Run Go tests
         run: |
-          if [ -f go.mod ]; then
-            go vet ./...
-            go test -race ./...
-          else
-            echo "No go.mod yet; skipping Go tests"
-          fi
+          go vet ./...
+          go test -race ./...
 
   # Mixed-arch Track C: prebuild the per-arch Discovery OS and default
   # starter image bundles on NATIVE runners (no QEMU), hash-cache them by

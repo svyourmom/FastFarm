@@ -1,6 +1,6 @@
 # Plan: Kubernetes Clustering — Slice A MVP (k3s Day-1 Cluster Bootstrapping)
 
-> **Status**: 📝 **Planned (Rev 1)** — ready for implementation on branch `feat/kubernetes-clustering`. No code yet.
+> **Status**: ✅ **Implemented (Slice A)** — merged to `main` (Tracks A–E + review fixes in `ce03bee`; `examples/images/` removed in `95ee1ab`, join agent retained at `discovery/k8s-agent.sh`); CI green. Live multi-node hardware smoke verification still pending.
 > **Scope**: [docs/DESIGN_SPEC.md §9.2](../DESIGN_SPEC.md#92-kubernetes-k8s-cluster-bootstrapping) · [docs/UI_LAYOUT.md §4.5](../UI_LAYOUT.md#45-clustering-clustering--wip-in-mvp) · [docs/WORK_PLAN.md §6](../WORK_PLAN.md#6-post-mvp-execution-queue) · house plan pattern per [docs/PLANS/mixed-arch-pxe.md](mixed-arch-pxe.md).
 
 ---
