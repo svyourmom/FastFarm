@@ -348,6 +348,43 @@ func (s *Store) ClusterMembers(ctx context.Context, clusterID string) ([]core.Cl
 	return members, rows.Err()
 }
 
+// livenessAgg folds member rows into a cluster liveness summary (D6). Both
+// ClusterLiveness (single cluster) and AllClusterLiveness (batched list
+// view) share it so the status rules live in exactly one place.
+type livenessAgg struct {
+	l             core.ClusterLiveness
+	workers       int
+	workersOnline int
+}
+
+// add folds one member row (cluster role + node status) into the summary.
+func (a *livenessAgg) add(role, status string) {
+	a.l.NodeCount++
+	online := core.NodeStatus(status) == core.StatusOnline
+	if core.ClusterRole(role) == core.RoleControlPlane {
+		a.l.CPOnline = online
+	} else {
+		a.workers++
+		if online {
+			a.workersOnline++
+		}
+	}
+}
+
+// finalize applies the D6 status rules and returns the summary.
+func (a *livenessAgg) finalize() core.ClusterLiveness {
+	a.l.WorkerReady = a.workersOnline
+	switch {
+	case a.l.NodeCount == 0 || !a.l.CPOnline:
+		a.l.Status = core.ClusterProvisioning
+	case a.workers == a.workersOnline:
+		a.l.Status = core.ClusterReady
+	default:
+		a.l.Status = core.ClusterForming
+	}
+	return a.l
+}
+
 // ClusterLiveness computes the live liveness summary for the cluster (D6):
 // member count, whether the control-plane is online, the count of online
 // workers, and the computed status — provisioning when the cluster has no
@@ -361,40 +398,58 @@ func (s *Store) ClusterLiveness(ctx context.Context, clusterID string) (core.Clu
 		return core.ClusterLiveness{}, fmt.Errorf("store: cluster liveness %s: %w", clusterID, err)
 	}
 	defer rows.Close()
-	var (
-		l             core.ClusterLiveness
-		workers       int
-		workersOnline int
-	)
+	var agg livenessAgg
 	for rows.Next() {
 		var role, status string
 		if err := rows.Scan(&role, &status); err != nil {
 			return core.ClusterLiveness{}, err
 		}
-		l.NodeCount++
-		online := core.NodeStatus(status) == core.StatusOnline
-		if core.ClusterRole(role) == core.RoleControlPlane {
-			l.CPOnline = online
-		} else {
-			workers++
-			if online {
-				workersOnline++
-			}
-		}
+		agg.add(role, status)
 	}
 	if err := rows.Err(); err != nil {
 		return core.ClusterLiveness{}, err
 	}
-	l.WorkerReady = workersOnline
-	switch {
-	case l.NodeCount == 0 || !l.CPOnline:
-		l.Status = core.ClusterProvisioning
-	case workers == workersOnline:
-		l.Status = core.ClusterReady
-	default:
-		l.Status = core.ClusterForming
+	return agg.finalize(), nil
+}
+
+// AllClusterLiveness computes the liveness summary for every cluster in one
+// pass (batching the list view; the D6 rules are shared with ClusterLiveness
+// via livenessAgg). The LEFT JOIN keeps memberless clusters present with the
+// zero-member summary (provisioning).
+func (s *Store) AllClusterLiveness(ctx context.Context) (map[string]core.ClusterLiveness, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT c.id, n.cluster_role, n.status
+		   FROM clusters c
+		   LEFT JOIN nodes n ON n.cluster_id = c.id
+		  ORDER BY c.id`)
+	if err != nil {
+		return nil, fmt.Errorf("store: all cluster liveness: %w", err)
 	}
-	return l, nil
+	defer rows.Close()
+	aggs := make(map[string]*livenessAgg)
+	for rows.Next() {
+		var id string
+		var role, status sql.NullString
+		if err := rows.Scan(&id, &role, &status); err != nil {
+			return nil, err
+		}
+		agg := aggs[id]
+		if agg == nil {
+			agg = &livenessAgg{}
+			aggs[id] = agg
+		}
+		if role.Valid { // memberless clusters join with NULL role/status
+			agg.add(role.String, status.String)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	out := make(map[string]core.ClusterLiveness, len(aggs))
+	for id, agg := range aggs {
+		out[id] = agg.finalize()
+	}
+	return out, nil
 }
 
 // --- kubeconfig (D7) ---------------------------------------------------------
@@ -436,6 +491,45 @@ func (s *Store) GetClusterKubeconfig(ctx context.Context, clusterID string) ([]b
 		return nil, fmt.Errorf("store: get kubeconfig for cluster %s: %w", clusterID, err)
 	}
 	return kubeconfig, nil
+}
+
+// HasClusterKubeconfig reports whether the cluster has a non-empty kubeconfig
+// blob without transferring the blob itself (the DTO views only need the
+// presence flag). Returns sql.ErrNoRows when the cluster is unknown, matching
+// GetClusterKubeconfig.
+func (s *Store) HasClusterKubeconfig(ctx context.Context, clusterID string) (bool, error) {
+	var n sql.NullInt64
+	if err := s.db.QueryRowContext(ctx,
+		`SELECT length(kubeconfig) FROM clusters WHERE id = ?`, clusterID).Scan(&n); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, sql.ErrNoRows
+		}
+		return false, fmt.Errorf("store: check kubeconfig for cluster %s: %w", clusterID, err)
+	}
+	return n.Int64 > 0, nil
+}
+
+// ClusterKubeconfigFlags reports, for every cluster, whether it has a
+// non-empty kubeconfig blob — one query for the whole list view (the flag
+// never needs the blob itself). Every cluster is present in the map (false
+// when unset or empty).
+func (s *Store) ClusterKubeconfigFlags(ctx context.Context) (map[string]bool, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT id, (kubeconfig IS NOT NULL AND length(kubeconfig) > 0) FROM clusters`)
+	if err != nil {
+		return nil, fmt.Errorf("store: cluster kubeconfig flags: %w", err)
+	}
+	defer rows.Close()
+	flags := make(map[string]bool)
+	for rows.Next() {
+		var id string
+		var has int64 // SQLite boolean expression: 0/1 integer
+		if err := rows.Scan(&id, &has); err != nil {
+			return nil, err
+		}
+		flags[id] = has != 0
+	}
+	return flags, rows.Err()
 }
 
 // --- k8s state reported by node heartbeats ------------------------------------

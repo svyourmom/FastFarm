@@ -216,11 +216,11 @@ func TestHealthMissingAndPreparingStates(t *testing.T) {
 			t.Errorf("DiscoveryOSByArch[%s] = %q, want missing", arch, got)
 		}
 	}
-	if got := hp.DefaultImageByArch[hostArch()]; got != core.AssetPreparing {
-		t.Errorf("DefaultImageByArch[%s] = %q, want preparing (legacy fallback)", hostArch(), got)
+	if got := hp.DefaultImageByArch[core.HostArch()]; got != core.AssetPreparing {
+		t.Errorf("DefaultImageByArch[%s] = %q, want preparing (legacy fallback)", core.HostArch(), got)
 	}
 	for _, arch := range core.SupportedArches {
-		if arch == hostArch() {
+		if arch == core.HostArch() {
 			continue
 		}
 		if got := hp.DefaultImageByArch[arch]; got != core.AssetMissing {
@@ -301,18 +301,18 @@ func TestHealthPerArchFallbackAndAggregation(t *testing.T) {
 	// stays ready; the other arch never inherits the host's assets.
 	other := ""
 	for _, arch := range core.SupportedArches {
-		if arch != hostArch() {
+		if arch != core.HostArch() {
 			other = arch
 		}
 	}
-	if got := hp.DiscoveryOSByArch[hostArch()]; got != core.AssetReady {
-		t.Errorf("DiscoveryOSByArch[%s] = %q, want ready (flat fallback)", hostArch(), got)
+	if got := hp.DiscoveryOSByArch[core.HostArch()]; got != core.AssetReady {
+		t.Errorf("DiscoveryOSByArch[%s] = %q, want ready (flat fallback)", core.HostArch(), got)
 	}
 	if got := hp.DiscoveryOSByArch[other]; got != core.AssetMissing {
 		t.Errorf("DiscoveryOSByArch[%s] = %q, want missing (flat alias is host-arch only)", other, got)
 	}
-	if got := hp.DefaultImageByArch[hostArch()]; got != core.AssetReady {
-		t.Errorf("DefaultImageByArch[%s] = %q, want ready (legacy fallback)", hostArch(), got)
+	if got := hp.DefaultImageByArch[core.HostArch()]; got != core.AssetReady {
+		t.Errorf("DefaultImageByArch[%s] = %q, want ready (legacy fallback)", core.HostArch(), got)
 	}
 	if got := hp.DefaultImageByArch[other]; got != core.AssetMissing {
 		t.Errorf("DefaultImageByArch[%s] = %q, want missing (legacy dir is host-arch only)", other, got)
@@ -326,16 +326,16 @@ func TestHealthPerArchFallbackAndAggregation(t *testing.T) {
 	// has nothing, so the aggregate degrades to preparing (no arch ready,
 	// one dir mid-flight) while the maps report the details.
 	touch(t,
-		filepath.Join(discovery, hostArch(), "vmlinuz"),
-		filepath.Join(discovery, hostArch(), "initrd.img"),
-		filepath.Join(imageRoot, "default-"+hostArch(), "vmlinuz"),
+		filepath.Join(discovery, core.HostArch(), "vmlinuz"),
+		filepath.Join(discovery, core.HostArch(), "initrd.img"),
+		filepath.Join(imageRoot, "default-"+core.HostArch(), "vmlinuz"),
 	)
 	hp, err = h.Health(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := hp.DefaultImageByArch[hostArch()]; got != core.AssetPreparing {
-		t.Errorf("DefaultImageByArch[%s] = %q, want preparing (per-arch dir shadows legacy, partial)", hostArch(), got)
+	if got := hp.DefaultImageByArch[core.HostArch()]; got != core.AssetPreparing {
+		t.Errorf("DefaultImageByArch[%s] = %q, want preparing (per-arch dir shadows legacy, partial)", core.HostArch(), got)
 	}
 	if got := hp.DefaultImageByArch[other]; got != core.AssetMissing {
 		t.Errorf("DefaultImageByArch[%s] = %q, want missing", other, got)
@@ -343,8 +343,8 @@ func TestHealthPerArchFallbackAndAggregation(t *testing.T) {
 	if hp.DefaultImage != core.AssetPreparing {
 		t.Errorf("DefaultImage = %q, want preparing (no arch ready, one dir mid-flight)", hp.DefaultImage)
 	}
-	if got := hp.DiscoveryOSByArch[hostArch()]; got != core.AssetReady {
-		t.Errorf("DiscoveryOSByArch[%s] = %q, want ready (per-arch dir complete)", hostArch(), got)
+	if got := hp.DiscoveryOSByArch[core.HostArch()]; got != core.AssetReady {
+		t.Errorf("DiscoveryOSByArch[%s] = %q, want ready (per-arch dir complete)", core.HostArch(), got)
 	}
 	if hp.DiscoveryOS != core.AssetReady {
 		t.Errorf("DiscoveryOS = %q, want ready (host per-arch dir complete)", hp.DiscoveryOS)

@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"sync"
 	"time"
@@ -301,7 +300,7 @@ func bestDirState(states ...dirState) dirState {
 // reports AssetMissing rather than AssetPreparing.
 func (h *HealthProvider) discoveryByArch() (map[string]core.AssetReadiness, core.AssetReadiness) {
 	byArch := make(map[string]core.AssetReadiness, len(core.SupportedArches))
-	host := hostArch()
+	host := core.HostArch()
 	states := make([]dirState, 0, len(core.SupportedArches))
 	for _, arch := range core.SupportedArches {
 		st := dirMissing
@@ -325,7 +324,7 @@ func (h *HealthProvider) discoveryByArch() (map[string]core.AssetReadiness, core
 // archs never inherit the legacy directory.
 func (h *HealthProvider) defaultImageByArch() (map[string]core.AssetReadiness, core.AssetReadiness) {
 	byArch := make(map[string]core.AssetReadiness, len(core.SupportedArches))
-	host := hostArch()
+	host := core.HostArch()
 	artifacts := []string{discoveryKernelName, discoveryInitrdName, defaultImageRootfsName}
 	states := make([]dirState, 0, len(core.SupportedArches))
 	for _, arch := range core.SupportedArches {
@@ -337,20 +336,6 @@ func (h *HealthProvider) defaultImageByArch() (map[string]core.AssetReadiness, c
 		states = append(states, st)
 	}
 	return byArch, readinessFromDirState(bestDirState(states...))
-}
-
-// hostArch returns the normalized node architecture string matching the
-// running binary ("x86_64" on amd64, "arm64" on arm64) — mirrors
-// builder.defaultHostArch and api.hostArch.
-func hostArch() string {
-	switch runtime.GOARCH {
-	case "amd64":
-		return core.ArchX86_64
-	case "arm64":
-		return core.ArchARM64
-	default:
-		return runtime.GOARCH
-	}
 }
 
 func fileExists(p string) bool {

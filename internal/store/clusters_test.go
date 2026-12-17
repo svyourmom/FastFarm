@@ -657,6 +657,130 @@ func TestClusterKubeconfig(t *testing.T) {
 	}
 }
 
+func TestHasClusterKubeconfig(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	c := mustCreateCluster(t, s, "lab")
+
+	// Nothing uploaded yet.
+	has, err := s.HasClusterKubeconfig(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("HasClusterKubeconfig: %v", err)
+	}
+	if has {
+		t.Error("HasClusterKubeconfig = true before upload, want false")
+	}
+
+	if err := s.SaveClusterKubeconfig(ctx, c.ID, []byte("apiVersion: v1\n")); err != nil {
+		t.Fatalf("SaveClusterKubeconfig: %v", err)
+	}
+	has, err = s.HasClusterKubeconfig(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("HasClusterKubeconfig: %v", err)
+	}
+	if !has {
+		t.Error("HasClusterKubeconfig = false after upload, want true")
+	}
+
+	// An empty blob counts as unset (matches the DTO's len > 0 semantics).
+	if err := s.SaveClusterKubeconfig(ctx, c.ID, []byte("")); err != nil {
+		t.Fatalf("SaveClusterKubeconfig(empty): %v", err)
+	}
+	has, err = s.HasClusterKubeconfig(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("HasClusterKubeconfig(empty): %v", err)
+	}
+	if has {
+		t.Error("HasClusterKubeconfig = true for empty blob, want false")
+	}
+
+	// Unknown cluster matches GetClusterKubeconfig's contract.
+	if _, err := s.HasClusterKubeconfig(ctx, "nope"); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("HasClusterKubeconfig unknown: err = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestClusterKubeconfigFlags(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	a := mustCreateCluster(t, s, "lab-a")
+	b := mustCreateCluster(t, s, "lab-b")
+	c := mustCreateCluster(t, s, "lab-c")
+	if err := s.SaveClusterKubeconfig(ctx, b.ID, []byte("apiVersion: v1\n")); err != nil {
+		t.Fatalf("SaveClusterKubeconfig: %v", err)
+	}
+
+	flags, err := s.ClusterKubeconfigFlags(ctx)
+	if err != nil {
+		t.Fatalf("ClusterKubeconfigFlags: %v", err)
+	}
+	if len(flags) != 3 {
+		t.Fatalf("flags = %d entries, want 3 (every cluster present)", len(flags))
+	}
+	for id, want := range map[string]bool{a.ID: false, b.ID: true, c.ID: false} {
+		if flags[id] != want {
+			t.Errorf("flags[%s] = %v, want %v", id, flags[id], want)
+		}
+	}
+}
+
+func TestAllClusterLiveness(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Three clusters: ready (CP + all workers online), forming (one worker
+	// offline), and memberless — plus an unrelated node outside any cluster.
+	ready := mustCreateCluster(t, s, "lab-ready")
+	forming := mustCreateCluster(t, s, "lab-forming")
+	empty := mustCreateCluster(t, s, "lab-empty")
+	mustUpsert(t, s, "aa:bb:cc:dd:ee:11")
+	mustUpsert(t, s, "aa:bb:cc:dd:ee:12")
+	mustUpsert(t, s, "aa:bb:cc:dd:ee:21")
+	w22 := mustUpsert(t, s, "aa:bb:cc:dd:ee:22")
+	mustUpsert(t, s, "aa:bb:cc:dd:ee:99") // unassigned — must not affect any cluster
+	mustAssign(t, s, ready, "aa:bb:cc:dd:ee:11", core.RoleControlPlane)
+	mustAssign(t, s, ready, "aa:bb:cc:dd:ee:12", core.RoleWorker)
+	mustAssign(t, s, forming, "aa:bb:cc:dd:ee:21", core.RoleControlPlane)
+	mustAssign(t, s, forming, "aa:bb:cc:dd:ee:22", core.RoleWorker)
+	for _, mac := range []string{"aa:bb:cc:dd:ee:11", "aa:bb:cc:dd:ee:12",
+		"aa:bb:cc:dd:ee:21", "aa:bb:cc:dd:ee:22"} {
+		if _, err := s.MarkHeartbeat(ctx, mac, "10.0.0.9"); err != nil {
+			t.Fatalf("MarkHeartbeat(%s): %v", mac, err)
+		}
+	}
+	// One worker of the forming cluster drops offline.
+	offline := core.StatusOffline
+	if _, err := s.UpdateNode(ctx, w22.ID, core.NodePatch{Status: &offline}); err != nil {
+		t.Fatalf("UpdateNode(offline): %v", err)
+	}
+
+	all, err := s.AllClusterLiveness(ctx)
+	if err != nil {
+		t.Fatalf("AllClusterLiveness: %v", err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("AllClusterLiveness = %d entries, want 3 (every cluster present)", len(all))
+	}
+
+	// The batched map must agree with the per-cluster queries exactly.
+	for _, c := range []*core.Cluster{ready, forming} {
+		want, err := s.ClusterLiveness(ctx, c.ID)
+		if err != nil {
+			t.Fatalf("ClusterLiveness(%s): %v", c.ID, err)
+		}
+		got := all[c.ID]
+		if got != want {
+			t.Errorf("AllClusterLiveness[%s] = %+v, want %+v", c.ID, got, want)
+		}
+	}
+
+	// Memberless cluster: zero-member provisioning summary, present in the map.
+	got := all[empty.ID]
+	if got.NodeCount != 0 || got.CPOnline || got.WorkerReady != 0 || got.Status != core.ClusterProvisioning {
+		t.Errorf("AllClusterLiveness[memberless] = %+v, want zero-member provisioning", got)
+	}
+}
+
 func TestMarkK8sState(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()

@@ -16,9 +16,7 @@ package api
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -207,7 +205,7 @@ func (s *Server) publish(ev core.Event) {
 		return
 	}
 	if ev.ID == "" {
-		ev.ID = newEventID()
+		ev.ID = core.NewEventID()
 	}
 	if ev.Time.IsZero() {
 		ev.Time = s.now()
@@ -265,15 +263,6 @@ func notFound(w http.ResponseWriter, err error) bool {
 		return true
 	}
 	return false
-}
-
-// newEventID returns a random hex event id for SSE feed entries.
-func newEventID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("evt-%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b[:])
 }
 
 // normalizeMAC mirrors the store's MAC normalization (any common notation →

@@ -1123,6 +1123,105 @@ func TestContainerfileSurvivesRebuild(t *testing.T) {
 	}
 }
 
+// TestListBatchedEnrichment pins the batched list paths: GET /nodes and
+// GET /clusters must carry the same enriched fields as their single-row
+// counterparts (tags, image names, liveness, kubeconfig presence) now that
+// the lookups are batch-fetched instead of one round per row.
+func TestListBatchedEnrichment(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	ctx := context.Background()
+
+	// --- nodes: auto/manual tags + pinned and last-booted image names ---
+	img := createReadyImage(t, st, "any-image", []core.ImageTag{{Tag: "#nvidia"}})
+	const mac = "11:22:33:44:55:66"
+	w := request(t, ts, http.MethodPost, "/api/v1/checkin", gpuReport(mac))
+	if w.Code != http.StatusOK {
+		t.Fatalf("checkin: %d %s", w.Code, w.Body.String())
+	}
+	id := decode[core.CheckinResponse](t, w).NodeID
+	// Ready callback records the booted image; patch pins it + adds a tag.
+	w = request(t, ts, http.MethodPost, "/api/v1/nodes/"+mac+"/ready", core.ReadyRequest{IP: "10.0.0.9", Image: "any-image"})
+	if w.Code != http.StatusOK {
+		t.Fatalf("ready: %d %s", w.Code, w.Body.String())
+	}
+	w = request(t, ts, http.MethodPatch, "/api/v1/nodes/"+id, map[string]any{
+		"pinned_image_id": img.ID,
+		"manual_tags":     []string{"#cuda"},
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("patch: %d %s", w.Code, w.Body.String())
+	}
+
+	w = request(t, ts, http.MethodGet, "/api/v1/nodes", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list nodes: %d %s", w.Code, w.Body.String())
+	}
+	nodes := decode[core.NodeListResponse](t, w).Nodes
+	if len(nodes) != 1 {
+		t.Fatalf("list = %d nodes, want 1", len(nodes))
+	}
+	got := nodes[0]
+	if !contains(got.AutoTags, "#nvidia") {
+		t.Errorf("auto tags = %v, want #nvidia", got.AutoTags)
+	}
+	if !contains(got.ManualTags, "#cuda") {
+		t.Errorf("manual tags = %v, want #cuda", got.ManualTags)
+	}
+	if got.PinnedImageName != "any-image" {
+		t.Errorf("pinned_image_name = %q, want %q", got.PinnedImageName, "any-image")
+	}
+	if got.LastBootedImageName != "any-image" {
+		t.Errorf("last_booted_image_name = %q, want %q", got.LastBootedImageName, "any-image")
+	}
+
+	// --- clusters: liveness + image name + kubeconfig presence ---
+	k8sImg := createReadyImage(t, st, "k8s", []core.ImageTag{{Tag: "#k8s", Required: true}})
+	w = request(t, ts, http.MethodPost, "/api/v1/clusters", core.CreateClusterRequest{Name: "lab", ImageID: k8sImg.ID})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create cluster: %d %s", w.Code, w.Body.String())
+	}
+	lab := decode[core.ClusterDTO](t, w)
+	if err := st.SaveClusterKubeconfig(ctx, lab.ID, []byte("apiVersion: v1\n")); err != nil {
+		t.Fatalf("SaveClusterKubeconfig: %v", err)
+	}
+	w = request(t, ts, http.MethodPost, "/api/v1/clusters", core.CreateClusterRequest{Name: "lab2"})
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create cluster 2: %d %s", w.Code, w.Body.String())
+	}
+	lab2 := decode[core.ClusterDTO](t, w)
+
+	w = request(t, ts, http.MethodGet, "/api/v1/clusters", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list clusters: %d %s", w.Code, w.Body.String())
+	}
+	clusters := decode[core.ClusterListResponse](t, w).Clusters
+	if len(clusters) != 2 {
+		t.Fatalf("list = %d clusters, want 2", len(clusters))
+	}
+	byID := make(map[string]core.ClusterDTO, len(clusters))
+	for _, c := range clusters {
+		byID[c.ID] = c
+	}
+	a := byID[lab.ID]
+	if a.ImageName != "k8s" {
+		t.Errorf("cluster image_name = %q, want %q", a.ImageName, "k8s")
+	}
+	if !a.HasKubeconfig {
+		t.Error("cluster has_kubeconfig = false, want true after upload")
+	}
+	if len(a.TokenPrefix) != 4 {
+		t.Errorf("token_prefix = %q, want 4 chars", a.TokenPrefix)
+	}
+	if a.Status != core.ClusterProvisioning || a.NodeCount != 0 {
+		t.Errorf("cluster status = %q with %d members, want provisioning / 0", a.Status, a.NodeCount)
+	}
+	if b := byID[lab2.ID]; b.HasKubeconfig {
+		t.Error("lab2 has_kubeconfig = true, want false (nothing uploaded)")
+	}
+}
+
 // contains / countOf are small slice helpers.
 func contains(hay []string, needle string) bool {
 	for _, s := range hay {

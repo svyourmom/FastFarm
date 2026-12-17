@@ -10,7 +10,6 @@ import (
 	"log"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -93,7 +92,7 @@ func (b *Builder) EnsureDefault(ctx context.Context) (*core.Image, error) {
 	b.defaultMu.Lock()
 	defer b.defaultMu.Unlock()
 
-	return b.ensureDefaultBuilt(ctx, DefaultImageID, defaultHostArch(), legacyDefaultKernelArgs)
+	return b.ensureDefaultBuilt(ctx, DefaultImageID, core.HostArch(), legacyDefaultKernelArgs)
 }
 
 // EnsureDefaults prepares the built-in starter image for the mixed-arch boot
@@ -130,7 +129,7 @@ func (b *Builder) EnsureDefaults(ctx context.Context) ([]*core.Image, error) {
 		return imgs, nil
 	}
 	// No usable bundle: fall back to building the host-arch default.
-	arch := defaultHostArch()
+	arch := core.HostArch()
 	img, err := b.ensureDefaultBuilt(ctx, DefaultImageIDForArch(arch), arch, defaultKernelArgsForArch(arch))
 	if err != nil {
 		return nil, err
@@ -234,19 +233,6 @@ func (b *Builder) acquireDefaultRootfs(ctx context.Context, stagingDir, rootfsDi
 	}
 	_, err := b.acquireOCI(ctx, img, stagingDir, rootfsDir, lg)
 	return err
-}
-
-// defaultHostArch returns the normalized FastFarm node architecture string
-// matching the running binary ("x86_64" on amd64, "arm64" on arm64).
-func defaultHostArch() string {
-	switch runtime.GOARCH {
-	case "amd64":
-		return "x86_64"
-	case "arm64":
-		return "arm64"
-	default:
-		return runtime.GOARCH
-	}
 }
 
 // defaultSourceStamp computes a stable digest identifying b.defaultSource:

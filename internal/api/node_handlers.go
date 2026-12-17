@@ -11,21 +11,36 @@ import (
 )
 
 // handleListNodes answers GET /api/v1/nodes: node summaries (no hardware
-// report) for the inventory table.
+// report) for the inventory table. Tags and image names are batch-fetched
+// (three queries total) rather than one pair of lookups per node.
 func (s *Server) handleListNodes(w http.ResponseWriter, r *http.Request) {
-	nodes, err := s.st.ListNodes(r.Context())
+	ctx := r.Context()
+	nodes, err := s.st.ListNodes(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	allTags, err := s.st.ListAllNodeTags(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	tagsByNode := make(map[string][]core.NodeTag, len(nodes))
+	for _, t := range allTags {
+		tagsByNode[t.NodeID] = append(tagsByNode[t.NodeID], t)
+	}
+	images, err := s.st.ListImages(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	imageNames := make(map[string]string, len(images))
+	for _, img := range images {
+		imageNames[img.ID] = img.Name
+	}
 	dtos := make([]core.NodeDTO, 0, len(nodes))
 	for _, n := range nodes {
-		dto, err := s.nodeDTO(r.Context(), n, false)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "%v", err)
-			return
-		}
-		dtos = append(dtos, dto)
+		dtos = append(dtos, renderNodeDTO(n, tagsByNode[n.ID], imageNames))
 	}
 	writeJSON(w, http.StatusOK, core.NodeListResponse{Nodes: dtos})
 }
@@ -143,9 +158,39 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// nodeDTO renders a node row plus its tag sets, image references, and
-// (optionally) the latest hardware report.
+// nodeDTO renders a single node row: it fetches the node's tags and image
+// names from the store, then delegates to renderNodeDTO. The list view uses
+// the batched path in handleListNodes instead.
 func (s *Server) nodeDTO(ctx context.Context, n core.Node, withHardware bool) (core.NodeDTO, error) {
+	tags, err := s.st.ListNodeTags(ctx, n.ID)
+	if err != nil {
+		return core.NodeDTO{}, err
+	}
+	imageNames := make(map[string]string, 2)
+	if n.PinnedImageID != "" {
+		if img, err := s.st.GetImageByID(ctx, n.PinnedImageID); err == nil {
+			imageNames[img.ID] = img.Name
+		}
+	}
+	if n.LastBootedImageID != "" && n.LastBootedImageID != n.PinnedImageID {
+		if img, err := s.st.GetImageByID(ctx, n.LastBootedImageID); err == nil {
+			imageNames[img.ID] = img.Name
+		}
+	}
+	dto := renderNodeDTO(n, tags, imageNames)
+	if withHardware {
+		if report, err := s.st.LatestHardwareReport(ctx, n.ID); err == nil {
+			dto.Hardware = report
+		}
+	}
+	return dto, nil
+}
+
+// renderNodeDTO renders a node row plus its tag rows and an id→name image
+// lookup into a DTO. It performs no store calls: callers supply the tag rows
+// (batched list views) or fetch them per node (single-node views). Missing
+// image ids simply leave the name fields empty.
+func renderNodeDTO(n core.Node, tags []core.NodeTag, imageNames map[string]string) core.NodeDTO {
 	dto := core.NodeDTO{
 		ID:                n.ID,
 		MAC:               n.MAC,
@@ -165,10 +210,6 @@ func (s *Server) nodeDTO(ctx context.Context, n core.Node, withHardware bool) (c
 		Tags:              []string{},
 		AutoTags:          []string{},
 		ManualTags:        []string{},
-	}
-	tags, err := s.st.ListNodeTags(ctx, n.ID)
-	if err != nil {
-		return dto, err
 	}
 	for _, t := range tags {
 		switch t.Source {
@@ -194,21 +235,16 @@ func (s *Server) nodeDTO(ctx context.Context, n core.Node, withHardware bool) (c
 	}
 
 	if n.PinnedImageID != "" {
-		if img, err := s.st.GetImageByID(ctx, n.PinnedImageID); err == nil {
-			dto.PinnedImageName = img.Name
+		if name, ok := imageNames[n.PinnedImageID]; ok {
+			dto.PinnedImageName = name
 		}
 	}
 	if n.LastBootedImageID != "" {
-		if img, err := s.st.GetImageByID(ctx, n.LastBootedImageID); err == nil {
-			dto.LastBootedImageName = img.Name
+		if name, ok := imageNames[n.LastBootedImageID]; ok {
+			dto.LastBootedImageName = name
 		}
 	}
-	if withHardware {
-		if report, err := s.st.LatestHardwareReport(ctx, n.ID); err == nil {
-			dto.Hardware = report
-		}
-	}
-	return dto, nil
+	return dto
 }
 
 // normalizeManualTags trims, lowercases, and #-prefixes operator tags,

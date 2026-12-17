@@ -10,7 +10,6 @@ import (
 	"os"
 	"path"
 	"path/filepath"
-	"runtime"
 	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -363,20 +362,6 @@ func (s *Server) serveArchMissing(w http.ResponseWriter, r *http.Request, mac, r
 	s.serveIPXEScript(w, pxe.RenderArchMissing(requestedArch, staged))
 }
 
-// hostArch returns the normalized node architecture string matching the
-// running binary ("x86_64" on amd64, "arm64" on arm64) — mirrors
-// builder.defaultHostArch.
-func hostArch() string {
-	switch runtime.GOARCH {
-	case "amd64":
-		return core.ArchX86_64
-	case "arm64":
-		return core.ArchARM64
-	default:
-		return runtime.GOARCH
-	}
-}
-
 // discoveryKernelArgs returns the Discovery OS kernel command line for an
 // arch. x86_64 keeps the serial console + earlyprintk=efi of the original
 // single-arch release; arm64 uses PL011 (ttyAMA0) — the console every
@@ -434,7 +419,7 @@ func (s *Server) resolveDiscovery(requestedArch, base string) (pxe.DiscoveryPara
 	// Legacy flat bundle on a host-arch match (pre-Track-B hosts, local
 	// docker builds, the E2E harness): the flat bundle on this host IS
 	// the host-arch bundle.
-	if arch == hostArch() && s.legacyDiscoveryReady() {
+	if arch == core.HostArch() && s.legacyDiscoveryReady() {
 		return pxe.DiscoveryParams{
 			BaseURL:    base,
 			KernelPath: "/assets/discovery/" + discoveryAssetKernel,
@@ -483,7 +468,7 @@ func (s *Server) availableDiscoveryArches() []string {
 		}
 	}
 	if s.legacyDiscoveryReady() {
-		if host, ok := core.NormalizeArch(hostArch()); ok {
+		if host, ok := core.NormalizeArch(core.HostArch()); ok {
 			add(host)
 		}
 	}

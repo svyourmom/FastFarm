@@ -612,3 +612,65 @@ func TestNodeTagsReplacePreservesOtherSource(t *testing.T) {
 		t.Errorf("after clearing auto tags = %+v, want only #lab1/manual", tags)
 	}
 }
+
+func TestListAllNodeTags(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+
+	// Empty store → empty slice (non-nil, like the per-node variant).
+	all, err := s.ListAllNodeTags(ctx)
+	if err != nil {
+		t.Fatalf("ListAllNodeTags: %v", err)
+	}
+	if len(all) != 0 {
+		t.Errorf("ListAllNodeTags on empty store = %+v, want empty", all)
+	}
+
+	n1 := mustUpsert(t, s, "aa:bb:cc:dd:ee:61")
+	n2 := mustUpsert(t, s, "aa:bb:cc:dd:ee:62")
+	mustUpsert(t, s, "aa:bb:cc:dd:ee:63") // tagless node: absent from the result
+	if err := s.SetManualTags(ctx, n1.ID, []string{"#ops", "#gpu"}); err != nil {
+		t.Fatalf("SetManualTags(n1): %v", err)
+	}
+	if err := s.ReplaceAutoTags(ctx, n1.ID, []string{"#nvidia"}); err != nil {
+		t.Fatalf("ReplaceAutoTags(n1): %v", err)
+	}
+	if err := s.SetManualTags(ctx, n2.ID, []string{"#lab2"}); err != nil {
+		t.Fatalf("SetManualTags(n2): %v", err)
+	}
+
+	all, err = s.ListAllNodeTags(ctx)
+	if err != nil {
+		t.Fatalf("ListAllNodeTags: %v", err)
+	}
+	if len(all) != 4 {
+		t.Fatalf("ListAllNodeTags = %d rows, want 4", len(all))
+	}
+
+	// Rows are ordered by node_id, then tag (matching per-node ordering).
+	for i := 1; i < len(all); i++ {
+		prev, cur := all[i-1], all[i]
+		if prev.NodeID > cur.NodeID ||
+			(prev.NodeID == cur.NodeID && prev.Tag > cur.Tag) {
+			t.Errorf("rows out of order at %d: %+v then %+v", i, prev, cur)
+		}
+	}
+
+	// Grouping by NodeID must reproduce the per-node ListNodeTags results.
+	byNode := make(map[string][]core.NodeTag)
+	for _, tag := range all {
+		byNode[tag.NodeID] = append(byNode[tag.NodeID], tag)
+	}
+	for _, n := range []*core.Node{n1, n2} {
+		want, err := s.ListNodeTags(ctx, n.ID)
+		if err != nil {
+			t.Fatalf("ListNodeTags(%s): %v", n.ID, err)
+		}
+		if !reflect.DeepEqual(byNode[n.ID], want) {
+			t.Errorf("grouped tags for %s = %+v, want %+v", n.ID, byNode[n.ID], want)
+		}
+	}
+	if len(byNode) != 2 {
+		t.Errorf("grouped node ids = %d, want 2 (tagless node absent)", len(byNode))
+	}
+}

@@ -37,7 +37,6 @@ type Config struct {
 	SourcesDir    string // <data>/sources
 	BootloaderDir string // <data>/bootloaders
 	GitWorkDir    string // <data>/gitsync
-	OCICacheDir   string // <data>/cache/oci
 	DefaultImgDir string // <data>/images/default
 }
 
@@ -76,7 +75,6 @@ func LoadConfig(getenv func(string) string) Config {
 	cfg.SourcesDir = filepath.Join(cfg.DataDir, "sources")
 	cfg.BootloaderDir = filepath.Join(cfg.DataDir, "bootloaders")
 	cfg.GitWorkDir = filepath.Join(cfg.DataDir, "gitsync")
-	cfg.OCICacheDir = filepath.Join(cfg.DataDir, "cache", "oci")
 	cfg.DefaultImgDir = filepath.Join(cfg.ImageDir, "default")
 	return cfg
 }
@@ -112,7 +110,6 @@ func (c Config) ensureDirs() error {
 		c.SourcesDir,
 		c.BootloaderDir,
 		c.GitWorkDir,
-		c.OCICacheDir,
 	} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			return err

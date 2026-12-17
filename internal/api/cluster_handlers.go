@@ -34,21 +34,38 @@ const maxKubeconfigBytes = 256 * 1024
 
 // --- management API (Web UI) ---------------------------------------------------
 
-// handleListClusters answers GET /api/v1/clusters.
+// handleListClusters answers GET /api/v1/clusters. Liveness, kubeconfig
+// presence, and image names are batch-fetched (four queries total) rather
+// than one round of lookups per cluster.
 func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
-	clusters, err := s.st.ListClusters(r.Context())
+	ctx := r.Context()
+	clusters, err := s.st.ListClusters(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	liveness, err := s.st.AllClusterLiveness(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	kubeconfigFlags, err := s.st.ClusterKubeconfigFlags(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	images, err := s.st.ListImages(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	imageNames := make(map[string]string, len(images))
+	for _, img := range images {
+		imageNames[img.ID] = img.Name
+	}
 	dtos := make([]core.ClusterDTO, 0, len(clusters))
 	for _, c := range clusters {
-		dto, err := s.clusterDTO(r.Context(), c)
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "%v", err)
-			return
-		}
-		dtos = append(dtos, dto)
+		dtos = append(dtos, renderClusterDTO(c, liveness[c.ID], imageNames[c.ImageID], kubeconfigFlags[c.ID]))
 	}
 	writeJSON(w, http.StatusOK, core.ClusterListResponse{Clusters: dtos})
 }
@@ -432,36 +449,47 @@ func (s *Server) handleUploadClusterKubeconfig(w http.ResponseWriter, r *http.Re
 
 // --- shared rendering ------------------------------------------------------------
 
-// clusterDTO renders a cluster row with its computed liveness (D6), image
-// name, token prefix (last 4 chars, D3 — the full token never reaches the
-// UI), and kubeconfig presence.
+// clusterDTO renders a single cluster row: it fetches the cluster's liveness,
+// image name, and kubeconfig presence from the store, then delegates to
+// renderClusterDTO. The list view uses the batched path in
+// handleListClusters instead.
 func (s *Server) clusterDTO(ctx context.Context, c core.Cluster) (core.ClusterDTO, error) {
+	live, err := s.st.ClusterLiveness(ctx, c.ID)
+	if err != nil {
+		return core.ClusterDTO{}, err
+	}
+	imageName := ""
+	if c.ImageID != "" {
+		if img, err := s.st.GetImageByID(ctx, c.ImageID); err == nil {
+			imageName = img.Name
+		}
+	}
+	hasKubeconfig, err := s.st.HasClusterKubeconfig(ctx, c.ID)
+	if err != nil {
+		return core.ClusterDTO{}, err
+	}
+	return renderClusterDTO(c, live, imageName, hasKubeconfig), nil
+}
+
+// renderClusterDTO renders a cluster row with its computed liveness (D6),
+// image name, token prefix (last 4 chars, D3 — the full token never reaches
+// the UI), and kubeconfig presence. It performs no store calls; the list
+// view supplies batch-fetched values, single-row views fetch per cluster.
+func renderClusterDTO(c core.Cluster, live core.ClusterLiveness, imageName string, hasKubeconfig bool) core.ClusterDTO {
 	dto := core.ClusterDTO{
-		ID:        c.ID,
-		Name:      c.Name,
-		ImageID:   c.ImageID,
-		CreatedAt: c.CreatedAt,
+		ID:            c.ID,
+		Name:          c.Name,
+		Status:        live.Status,
+		ImageID:       c.ImageID,
+		ImageName:     imageName,
+		NodeCount:     live.NodeCount,
+		CPOnline:      live.CPOnline,
+		WorkerReady:   live.WorkerReady,
+		HasKubeconfig: hasKubeconfig,
+		CreatedAt:     c.CreatedAt,
 	}
 	if len(c.Token) > 4 {
 		dto.TokenPrefix = c.Token[len(c.Token)-4:]
 	}
-	if c.ImageID != "" {
-		if img, err := s.st.GetImageByID(ctx, c.ImageID); err == nil {
-			dto.ImageName = img.Name
-		}
-	}
-	live, err := s.st.ClusterLiveness(ctx, c.ID)
-	if err != nil {
-		return dto, err
-	}
-	dto.Status = live.Status
-	dto.NodeCount = live.NodeCount
-	dto.CPOnline = live.CPOnline
-	dto.WorkerReady = live.WorkerReady
-	kubeconfig, err := s.st.GetClusterKubeconfig(ctx, c.ID)
-	if err != nil {
-		return dto, err
-	}
-	dto.HasKubeconfig = len(kubeconfig) > 0
-	return dto, nil
+	return dto
 }

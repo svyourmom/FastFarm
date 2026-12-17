@@ -2,8 +2,6 @@ package builder
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -253,7 +251,7 @@ func (b *Builder) publish(img core.Image, msg string) {
 		return
 	}
 	b.bus.Publish(core.Event{
-		ID:      eventID(),
+		ID:      core.NewEventID(),
 		Type:    core.EventBuild,
 		Time:    b.now(),
 		Image:   img.Name,
@@ -270,15 +268,6 @@ func describeSource(img core.Image) string {
 		return "containerfile " + img.ContainerfilePath
 	}
 	return "no source"
-}
-
-// eventID returns a unique opaque ID for published events.
-func eventID() string {
-	var raw [8]byte
-	if _, err := rand.Read(raw[:]); err != nil {
-		return fmt.Sprintf("evt-%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(raw[:])
 }
 
 // statusPtr / strPtr are pointer helpers for the frozen patch semantics

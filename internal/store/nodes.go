@@ -349,3 +349,25 @@ func (s *Store) ListNodeTags(ctx context.Context, nodeID string) ([]core.NodeTag
 	}
 	return tags, rows.Err()
 }
+
+// ListAllNodeTags returns every node_tags row (auto + manual) ordered by
+// node_id, tag. It backs the batched node list rendering: one query instead
+// of one per node; callers group rows by NodeTag.NodeID. Per-node ordering
+// matches ListNodeTags (by tag).
+func (s *Store) ListAllNodeTags(ctx context.Context) ([]core.NodeTag, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT node_id, tag, source FROM node_tags ORDER BY node_id, tag`)
+	if err != nil {
+		return nil, fmt.Errorf("store: list all node tags: %w", err)
+	}
+	defer rows.Close()
+	tags := make([]core.NodeTag, 0)
+	for rows.Next() {
+		var nodeID, tag, source string
+		if err := rows.Scan(&nodeID, &tag, &source); err != nil {
+			return nil, err
+		}
+		tags = append(tags, core.NodeTag{NodeID: nodeID, Tag: tag, Source: core.TagSource(source)})
+	}
+	return tags, rows.Err()
+}

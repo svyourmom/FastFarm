@@ -113,7 +113,7 @@ func (sw *OfflineSweeper) SweepOnce(ctx context.Context) (int, error) {
 			break
 		}
 		sw.bus.Publish(core.Event{
-			ID:      newEventID(),
+			ID:      core.NewEventID(),
 			Type:    core.EventOffline,
 			Time:    sw.now(),
 			NodeID:  n.ID,

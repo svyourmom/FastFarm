@@ -109,7 +109,6 @@ func TestLoadConfigDefaults(t *testing.T) {
 		{cfg.ImageDir, filepath.Join("/data", "images")},
 		{cfg.BootloaderDir, filepath.Join("/data", "bootloaders")},
 		{cfg.GitWorkDir, filepath.Join("/data", "gitsync")},
-		{cfg.OCICacheDir, filepath.Join("/data", "cache", "oci")},
 		{cfg.DefaultImgDir, filepath.Join("/data", "images", "default")},
 	} {
 		if tc.got != tc.want {
@@ -169,7 +168,7 @@ func TestEnsureDirs(t *testing.T) {
 	for _, dir := range []string{
 		filepath.Dir(cfg.DBPath),
 		cfg.DiscoveryDir, cfg.ImageDir, cfg.BootloaderDir,
-		cfg.GitWorkDir, cfg.OCICacheDir,
+		cfg.GitWorkDir,
 	} {
 		if fi, err := os.Stat(dir); err != nil || !fi.IsDir() {
 			t.Errorf("missing dir %s: %v", dir, err)

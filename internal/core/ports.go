@@ -90,6 +90,12 @@ type Store interface {
 	// and every worker is online; forming otherwise.
 	ClusterLiveness(ctx context.Context, clusterID string) (ClusterLiveness, error)
 
+	// AllClusterLiveness computes the liveness summary for every cluster in
+	// one pass (batching the list view; same D6 rules as ClusterLiveness).
+	// Every cluster appears in the map — clusters without members carry the
+	// zero-member summary (provisioning).
+	AllClusterLiveness(ctx context.Context) (map[string]ClusterLiveness, error)
+
 	// SaveClusterKubeconfig stores the kubeconfig blob uploaded by a
 	// control-plane node (D7), replacing any previous upload. Blobs larger
 	// than 256 KB are rejected. Returns sql.ErrNoRows when the cluster is
@@ -100,6 +106,17 @@ type Store interface {
 	// (nil, nil) when none has been uploaded yet. Returns sql.ErrNoRows
 	// when the cluster is unknown.
 	GetClusterKubeconfig(ctx context.Context, clusterID string) ([]byte, error)
+
+	// HasClusterKubeconfig reports whether the cluster has a non-empty
+	// kubeconfig blob without transferring the blob itself. Returns
+	// sql.ErrNoRows when the cluster is unknown (same contract as
+	// GetClusterKubeconfig).
+	HasClusterKubeconfig(ctx context.Context, clusterID string) (bool, error)
+
+	// ClusterKubeconfigFlags reports, for every cluster, whether it has a
+	// non-empty kubeconfig blob — one query for the whole list view. Every
+	// cluster appears in the map (false when unset or empty).
+	ClusterKubeconfigFlags(ctx context.Context) (map[string]bool, error)
 
 	// MarkK8sState records the k8s_node/k8s_ready fields reported by a
 	// cluster node's ready heartbeat (ReadyRequest). An empty k8sNode
@@ -124,6 +141,11 @@ type Store interface {
 
 	// ListNodeTags returns all tags (auto + manual) for the node.
 	ListNodeTags(ctx context.Context, nodeID string) ([]NodeTag, error)
+
+	// ListAllNodeTags returns every tag row (auto + manual), ordered by
+	// node_id then tag — one query for the whole node list; callers group
+	// rows by NodeTag.NodeID.
+	ListAllNodeTags(ctx context.Context) ([]NodeTag, error)
 
 	// --- Images ----------------------------------------------------------
 

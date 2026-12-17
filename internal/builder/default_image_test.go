@@ -594,7 +594,7 @@ func TestEnsureDefaultsFallbackBuildsHostArch(t *testing.T) {
 		WithBundlesDir(t.TempDir()), // configured but empty
 	)
 
-	hostArch := defaultHostArch()
+	hostArch := core.HostArch()
 	imgs, err := b.EnsureDefaults(context.Background())
 	if err != nil {
 		t.Fatalf("EnsureDefaults: %v", err)

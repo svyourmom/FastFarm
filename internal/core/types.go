@@ -12,7 +12,11 @@
 package core
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -237,6 +241,20 @@ func NormalizeArch(s string) (string, bool) {
 	return a, ok
 }
 
+// HostArch returns the normalized node architecture string matching the
+// running binary ("x86_64" on amd64, "arm64" on arm64). Unrecognized GOARCH
+// values pass through unchanged so diagnostics can still name them.
+func HostArch() string {
+	switch runtime.GOARCH {
+	case "amd64":
+		return ArchX86_64
+	case "arm64":
+		return ArchARM64
+	default:
+		return runtime.GOARCH
+	}
+}
+
 // Node is a managed bare-metal node (nodes table).
 type Node struct {
 	ID                string     `json:"id"`
@@ -379,8 +397,8 @@ type GitRepo struct {
 }
 
 // Event is one Live PXE Activity Feed entry. It is published on the internal
-// event bus and serialized directly to SSE clients (EventDTO in dto.go is an
-// alias of this type). JSON tags are part of the frozen wire contract.
+// event bus and serialized directly to SSE clients. JSON tags are part of
+// the frozen wire contract.
 type Event struct {
 	ID      string    `json:"id"` // opaque unique ID (for client-side dedup)
 	Type    EventType `json:"type"`
@@ -389,4 +407,15 @@ type Event struct {
 	MAC     string    `json:"mac,omitempty"`
 	Image   string    `json:"image,omitempty"` // image name when relevant
 	Message string    `json:"message"`         // human-readable detail line
+}
+
+// NewEventID returns a random opaque hex ID for an Event (crypto/rand; falls
+// back to a nanosecond timestamp only if the RNG is unavailable). IDs only
+// need to be unique for client-side dedup, so the fallback path is fine.
+func NewEventID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("evt-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
 }

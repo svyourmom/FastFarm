@@ -2,9 +2,7 @@ package gitsync
 
 import (
 	"context"
-	"crypto/rand"
 	"database/sql"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"log"
@@ -562,7 +560,7 @@ func (s *Service) publishSkippedForeign(imgs []core.Image) {
 		log.Printf("gitsync: skipping auto-build of %s (arch=%s Containerfile on %s host; use oci_ref for cross-arch or build on a matching host)",
 			img.Name, img.Arch, s.hostArch)
 		s.publish(core.Event{
-			ID:      newEventID(),
+			ID:      core.NewEventID(),
 			Type:    core.EventBuild,
 			Time:    s.now(),
 			Image:   img.Name,
@@ -575,7 +573,7 @@ func (s *Service) publishSkippedForeign(imgs []core.Image) {
 func (s *Service) publishQueued(repo core.GitRepo, sha string, imgs []core.Image) {
 	for _, img := range imgs {
 		s.publish(core.Event{
-			ID:      newEventID(),
+			ID:      core.NewEventID(),
 			Type:    core.EventBuild,
 			Time:    s.now(),
 			Image:   img.Name,
@@ -617,7 +615,7 @@ func (s *Service) buildFailed(img core.Image, cause error) {
 		return
 	}
 	s.publish(core.Event{
-		ID:      newEventID(),
+		ID:      core.NewEventID(),
 		Type:    core.EventError,
 		Time:    s.now(),
 		Image:   img.Name,
@@ -641,7 +639,7 @@ func (s *Service) recordFailure(ctx context.Context, repo core.GitRepo, cause er
 		return // the caller already gets the original error
 	}
 	s.publish(core.Event{
-		ID:      newEventID(),
+		ID:      core.NewEventID(),
 		Type:    core.EventError,
 		Time:    s.now(),
 		Message: fmt.Sprintf("git sync failed for repo %s: %s", repo.URL, msg),
@@ -665,7 +663,7 @@ func builderTrigger(b core.ImageBuilder, bus core.EventBus, now func() time.Time
 				return
 			}
 			bus.Publish(core.Event{
-				ID:      newEventID(),
+				ID:      core.NewEventID(),
 				Type:    core.EventBuild,
 				Time:    now(),
 				Image:   img.Name,
@@ -682,14 +680,4 @@ func shortSHA(sha string) string {
 		return sha[:12]
 	}
 	return sha
-}
-
-// newEventID returns a random hex event id (crypto/rand; falls back to a
-// nanosecond timestamp only if the RNG is unavailable).
-func newEventID() string {
-	var b [8]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return fmt.Sprintf("evt-%d", time.Now().UnixNano())
-	}
-	return hex.EncodeToString(b[:])
 }

@@ -337,7 +337,7 @@ type RecentError struct {
 }
 
 // PXEHealth is the full GET /api/v1/pxe/health payload (also powers the top
-// health bar). PXEHealthDTO is an alias of this type.
+// health bar).
 type PXEHealth struct {
 	Interface       string         `json:"interface"` // detected or FF_BIND_INTERFACE override
 	IPAddress       string         `json:"ip_address"`
@@ -362,15 +362,6 @@ type PXEHealth struct {
 	DiscoveryOSByArch     map[string]AssetReadiness `json:"discovery_os_by_arch,omitempty"`    // x86_64 / arm64 → readiness
 	DefaultImageByArch    map[string]AssetReadiness `json:"default_image_by_arch,omitempty"`   // x86_64 / arm64 → readiness
 }
-
-// PXEHealthDTO is the frozen contract name for the health payload.
-type PXEHealthDTO = PXEHealth
-
-// --- Events (SSE) ---------------------------------------------------------------------
-
-// EventDTO is the frozen contract name for SSE payloads; core.Event is
-// serialized directly (see types.go).
-type EventDTO = Event
 
 // --- Settings ---------------------------------------------------------------------------
 
