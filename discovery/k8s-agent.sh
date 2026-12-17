@@ -48,6 +48,8 @@
 #   FF_K8S_CP_WAIT_SEC     worker: max seconds to wait for cp_endpoint (default 600)
 #   FF_KUBECONFIG_FILE     kubeconfig path k3s server writes (default /etc/rancher/k3s/k3s.yaml)
 #   FF_K3S_BIN             k3s binary (default: k3s on PATH; the image installs /usr/local/bin/k3s)
+#   FF_NODE_NAME           k3s node name + hostname (default: ff-<last 6 MAC hex chars>)
+#   FF_K3S_LOG_DIR         directory for the k3s server/agent log files (default /var/log)
 
 set -u
 

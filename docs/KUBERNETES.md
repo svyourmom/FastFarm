@@ -1,6 +1,6 @@
 # FastFarm — Kubernetes Clustering Guide (k3s, Slice A)
 
-> **Status**: Slice A of [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) is implemented (branch `feat/kubernetes-clustering`): cluster persistence, the cluster API + node-facing config endpoints, the `k8s` netboot image recipe with the pinned k3s join agent, and the working **Clustering** page. The live-hardware verification gate (plan §4: 3-node formation, kubeconfig download, CP-late race, late assignment, heartbeat, rotation) is **open** until run on real hardware.
+> **Status**: Slice A of [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) is implemented and merged on `main`: cluster persistence, the cluster API + node-facing config endpoints, the `k8s` netboot image recipe with the pinned k3s join agent, and the working **Clustering** page. The live-hardware verification gate (plan §4: 3-node formation, kubeconfig download, CP-late race, late assignment, heartbeat, rotation) is **open** until run on real hardware.
 
 This guide covers the operator workflow: create a cluster → tag/pin nodes → boot them → `kubectl get nodes` → download the kubeconfig. Troubleshooting and airgap mirroring are in §6 and §7.
 

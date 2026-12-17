@@ -33,7 +33,6 @@ Every view shares a persistent two-part chrome: the **System Health & Preflight 
 |  ○ Inventory     |                                                                |
 |  ○ PXE           |                                                                |
 |  ○ Clustering    |                                                                |
-|      [WIP]       |                                                                |
 |  ○ Logs          |                                                                |
 |                  |                                                                |
 |  ──────────────  |                                                                |

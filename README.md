@@ -5,7 +5,7 @@
 > **🚀 Alpha / Early Testing — End-to-End Netboot & Custom Git Images Verified (`x86_64` UEFI)**
 > All MVP waves (0–3 + real-boot hardening, live Logs page, and end-to-end custom images) are merged on `main`, and CI publishes multi-arch container images to `ghcr.io/svyourmom/fastfarm:latest`. Verified live on `x86_64` UEFI infrastructure: PXE → Discovery OS → built-in `default` image → SSH key injection (`Online` + `ssh root@<ip>`), inline Web UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, full **Ubuntu 24.04 LTS + `systemd`**, and direct-framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).
 >
-> **Current scope & caveats**: PXE booting is currently **same-architecture only** (`x86_64` host boots `x86_64` nodes; `arm64` host boots `arm64` nodes — mixed-arch PXE is the next priority). Legacy BIOS (`undionly.kpxe`) and `arm64` bare-metal netboot are implemented and unit/E2E-tested, pending live-hardware verification. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for current milestone status and the post-MVP queue.
+> **Current scope & caveats**: PXE booting supports **mixed architectures** (`x86_64` + `arm64` target nodes from either host architecture, via CI-prebuilt dual-arch Discovery/default bundles) — merged on `main` with CI green. Legacy BIOS (`undionly.kpxe`) and `arm64` UEFI bare-metal netboot are implemented and unit/E2E-tested, pending live-hardware verification. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for current milestone status and the post-MVP queue.
 
 **FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single container image via Docker Compose (`network_mode: host`).
 
@@ -54,8 +54,7 @@ FastFarm follows a **Modular Monolith (Ports & Adapters)** architecture with an 
 
 ## Roadmap Highlights (Next Up & v2+)
 
-- **Mixed-Arch PXE (Priority 1 — Next Up)**: Boot both `x86_64` and `arm64` target nodes from either an `amd64` or `arm64` FastFarm host using multi-arch prebuilt Discovery/default bundles and architecture-aware iPXE chainloading.
-- **Kubernetes (K8s) Clustering**: Boot bare-metal nodes directly into a Day-1 ready K8s cluster for benchmarking and Helm installs, with turnkey **NVIDIA GPU Operator** and **AMD ROCm GPU Operator** options.
+- **Kubernetes (K8s) Clustering**: Slice A (k3s MVP — control-plane/worker roles, server-computed status, join tokens, kubeconfig download, and the working Clustering page) is merged on `main`; next up are the live-hardware verification gate and turnkey **NVIDIA GPU Operator** / **AMD ROCm GPU Operator** options.
 - **Dual-Network & Router Helpers**: Separate management and provisioning networks, optional built-in DHCP/ProxyDHCP, and guided/automated router DHCP Option `66`/`67` setup.
 - **Image Import & Export**: QCOW2/raw disk image ingest and portable `.tar.zst` bundles.
 - **Node `warning` Diagnostics Mode**: Flag any node in Node Inventory to force a dedicated diagnostics OS on next boot.

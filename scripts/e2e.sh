@@ -60,7 +60,7 @@ echo "==> build cmd/fastfarm binary"
 go build -o "$work_dir/fastfarm" ./cmd/fastfarm
 
 echo "==> go test -race -count=1 ./test/e2e/..."
-# -race is verified working on this toolchain (go1.27.x arm64). The suite is
+# -race is verified working on this toolchain (go1.23.x arm64). The suite is
 # deterministic: no sleeps beyond short poll deadlines, whole package ~2s.
 # shellcheck disable=SC2086 # short_flag is intentionally word-split when empty
 go test -race -count=1 $short_flag ./test/e2e/...

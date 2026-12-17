@@ -68,7 +68,7 @@ FastFarm/
 │   ├── core/                            # [W0 types/ports/dto] [W1A pure domain logic]
 │   │   ├── types.go                     # Node, HardwareReport, Image, GitRepo, Settings, Event
 │   │   ├── ports.go                     # Store, EventBus, ImageBuilder, PXEHealthProvider interfaces
-│   │   ├── dto.go                       # HTTP/SSE wire DTOs (CheckinRequest, NodeDTO, PXEHealthDTO, ...)
+│   │   ├── dto.go                       # HTTP/SSE wire DTOs (CheckinRequest, NodeDTO, ClusterDTO, ImageDTO, ...)
 │   │   ├── lifecycle.go                 # State transitions (discovering/booting/online/offline/disabled)
 │   │   ├── tagger.go                    # HardwareReport -> normalized lowercase #tags
 │   │   ├── selector.go                  # Deterministic scoring: (matched_tags * 10) + priority + tie-breakers
@@ -76,21 +76,24 @@ FastFarm/
 │   ├── store/                           # [W1B] SQLite (WAL) persistence
 │   │   ├── db.go                        # Open WAL, pragmas, embedded SQL migrations
 │   │   ├── migrations/001_init.sql      # nodes, node_reports, node_tags, images, image_tags, git_repos, settings
+│   │   ├── migrations/002_clusters.sql  # clusters table + node cluster_id/cluster_role/k8s columns
 │   │   ├── nodes.go                     # Node + report + tag repository methods
 │   │   ├── images.go                    # Image + image_tags repository methods
 │   │   ├── git_repos.go                 # Git repo repository methods
+│   │   ├── clusters.go                  # Cluster CRUD, membership (D4), liveness (D6), kubeconfig (D7)
 │   │   ├── settings.go                  # Key-value settings (e.g., default ssh_pubkey)
 │   │   └── *_test.go                    # Temp-dir SQLite tests
 │   ├── events/                          # [W1C] In-process pub/sub bus
 │   │   ├── bus.go                       # Thread-safe Subscribe/Publish + bounded ring buffer (last 200)
 │   │   └── bus_test.go
 │   ├── logring/                         # [Post-W3] Bounded in-memory server log ring
-│   │   ├── ring.go                      # io.Writer tee backing GET /api/v1/logs & /logs page
-│   │   └── ring_test.go
+│   │   ├── logring.go                   # io.Writer tee backing GET /api/v1/logs & /logs page
+│   │   └── logring_test.go
 │   ├── pxe/                             # [W1D] Network detect, TFTP, iPXE, health
 │   │   ├── netdetect.go                 # Auto-detect primary LAN NIC/IPv4 (skip lo/docker/tailscale)
 │   │   ├── tftp.go                      # Embedded UDP/69 TFTP server + port conflict reporting + counters
 │   │   ├── ipxe.go                      # Dynamic /boot/{mac}.ipxe script renderer (Discovery/Image/Exit)
+│   │   ├── autoexec.go                  # Arch-aware autoexec.ipxe renderer (mixed-arch chainload)
 │   │   ├── health.go                    # Aggregates TFTP/HTTP/NIC/asset readiness + Option 66/67 info
 │   │   └── *_test.go
 │   ├── builder/                         # [W2A] Image build & default starter OS pipeline
@@ -99,16 +102,18 @@ FastFarm/
 │   │   ├── atomic.go                    # Staging dir + atomic directory swap
 │   │   └── *_test.go                    # Unit tests with mock command runner
 │   ├── gitsync/                         # [W2B] Declarative Git image repo sync
-│   │   ├── parser.go                    # Parses image.yaml + validates Containerfile / oci_ref
-│   │   ├── syncer.go                    # Clone/pull polling loop + manual/webhook sync trigger
+│   │   ├── manifest.go                  # Parses + validates image.yaml (Containerfile / oci_ref)
+│   │   ├── discover.go                  # Finds image.yaml definition dirs in a synced repo
+│   │   ├── git.go                       # Shallow clone/pull plumbing
+│   │   ├── service.go                   # Clone/pull polling loop + manual sync trigger
 │   │   └── *_test.go
 │   └── api/                             # [W2C] HTTP router, handlers, SSE, static SPA
-│       ├── server.go                    # Route registration, middleware, embed.FS SPA fallback
+│       ├── server.go                    # Route registration, middleware, health/settings/SSE handlers, embed.FS SPA fallback
 │       ├── boot_handlers.go             # GET /boot/{mac}.ipxe, POST /api/v1/checkin, POST /nodes/{mac}/ready, GET /assets/*
 │       ├── node_handlers.go             # GET/PATCH/DELETE /api/v1/nodes/*
 │       ├── image_handlers.go            # CRUD /api/v1/images, POST build, GET logs, GET /selection/preview
 │       ├── git_handlers.go              # GET/POST /api/v1/git/repos, POST /api/v1/git/sync
-│       ├── pxe_handlers.go              # GET /api/v1/pxe/health, GET/PATCH /api/v1/settings, GET /api/v1/events (SSE)
+│       ├── cluster_handlers.go          # CRUD /api/v1/clusters, members, kubeconfig, node cluster-config
 │       ├── sweeper.go                   # Background 15s ticker marking nodes offline if heartbeat > 90s
 │       └── *_test.go                    # httptest API contract tests
 ├── discovery/                           # [W1E] Bundled Discovery OS & node ready agent
@@ -116,11 +121,16 @@ FastFarm/
 │   ├── init                             # PID 1 boot script (bring up DHCP, run scanner, POST checkin, reboot)
 │   ├── default.script                   # BusyBox udhcpc event script
 │   ├── scan.sh                          # Collects CPU, RAM, PCI/GPU, NICs, block devices, DMI -> JSON
+│   ├── k8s-agent.sh                     # k3s join agent baked into #k8s images (K8s Slice A)
 │   └── fastfarm-ready.sh                # Contract reference for boot-ready callback + heartbeat
 ├── packaging/                           # [W3A] Runtime container entrypoint & built-in default image
-│   ├── docker-entrypoint.sh             # Stages bootloaders + Discovery OS into /data on startup
+│   ├── entrypoint.sh                    # Stages bootloaders + Discovery OS into /data on startup
+│   ├── build-discovery.sh               # Builds one arch's Discovery OS bundle (mixed-arch Track C)
+│   ├── build-default.sh                 # Builds one arch's default starter image bundle
 │   ├── check-discovery-drift.sh         # CI guard keeping Dockerfile Stage 3 & Dockerfile.discovery in sync
+│   ├── bootloaders/                     # undionly.kpxe + per-arch ipxe.efi (+ SHA256SUMS provenance)
 │   └── default-image/                   # Built-in default starter image (Containerfile + fastfarm-ready.sh)
+├── scripts/e2e.sh                       # E2E gate runner (vet, build, race tests, banner contract)
 ├── test/e2e/                            # [W3B] End-to-end lifecycle & contract verification suite
 ├── docs/PLANS/                          # Plan-first feature slice specs (e.g. logs-page.md, mixed-arch-pxe.md)
 └── web/                                 # [W1F] Embedded Web UI (detailed in docs/UI_LAYOUT.md)
@@ -232,7 +242,7 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 
 ## 6. Post-MVP Execution Queue
 
-### Priority 1 (Next Up) — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host)
+### Priority 1 — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host) *(Merged — Live Gates Pending)*
 - Execution plan: [docs/PLANS/mixed-arch-pxe.md](./PLANS/mixed-arch-pxe.md) — ✅ **implemented & merged to `main`** (Tracks 0–D + review fixes `e16afdc`/`3fb2688`, CI green); user guide: [docs/MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md).
 - Decouples target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93 per-arch DHCP guidance.
 - **Remaining**: run the plan's §4 end-to-end live verification gates on real hardware/VMs (upgrade/migration, `x86_64` UEFI regression, Legacy BIOS, `arm64` UEFI cross-arch, unsupported-arch failure path, cache reuse/rollback).
@@ -247,4 +257,4 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 3. **Node `warning` Flag & Diagnostics Boot** — Force dedicated diagnostics OS on flagged hardware.
 4. **Cross-Image Key Broker & Optional Auth/RBAC** — One-time boot-token secret delivery + optional login/roles.
 5. **Image Import/Export & Log Export** — QCOW2/raw ingest, `.tar.zst` bundles, filtered log export/shipping.
-6. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons. Execution plan: [docs/PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) (Rev 1). **Slice A (k3s MVP) implemented** on `feat/kubernetes-clustering` — operator guide: [docs/KUBERNETES.md](./KUBERNETES.md); live-hardware verification gate (plan §4) still open.
+6. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons. Execution plan: [docs/PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) (Rev 1). **Slice A (k3s MVP) merged on `main`** — operator guide: [docs/KUBERNETES.md](./KUBERNETES.md); live-hardware verification gate (plan §4) still open.

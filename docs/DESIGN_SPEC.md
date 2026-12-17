@@ -29,7 +29,7 @@ It automates bare-metal node onboarding and stateless OS provisioning with a **z
 | Area | MVP (v1) | Future (v2+) |
 | :--- | :--- | :--- |
 | **Deployment & Networking** | Single container via `docker compose` (`network_mode: host`), single LAN assumed with router DHCP pointing to FastFarm | **Dual-network support** (management + isolated compute/PXE network) & optional built-in DHCP/ProxyDHCP |
-| **PXE / Boot** | Embedded TFTP (`UDP/69`, RFC 2347 OACK) + `autoexec.ipxe` chainload + HTTP iPXE server (`TCP/8080`) + live PXE activity feed; **same-arch host→node PXE** | **Mixed-arch PXE (`x86_64` + `arm64` from any host)** *(Priority 1 — next up)*, router DHCP/PXE setup helpers & auto-config integrations, Secure Boot / HTTPS boot |
+| **PXE / Boot** | Embedded TFTP (`UDP/69`, RFC 2347 OACK) + `autoexec.ipxe` chainload + HTTP iPXE server (`TCP/8080`) + live PXE activity feed; **mixed-arch PXE (`x86_64` + `arm64` from any host)** | Router DHCP/PXE setup helpers & auto-config integrations, Secure Boot / HTTPS boot |
 | **Discovery** | Bundled minimal Linux initramfs gathering core hardware basics | Pluggable custom metric probes & benchmarks |
 | **Images** | Auto-prepared default image + Web UI & Git-defined OCI (`Containerfile` / registry) → `squashfs` pipeline | Image import/export (QCOW2, offline `.tar.zst` bundles) & registry caching |
 | **Scheduling** | Web UI-managed tag-weighted image selection + manual node pinning | Policy rules, cluster pools, quota limits |
@@ -377,7 +377,6 @@ services:
 - `/data/discovery/` — Discovery OS `vmlinuz` and `initrd.img`
 - `/data/images/<image_id>/` — Built `vmlinuz`, `initrd.img`, and `rootfs.squashfs` (plus `.source-sha256` on `default`)
 - `/data/sources/<image_id>/` — Staged inline Web UI `Containerfile`s (persisted outside `/data/images/<id>/` so rebuilds survive atomic swaps)
-- `/data/cache/oci/` — Cached OCI layers for fast rebuilds
 - `/data/gitsync/` — Cloned Git image-definition repositories
 - `/data/keys/` — *(v2)* Encrypted key vault storage
 
@@ -445,4 +444,4 @@ See [WORK_PLAN.md](./WORK_PLAN.md) for the Contract-First Wave work-splitting pl
 1. **M1 — Boot Skeleton & PXE Health**: Docker Compose container with auto-detected LAN interface, embedded TFTP (`UDP/69`) + HTTP iPXE (`TCP/8080`), `/api/v1/pxe/health`, and SSE activity feed.
 2. **M2 — Discovery Loop**: Bundled Discovery OS boots, collects hardware basics, posts to `/api/v1/checkin`, registers node and `#tags` in SQLite.
 3. **M3 — Default Image, Boot-Ready Callback & OCI Pipeline**: Auto-prepared default image boots and calls `/api/v1/nodes/{mac}/ready` (turning nodes **Green/Online** with live IP + SSH); OCI images (`oci_ref` or Git `Containerfile` + `image.yaml`) build into netboot `squashfs` and win selection via tag scoring.
-4. **M4 — Web UI (No-Auth Default)**: Embedded Web UI conforming to [GETTING_STARTED.md](./GETTING_STARTED.md): Node Status Dashboard + Live PXE Feed, Image Management, Node Inventory, PXE Management, and Clustering (WIP).
+4. **M4 — Web UI (No-Auth Default)**: Embedded Web UI conforming to [GETTING_STARTED.md](./GETTING_STARTED.md): Node Status Dashboard + Live PXE Feed, Image Management, Node Inventory, PXE Management, and Clustering (k3s Slice A).
