@@ -35,15 +35,15 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-17 (GPU operators, Slice B Track B): server
-	// 40 → 44 — GET/PUT /api/v1/clusters/{id}/addons(+{addon_id}) for the
-	// GPU Operators card plus the node-facing manifests/status pair the CP
-	// k8s-agent drives (?mac=). Client stays at 29 until Track D wires the
-	// two management routes into client.ts (uiPendingClientWiring below).
-	// (Previous re-audit 2026-12-17, time management §9.8: client +2,
-	// server +3 — see git history of this file.)
-	if len(clientRoutes) != 29 {
-		t.Fatalf("parsed %d client request() routes, want 29 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-17 (GPU operators, Slice B Track D): client
+	// 29 → 31 — listClusterAddons (GET) + updateClusterAddon (PUT) wired for
+	// the GPU Operators card; the Track B allowance is gone, every server
+	// route is now either client-covered or documented node-facing. Server
+	// stays at 44 (Slice B Track B added the four /addons* routes).
+	// (Previous re-audit 2026-12-17, Slice B Track B: server 40 → 44 — see
+	// git history of this file.)
+	if len(clientRoutes) != 31 {
+		t.Fatalf("parsed %d client request() routes, want 31 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
@@ -93,19 +93,11 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 		"GET /assets/{}/{}":                        true,
 		"GET /{}":                                  true, // SPA fallback
 	}
-	// Slice B Track B added the add-on management routes; Track D wires them
-	// into client.ts (GPU Operators card) and removes this allowance — the
-	// uiPendingClientWiring precedent from clustering Slice A.
-	uiPendingClientWiring := map[string]bool{
-		"GET /api/v1/clusters/{}/addons":    true,
-		"PUT /api/v1/clusters/{}/addons/{}": true,
-	}
-	// Track D (clustering Slice A) wired the 9 cluster UI routes in client.ts;
-	// Slice B Track B re-introduced a two-route allowance above until Track D
-	// (GPU operators) wires the add-on management routes.
+	// Slice B Track D wired the add-on management routes into client.ts
+	// (listClusterAddons / updateClusterAddon); the Track B allowance is gone.
 	for _, r := range serverRoutes {
 		key := r.method + " " + normalizeServerPath(r.path)
-		if covered[key] || nodeFacing[key] || serverOnly[key] || uiPendingClientWiring[key] {
+		if covered[key] || nodeFacing[key] || serverOnly[key] {
 			continue
 		}
 		if prefixCovered(r.path) {
@@ -164,6 +156,8 @@ func parseClientRoutes(t *testing.T, path string) []tsRoute {
 			method = "PATCH"
 		case strings.Contains(line, "jsonPost"):
 			method = "POST"
+		case strings.Contains(line, "jsonPut"):
+			method = "PUT"
 		case strings.Contains(line, "'DELETE'"):
 			method = "DELETE"
 		}

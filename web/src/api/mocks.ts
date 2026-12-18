@@ -21,6 +21,8 @@
  */
 
 import type {
+  ClusterAddonDTO,
+  ClusterAddonID,
   ClusterDTO,
   ClusterListResponse,
   ClusterNodeDTO,
@@ -46,6 +48,7 @@ import type {
   SettingsDTO,
   TimeDTO,
   TimeSettingsDTO,
+  UpdateClusterAddonRequest,
   UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
@@ -450,6 +453,46 @@ const seedImages: ImageDTO[] = [
     updated_at: ago(6 * HOUR),
   },
   {
+    // GPU worker recipes (docs/PLANS/kubernetes-gpu-operators.md Track F):
+    // Ubuntu 24.04 + pinned k3s + prebuilt driver modules, assigned via the
+    // per-node image override while the control-plane stays on the light
+    // Alpine k8s image.
+    id: 'img-k8s-nvidia',
+    name: 'k8s-nvidia-x86_64',
+    arch: 'x86_64',
+    source: 'git',
+    git_commit: 'f3c9a1e2b47d58061c2e9a4d8b0f6e3c7a5d1b90',
+    oci_ref: 'ghcr.io/fastfarm/k8s-nvidia:ubuntu24.04-550-open',
+    build_status: 'ready',
+    tags: [
+      { tag: '#k8s', required: true },
+      { tag: '#nvidia', required: true },
+    ],
+    priority: 10,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(3 * HOUR),
+  },
+  {
+    id: 'img-k8s-rocm',
+    name: 'k8s-rocm-x86_64',
+    arch: 'x86_64',
+    source: 'git',
+    git_commit: '9e2d7c4a1b8f3065d2c7e9a4b1f0d6c3a8e5b2f1',
+    oci_ref: 'ghcr.io/fastfarm/k8s-rocm:ubuntu24.04',
+    build_status: 'ready',
+    tags: [
+      { tag: '#k8s', required: true },
+      { tag: '#amd', required: true },
+    ],
+    priority: 10,
+    is_default: false,
+    is_diagnostics: false,
+    enabled: true,
+    updated_at: ago(3 * HOUR),
+  },
+  {
     id: 'img-cpu-compute',
     name: 'cpu-compute',
     arch: 'x86_64',
@@ -573,6 +616,51 @@ const mockKubeconfigs = new Map<string, string>([
       '',
     ].join('\n'),
   ],
+]);
+
+// --- Cluster add-ons (GPU operators, docs/PLANS/kubernetes-gpu-operators.md) --
+
+/**
+ * Per-cluster add-on rows keyed by cluster id, mirroring the server: every
+ * catalog entry exists (defaults synthesized for add-ons without a row yet)
+ * and PUT is an optional patch. Seeded so the Clustering page shows a ready
+ * NVIDIA operator on alpha and disabled defaults on beta.
+ */
+const mockAddonRows = new Map<string, ClusterAddonDTO[]>();
+
+function defaultAddon(addonId: ClusterAddonID): ClusterAddonDTO {
+  const nvidia = addonId === 'nvidia-gpu-operator';
+  return {
+    addon_id: addonId,
+    enabled: false,
+    driver_mode: nvidia ? 'preinstalled' : 'in-tree',
+    status: 'disabled',
+    gpu_capacity: 0,
+    updated_at: ago(2 * DAY),
+  };
+}
+
+/** Synthesize the full catalog for a cluster, reusing stored rows when present. */
+function clusterAddons(id: string): ClusterAddonDTO[] {
+  let rows = mockAddonRows.get(id);
+  if (!rows) {
+    rows = [defaultAddon('nvidia-gpu-operator'), defaultAddon('amd-gpu-operator')];
+    mockAddonRows.set(id, rows);
+  }
+  return rows;
+}
+
+// Seed: alpha runs the NVIDIA operator against its #nvidia members (4 allocatable
+// GPUs reported by the CP agent); beta has nothing enabled yet.
+mockAddonRows.set('cluster-alpha', [
+  {
+    ...defaultAddon('nvidia-gpu-operator'),
+    enabled: true,
+    status: 'ready',
+    status_message: 'gpu-operator released',
+    gpu_capacity: 4,
+  },
+  defaultAddon('amd-gpu-operator'),
 ]);
 
 // Two seeded clusters exercise the computed statuses (D6): alpha is ready
@@ -936,6 +1024,15 @@ function refreshCluster(c: ClusterDTO) {
   c.cp_online = members.some((n) => n.cluster_role === 'control-plane' && n.status === 'online');
   c.worker_ready = workers.filter((n) => n.status === 'online').length;
   c.has_kubeconfig = mockKubeconfigs.has(c.id);
+  // GPU-tagged member counts (Slice B D4; server mirrors AllClusterGPUCounts):
+  // omitted when zero, matching the dto omitempty contract.
+  const nv = members.filter((n) => n.tags.includes('#nvidia')).length;
+  const amd = members.filter((n) => n.tags.includes('#amd')).length;
+  if (nv > 0) c.nvidia_nodes = nv;
+  else delete c.nvidia_nodes;
+  if (amd > 0) c.amd_nodes = amd;
+  else delete c.amd_nodes;
+  c.addons = clone(clusterAddons(c.id));
   if (c.node_count === 0 || !c.cp_online) c.status = 'provisioning';
   else if (workers.length === c.worker_ready) c.status = 'ready';
   else c.status = 'forming';
@@ -1335,6 +1432,7 @@ export const mockApi = {
     }
     state.clusters = state.clusters.filter((x) => x.id !== id);
     mockKubeconfigs.delete(id);
+    mockAddonRows.delete(id);
   },
 
   async listClusterNodes(id: string): Promise<ClusterNodesResponse> {
@@ -1366,9 +1464,15 @@ export const mockApi = {
     }
     node.cluster_id = id;
     node.cluster_role = req.role;
-    // Assignment pins the node to the cluster's image (store parity) unless
-    // the cluster has no image.
-    if (c.image_id) {
+    // Per-node image override (Slice B D5): an explicit image_id pins the
+    // member to it (e.g. the light Alpine k8s CP + a #nvidia GPU worker on
+    // k8s-nvidia-x86_64); otherwise assignment pins the cluster image
+    // (store parity) unless the cluster has no image.
+    const override = req.image_id !== undefined && req.image_id !== '' ? findImageOrThrow(req.image_id) : undefined;
+    if (override) {
+      node.pinned_image_id = override.id;
+      node.pinned_image_name = override.name;
+    } else if (c.image_id) {
       node.pinned_image_id = c.image_id;
       node.pinned_image_name = c.image_name;
     }
@@ -1396,6 +1500,36 @@ export const mockApi = {
     const yaml = mockKubeconfigs.get(id);
     if (!yaml) throw new Error('kubeconfig has not been uploaded yet');
     return new Blob([yaml], { type: 'text/yaml' });
+  },
+
+  // --- Cluster add-ons (GPU operators, Slice B) ------------------------------
+
+  async listClusterAddons(id: string): Promise<ClusterAddonDTO[]> {
+    await delay(60);
+    findClusterOrThrow(id);
+    return clone(clusterAddons(id));
+  },
+
+  async updateClusterAddon(id: string, addonId: ClusterAddonID, req: UpdateClusterAddonRequest): Promise<ClusterAddonDTO> {
+    await delay();
+    findClusterOrThrow(id);
+    const row = clusterAddons(id).find((a) => a.addon_id === addonId);
+    if (!row) throw new Error(`unknown add-on "${addonId}"`);
+    // Optional patch (store parity): nil fields stay unchanged; a real config
+    // change re-arms the agent-reported status back to pending.
+    const before = `${row.enabled}|${row.driver_mode}|${row.chart_version ?? ''}|${row.values_yaml ?? ''}`;
+    if (req.enabled !== undefined) row.enabled = req.enabled;
+    if (req.driver_mode !== undefined) row.driver_mode = req.driver_mode;
+    if (req.chart_version !== undefined) row.chart_version = req.chart_version === '' ? undefined : req.chart_version;
+    if (req.values_yaml !== undefined) row.values_yaml = req.values_yaml === '' ? undefined : req.values_yaml;
+    const after = `${row.enabled}|${row.driver_mode}|${row.chart_version ?? ''}|${row.values_yaml ?? ''}`;
+    if (before !== after) {
+      row.status = row.enabled ? 'pending' : 'disabled';
+      row.status_message = undefined;
+      if (!row.enabled) row.gpu_capacity = 0;
+      row.updated_at = nowISO();
+    }
+    return clone(row);
   },
 
   // --- PXE health -------------------------------------------------------------

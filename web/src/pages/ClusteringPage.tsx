@@ -1,34 +1,51 @@
 /**
- * Clustering (/clustering) — Kubernetes cluster bootstrapping, Slice A
- * (docs/PLANS/kubernetes-clustering.md; docs/UI_LAYOUT.md §4.5).
+ * Clustering (/clustering) — Kubernetes cluster bootstrapping, Slice A +
+ * GPU operators (docs/PLANS/kubernetes-clustering.md,
+ * docs/PLANS/kubernetes-gpu-operators.md; docs/UI_LAYOUT.md §4.5).
  *
  * The §4.5 flow, for real:
  *   ① create a cluster — name + image picker (the #k8s image);
- *   ② assign nodes — MAC entry + role select, or bulk-add every unassigned
- *      #k8s-tagged node (the first becomes control-plane when the cluster
- *      has none yet; the server enforces the single-CP rule, D4);
+ *   ② assign nodes — MAC entry + role select (+ optional per-node image
+ *      override, Slice B D5), or bulk-add every unassigned #k8s-tagged node
+ *      (the first becomes control-plane when the cluster has none yet; the
+ *      server enforces the single-CP rule, D4);
  *   ③ watch it form — computed status (D6: control-plane online, workers
  *      joined), Download kubeconfig once the control-plane uploads it (D7),
- *      and join-token rotation (D3).
+ *      and join-token rotation (D3);
+ *   ④ GPU operators (Slice B) — hardware-detection banner, NVIDIA CUDA /
+ *      AMD ROCm operator cards (enable toggle, status pill, driver mode,
+ *      Helm values override) driven by the CP agent's add-on telemetry.
  *
  * Cluster status is computed server-side (D6) — this page only renders it.
  * There are no cluster events in the Live Feed (core.EventType is frozen).
  */
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   assignClusterNode,
   createCluster,
   deleteCluster,
   downloadKubeconfig,
+  listClusterAddons,
   listClusterNodes,
   listClusters,
   listImages,
   listNodes,
   unassignClusterNode,
   updateCluster,
+  updateClusterAddon,
 } from '../api/client';
-import type { ClusterDTO, ClusterNodeDTO, ClusterRole, ClusterStatus } from '../api/types';
+import type {
+  AddonDriverMode,
+  AddonStatus,
+  ClusterAddonDTO,
+  ClusterAddonID,
+  ClusterDTO,
+  ClusterNodeDTO,
+  ClusterRole,
+  ClusterStatus,
+  UpdateClusterAddonRequest,
+} from '../api/types';
 import { CopyButton } from '../components/CopyButton';
 import { IconAlert, IconGit, IconPlus, IconRefresh, IconTrash } from '../components/Icons';
 import { toast } from '../components/Toast';
@@ -72,6 +89,205 @@ function RoleBadge({ role }: { role: ClusterRole }) {
     >
       {cp ? 'control-plane' : 'worker'}
     </span>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// GPU operator add-ons (Slice B, docs/PLANS/kubernetes-gpu-operators.md)
+// ---------------------------------------------------------------------------
+
+/** Add-on status tokens (core.AddonStatus; the CP agent reports, UI renders). */
+const ADDON_STATUS_COLORS: Record<AddonStatus, string> = {
+  disabled: '#64748B', // slate-500 — off
+  pending: '#D97706', // amber-600 — config changed, agent has not synced yet
+  installing: '#2563EB', // blue-600 — HelmChart released but not Available
+  ready: '#16A34A', // green-600 — operator Available + GPUs allocatable
+  degraded: '#DC2626', // red-600 — install/reconcile failure (message explains)
+};
+
+function AddonStatusPill({ status }: { status: AddonStatus }) {
+  return (
+    <span
+      className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
+      style={{
+        color: ADDON_STATUS_COLORS[status],
+        borderColor: `${ADDON_STATUS_COLORS[status]}55`,
+        background: `${ADDON_STATUS_COLORS[status]}14`,
+      }}
+    >
+      <span
+        className={`inline-block size-1.5 rounded-full ${status === 'installing' || status === 'pending' ? 'ff-pulse' : ''}`}
+        style={{ background: ADDON_STATUS_COLORS[status] }}
+      />
+      {status}
+    </span>
+  );
+}
+
+/** Driver-mode choices per vendor (Slice B D3; recommended first). */
+const DRIVER_MODES: Record<'nvidia' | 'amd', { value: AddonDriverMode; label: string }[]> = {
+  nvidia: [
+    { value: 'preinstalled', label: 'Pre-installed host driver (Recommended)' },
+    { value: 'operator', label: 'Operator-managed' },
+  ],
+  amd: [
+    { value: 'in-tree', label: 'In-tree amdgpu (Recommended)' },
+    { value: 'kmm', label: 'KMM out-of-tree' },
+  ],
+};
+
+function AddonCard({
+  clusterId,
+  addon,
+  vendor,
+  imageWarning,
+  onSaved,
+}: {
+  clusterId: string;
+  addon: ClusterAddonDTO;
+  vendor: 'nvidia' | 'amd';
+  /** non-empty when enabled while GPU-tagged members boot an image lacking the vendor tag */
+  imageWarning?: string;
+  onSaved: () => void;
+}) {
+  const isNv = vendor === 'nvidia';
+  const title = isNv ? 'NVIDIA GPU Operator (CUDA)' : 'AMD GPU Operator (ROCm)';
+  const resource = isNv ? 'nvidia.com/gpu' : 'amd.com/gpu';
+  const [busy, setBusy] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
+  const [valuesDraft, setValuesDraft] = useState(addon.values_yaml ?? '');
+
+  // Re-seed the values editor whenever the server state changes underneath.
+  useEffect(() => {
+    setValuesDraft(addon.values_yaml ?? '');
+  }, [addon.values_yaml, addon.updated_at]);
+
+  const patch = async (body: UpdateClusterAddonRequest, msg: string) => {
+    setBusy(true);
+    try {
+      await updateClusterAddon(clusterId, addon.addon_id, body);
+      toast(msg, 'success');
+      onSaved();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const valuesDirty = valuesDraft !== (addon.values_yaml ?? '');
+
+  return (
+    <div className="flex flex-col gap-3 rounded-lg border border-slate-800 bg-slate-950 p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="text-xs font-bold text-slate-100">{title}</div>
+        <AddonStatusPill status={addon.status} />
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2">
+        <button
+          type="button"
+          onClick={() =>
+            patch(
+              { enabled: !addon.enabled },
+              addon.enabled
+                ? `${title} disabled — manifests removed on the next CP sync`
+                : `${title} enabled — the control-plane installs it on its next sync`,
+            )
+          }
+          disabled={busy}
+          className={`rounded-lg px-3 py-1.5 text-xs font-semibold disabled:cursor-not-allowed ${
+            addon.enabled
+              ? 'bg-slate-800 text-slate-200 hover:bg-slate-700'
+              : 'bg-cyan-600 text-white hover:bg-cyan-500'
+          }`}
+        >
+          {addon.enabled ? 'Disable' : 'Enable'}
+        </button>
+        {addon.enabled && addon.gpu_capacity > 0 && (
+          <span className="rounded-full border border-green-500/40 bg-green-500/10 px-2 py-0.5 font-mono text-[11px] text-green-300">
+            {addon.gpu_capacity} × {resource}
+          </span>
+        )}
+      </div>
+
+      {addon.status_message && (
+        <p
+          className={`text-[11px] ${addon.status === 'degraded' ? 'text-red-300' : 'text-slate-400'}`}
+          title={addon.status_message}
+        >
+          {addon.status_message}
+        </p>
+      )}
+
+      <label className="flex flex-col gap-1 text-[11px] font-medium text-slate-400">
+        GPU driver mode
+        <select
+          value={addon.driver_mode}
+          disabled={busy}
+          onChange={(e) =>
+            patch({ driver_mode: e.target.value as AddonDriverMode }, `${title}: driver mode → ${e.target.value}`)
+          }
+          className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none disabled:cursor-not-allowed"
+        >
+          {DRIVER_MODES[vendor].map((m) => (
+            <option key={m.value} value={m.value}>
+              {m.label}
+            </option>
+          ))}
+        </select>
+      </label>
+
+      {imageWarning && (
+        <p className="inline-flex items-start gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+          <IconAlert />
+          <span>{imageWarning}</span>
+        </p>
+      )}
+
+      <div>
+        <button
+          type="button"
+          onClick={() => setShowAdvanced((v) => !v)}
+          className="text-[11px] font-semibold text-slate-400 hover:text-slate-200"
+          aria-expanded={showAdvanced}
+        >
+          {showAdvanced ? '▾' : '▸'} Advanced Helm values (values.yaml)
+        </button>
+        {showAdvanced && (
+          <div className="mt-2 flex flex-col gap-2">
+            <textarea
+              value={valuesDraft}
+              onChange={(e) => setValuesDraft(e.target.value)}
+              spellCheck={false}
+              rows={6}
+              placeholder={isNv ? '# e.g. time-slicing or MIG config\n# tool: repository' : '# e.g. operator.defaultRT\n# cert-manager overrides'}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 font-mono text-[11px] text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+            />
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                disabled={busy || !valuesDirty}
+                onClick={() => patch({ values_yaml: valuesDraft }, `${title}: Helm values saved`)}
+                className="rounded-lg bg-slate-800 px-3 py-1 text-[11px] font-semibold text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:text-slate-600"
+              >
+                Save values
+              </button>
+              {valuesDirty && (
+                <button
+                  type="button"
+                  onClick={() => setValuesDraft(addon.values_yaml ?? '')}
+                  className="text-[11px] text-slate-500 hover:text-slate-300"
+                >
+                  Revert
+                </button>
+              )}
+              <span className="text-[10px] text-slate-600">Merged over the curated defaults; ≤ 32 KB, validated YAML.</span>
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -191,11 +407,17 @@ function ClusterDetail({
 }) {
   const [mac, setMac] = useState('');
   const [role, setRole] = useState<ClusterRole>('worker');
+  // Per-node boot image override (Slice B D5): "" = the cluster default.
+  const [overrideImage, setOverrideImage] = useState('');
   const [busy, setBusy] = useState(false);
   const members = useQuery(() => listClusterNodes(cluster.id), [cluster.id], {
     pollMs: 10_000,
   });
   const nodes = useQuery(() => listNodes(), [], { pollMs: 15_000 });
+  const addons = useQuery(() => listClusterAddons(cluster.id), [cluster.id], {
+    pollMs: 15_000,
+  });
+  const images = useQuery(() => listImages(), [], { pollMs: 60_000 });
 
   const memberList = members.data?.nodes ?? [];
   const hasCp = memberList.some((m) => m.role === 'control-plane');
@@ -203,9 +425,41 @@ function ClusterDetail({
     ? memberList.filter((m) => m.role === 'worker').length
     : Math.max(cluster.node_count - (cluster.cp_online ? 1 : 0), 0);
 
-  const assign = async (m: string, r: ClusterRole) => {
+  // Ready + enabled #k8s images for the per-node override dropdown.
+  const k8sImages = (images.data?.images ?? [])
+    .filter((i) => i.build_status === 'ready' && i.enabled && i.tags.some((t) => t.tag === '#k8s'))
+    .sort((a, b) => a.name.localeCompare(b.name));
+
+  // The discovered node behind the typed MAC, when known — drives the
+  // GPU-image auto-highlight (D5) below.
+  const macNode = (nodes.data?.nodes ?? []).find(
+    (n) => n.mac.toLowerCase() === mac.trim().toLowerCase(),
+  );
+  const macGpuTag = macNode?.tags.includes('#nvidia')
+    ? '#nvidia'
+    : macNode?.tags.includes('#amd')
+      ? '#amd'
+      : undefined;
+
+  // Auto-highlight the matching #k8s + #nvidia / #amd recipe when a
+  // discovered GPU node's MAC is entered (the operator can still change it).
+  // Keyed on the MAC only: re-running on every poll must not fight a manual
+  // dropdown change.
+  useEffect(() => {
+    if (!macGpuTag) return;
+    const match = k8sImages.find(
+      (i) => i.tags.some((t) => t.tag === '#k8s') && i.tags.some((t) => t.tag === macGpuTag),
+    );
+    if (match) setOverrideImage(match.id);
+  }, [macNode?.mac]);
+
+  const assign = async (m: string, r: ClusterRole, imageId?: string) => {
     try {
-      const res = await assignClusterNode(cluster.id, { mac: m.trim(), role: r });
+      const res = await assignClusterNode(cluster.id, {
+        mac: m.trim(),
+        role: r,
+        ...(imageId ? { image_id: imageId } : {}),
+      });
       toast(`Assigned ${m.trim()} as ${r}`, 'success');
       // K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2): significant
       // drift on a member warns the operator before k3s bootstraps —
@@ -225,8 +479,11 @@ function ClusterDetail({
     e.preventDefault();
     if (!mac.trim() || busy) return;
     setBusy(true);
-    const ok = await assign(mac, hasCp && role === 'control-plane' ? 'worker' : role);
-    if (ok) setMac('');
+    const ok = await assign(mac, hasCp && role === 'control-plane' ? 'worker' : role, overrideImage || undefined);
+    if (ok) {
+      setMac('');
+      setOverrideImage('');
+    }
     setBusy(false);
   };
 
@@ -307,8 +564,77 @@ function ClusterDetail({
     }
   };
 
+  // --- GPU operator wiring (Slice B) ----------------------------------------
+  const addonList = addons.data ?? [];
+  const nvAddon = addonList.find((a) => a.addon_id === 'nvidia-gpu-operator');
+  const amdAddon = addonList.find((a) => a.addon_id === 'amd-gpu-operator');
+
+  const enableAddon = async (addonId: ClusterAddonID, title: string) => {
+    try {
+      await updateClusterAddon(cluster.id, addonId, { enabled: true });
+      toast(`${title} enabled — the control-plane installs it on its next sync`, 'success');
+      addons.refresh();
+      onChanged();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), 'error');
+    }
+  };
+
+  // Inline warning (D5): an enabled operator whose GPU-tagged members boot an
+  // image without the matching tag (e.g. the plain Alpine k8s image).
+  const imagesById = new Map((images.data?.images ?? []).map((i) => [i.id, i]));
+  const memberImageWarning = (tag: '#nvidia' | '#amd', recipe: string): string | undefined => {
+    const offenders = memberList.filter((m) => {
+      if (!m.node?.tags.includes(tag)) return false;
+      const img = imagesById.get(m.node.pinned_image_id ?? cluster.image_id ?? '');
+      return img !== undefined && !img.tags.some((t) => t.tag === tag);
+    });
+    if (offenders.length === 0) return undefined;
+    return `${offenders.length} ${tag}-tagged member${offenders.length === 1 ? '' : 's'} boot an image without the ${tag} tag — switch them to ${recipe} (per-node image override above) or the operator will find no GPUs.`;
+  };
+
+  const onAddonSaved = () => {
+    addons.refresh();
+    onChanged();
+  };
+
   return (
     <div className="rounded-xl border border-slate-800 bg-slate-900/50 p-4">
+      {/* Hardware detection banner (Slice B D4): GPU-tagged members present
+          while the matching operator is still off — one click to enable. */}
+      {(cluster.nvidia_nodes ?? 0) > 0 && nvAddon && !nvAddon.enabled && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">
+          <IconAlert />
+          <span>
+            {cluster.nvidia_nodes} member{cluster.nvidia_nodes === 1 ? '' : 's'} tagged{' '}
+            <code className="font-mono">#nvidia</code> — the NVIDIA GPU Operator is disabled.
+          </span>
+          <button
+            type="button"
+            onClick={() => enableAddon('nvidia-gpu-operator', 'NVIDIA GPU Operator')}
+            className="ml-auto rounded-lg bg-cyan-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-cyan-500"
+          >
+            Enable
+          </button>
+        </div>
+      )}
+      {(cluster.amd_nodes ?? 0) > 0 && amdAddon && !amdAddon.enabled && (
+        <div className="mb-3 flex flex-wrap items-center gap-2 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-xs text-cyan-200">
+          <IconAlert />
+          <span>
+            {cluster.amd_nodes} member{cluster.amd_nodes === 1 ? '' : 's'} tagged{' '}
+            <code className="font-mono">#amd</code> — the AMD GPU Operator is disabled.
+          </span>
+          <button
+            type="button"
+            onClick={() => enableAddon('amd-gpu-operator', 'AMD GPU Operator')}
+            className="ml-auto rounded-lg bg-cyan-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-cyan-500"
+          >
+            Enable
+          </button>
+        </div>
+      )}
+
       {/* Status cards (D6 — computed server-side, rendered here) */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
@@ -395,6 +721,24 @@ function ClusterDetail({
             </option>
           </select>
         </label>
+        <label className="flex min-w-44 flex-1 flex-col gap-1 text-[11px] font-medium text-slate-400">
+          Image override
+          <select
+            value={overrideImage}
+            onChange={(e) => setOverrideImage(e.target.value)}
+            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+            title="Boot this member with a different #k8s image than the cluster default (Slice B D5)"
+          >
+            <option value="">Cluster default ({cluster.image_name ?? '—'})</option>
+            {k8sImages.map((i) => (
+              <option key={i.id} value={i.id}>
+                {i.name}
+                {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
+                {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
+              </option>
+            ))}
+          </select>
+        </label>
         <button
           type="submit"
           disabled={!mac.trim() || busy}
@@ -421,6 +765,7 @@ function ClusterDetail({
               <th className="py-2 pr-3 font-medium">MAC</th>
               <th className="py-2 pr-3 font-medium">Role</th>
               <th className="py-2 pr-3 font-medium">Node</th>
+              <th className="py-2 pr-3 font-medium">Image</th>
               <th className="py-2 pr-3 font-medium">k3s node</th>
               <th className="py-2 font-medium" aria-label="Actions" />
             </tr>
@@ -451,6 +796,9 @@ function ClusterDetail({
                     <span className="text-slate-600">—</span>
                   )}
                 </td>
+                <td className="py-2 pr-3 font-mono text-slate-400">
+                  {m.node?.pinned_image_name ?? cluster.image_name ?? '—'}
+                </td>
                 <td className="py-2 pr-3 font-mono text-slate-400">{m.node?.k8s_node ?? '—'}</td>
                 <td className="py-2 text-right">
                   <button
@@ -466,13 +814,48 @@ function ClusterDetail({
             ))}
             {(members.data?.nodes ?? []).length === 0 && (
               <tr>
-                <td colSpan={5} className="py-4 text-center text-slate-500">
+                <td colSpan={6} className="py-4 text-center text-slate-500">
                   No members yet — assign nodes above, then PXE-boot them into the cluster image.
                 </td>
               </tr>
             )}
           </tbody>
         </table>
+      </div>
+
+      {/* GPU operators (Slice B): curated NVIDIA CUDA / AMD ROCm add-ons.
+          The CP agent reconciles the rendered manifests and reports states;
+          this section renders them and patches the config back. */}
+      <div className="mt-4">
+        <h2 className="text-xs font-bold tracking-wide text-slate-300 uppercase">GPU operators</h2>
+        {addons.error && (
+          <p className="mt-2 text-[11px] text-red-300">Failed to load add-ons: {addons.error}</p>
+        )}
+        <div className="mt-2 grid gap-3 sm:grid-cols-2">
+          {nvAddon && (
+            <AddonCard
+              clusterId={cluster.id}
+              addon={nvAddon}
+              vendor="nvidia"
+              imageWarning={nvAddon.enabled ? memberImageWarning('#nvidia', 'k8s-nvidia-x86_64') : undefined}
+              onSaved={onAddonSaved}
+            />
+          )}
+          {amdAddon && (
+            <AddonCard
+              clusterId={cluster.id}
+              addon={amdAddon}
+              vendor="amd"
+              imageWarning={amdAddon.enabled ? memberImageWarning('#amd', 'k8s-rocm-x86_64') : undefined}
+              onSaved={onAddonSaved}
+            />
+          )}
+          {!addons.data && !addons.error && (
+            <div className="rounded-lg border border-dashed border-slate-800 p-4 text-center text-[11px] text-slate-500 sm:col-span-2">
+              Loading add-on state…
+            </div>
+          )}
+        </div>
       </div>
     </div>
   );
@@ -537,6 +920,18 @@ export function ClusteringPage() {
                 </span>
                 <span>{c.worker_ready} workers ready</span>
                 {c.has_kubeconfig && <span className="text-cyan-400">kubeconfig ✓</span>}
+                {(() => {
+                  // Compact GPU badge (Slice B D4): allocatable GPUs summed
+                  // over the cluster's add-ons, shown once anything is live.
+                  const gpuTotal = (c.addons ?? []).reduce((s, a) => s + (a.gpu_capacity ?? 0), 0);
+                  const anyEnabled = (c.addons ?? []).some((a) => a.enabled);
+                  if (gpuTotal === 0 && !anyEnabled) return null;
+                  return (
+                    <span className="rounded-full border border-green-500/40 bg-green-500/10 px-1.5 py-0.5 font-mono text-[10px] text-green-300">
+                      {gpuTotal > 0 ? `${gpuTotal} × GPU` : 'GPU ops on'}
+                    </span>
+                  );
+                })()}
               </div>
             </button>
           );

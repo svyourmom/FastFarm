@@ -10,6 +10,8 @@
 
 import { mockApi } from './mocks';
 import type {
+  ClusterAddonDTO,
+  ClusterAddonID,
   ClusterDTO,
   ClusterListResponse,
   ClusterNodeDTO,
@@ -32,6 +34,7 @@ import type {
   SettingsDTO,
   TimeDTO,
   TimeSettingsDTO,
+  UpdateClusterAddonRequest,
   UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
@@ -84,6 +87,10 @@ const jsonPost = (body?: unknown): RequestInit => ({
 });
 const jsonPatch = (body: unknown): RequestInit => ({
   method: 'PATCH',
+  body: JSON.stringify(body),
+});
+const jsonPut = (body: unknown): RequestInit => ({
+  method: 'PUT',
   body: JSON.stringify(body),
 });
 
@@ -218,6 +225,34 @@ export async function unassignClusterNode(id: string, mac: string): Promise<void
 export async function downloadKubeconfig(id: string): Promise<Blob> {
   if (USE_MOCKS) return mockApi.downloadKubeconfig(id);
   return request<Blob>(`/clusters/${encodeURIComponent(id)}/kubeconfig`, undefined, true);
+}
+
+// --- Cluster add-ons (GPU operators, docs/PLANS/kubernetes-gpu-operators.md) ----
+
+/**
+ * GET /api/v1/clusters/{id}/addons — every catalog entry in canonical order
+ * with defaults synthesized for add-ons without a config row yet. The reply
+ * is a bare ClusterAddonDTO[] (no list envelope — frozen Slice B contract).
+ */
+export async function listClusterAddons(id: string): Promise<ClusterAddonDTO[]> {
+  return USE_MOCKS
+    ? mockApi.listClusterAddons(id)
+    : request<ClusterAddonDTO[]>(`/clusters/${encodeURIComponent(id)}/addons`);
+}
+
+/**
+ * PUT /api/v1/clusters/{id}/addons/{addonId} — optional patch (enabled,
+ * driver_mode, chart_version, values_yaml); nil fields stay unchanged and a
+ * real config change re-arms the agent-reported status (D1/D6).
+ */
+export async function updateClusterAddon(
+  id: string,
+  addonId: ClusterAddonID,
+  req: UpdateClusterAddonRequest,
+): Promise<ClusterAddonDTO> {
+  return USE_MOCKS
+    ? mockApi.updateClusterAddon(id, addonId, req)
+    : request<ClusterAddonDTO>(`/clusters/${encodeURIComponent(id)}/addons/${encodeURIComponent(addonId)}`, jsonPut(req));
 }
 
 // --- PXE health + settings ------------------------------------------------------
