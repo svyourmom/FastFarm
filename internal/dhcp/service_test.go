@@ -484,7 +484,7 @@ func TestServiceWritesConf(t *testing.T) {
 		"dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,10.77.0.1\n",
 		"dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,10.77.0.1\n",
 		"dhcp-boot=undionly.kpxe,,10.77.0.1\n",
-		"lease-file=" + filepath.Join(svc.confDir(), LeaseFileName) + "\n",
+		"dhcp-leasefile=" + filepath.Join(svc.confDir(), LeaseFileName) + "\n",
 	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("conf missing %q:\n%s", want, conf)

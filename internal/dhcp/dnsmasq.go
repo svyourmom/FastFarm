@@ -78,7 +78,7 @@ func RenderConf(res *Resolved, leaseTime time.Duration, leaseFile string) string
 	b.WriteString("\n")
 
 	// Persistent leases (docs/DHCP_GATEWAY.md §4: /data/dhcp/dnsmasq.leases).
-	fmt.Fprintf(&b, "lease-file=%s\n", leaseFile)
+	fmt.Fprintf(&b, "dhcp-leasefile=%s\n", leaseFile)
 	b.WriteString("\n")
 
 	// RFC 4578 Option 93 mixed-arch PXE (docs/MIXED_ARCH_PXE.md §3). The

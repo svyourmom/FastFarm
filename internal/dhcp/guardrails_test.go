@@ -154,6 +154,15 @@ func TestResolveUpstreamNoDefaultRoute(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cannot resolve upstream interface") {
 		t.Fatalf("err = %v, want the cannot-resolve-upstream error", err)
 	}
+	// Airgapped mode (NAT=false): no default route is allowed.
+	cfg.NAT = false
+	res, err := Resolve(context.Background(), cfg, insp, &fakeProber{})
+	if err != nil {
+		t.Fatalf("airgap NAT=false with no default route should succeed: %v", err)
+	}
+	if res.UpstreamIface != "" {
+		t.Fatalf("UpstreamIface = %q, want empty", res.UpstreamIface)
+	}
 }
 
 func TestResolveUpstreamSameIfaceWithNAT(t *testing.T) {

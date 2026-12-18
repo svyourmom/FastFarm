@@ -10,8 +10,6 @@ package dhcp
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/binary"
 	"fmt"
 	"net"
 	"syscall"
@@ -94,99 +92,13 @@ func bindToDevice(conn *net.UDPConn, iface string) error {
 			uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), 0)
 		if sysErr != 0 {
 			errno = fmt.Errorf("SO_BINDTODEVICE %s: %w (need CAP_NET_RAW)", iface, sysErr)
+			return
+		}
+		if err := syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1); err != nil {
+			errno = fmt.Errorf("SO_BROADCAST: %w", err)
 		}
 	}); err != nil {
 		return err
 	}
 	return errno
-}
-
-// buildDHCPDiscover renders a minimal RFC 2131 BOOTP/DHCP DISCOVER:
-// op=1, htype=1, hlen=6, random xid, random locally-administered chaddr,
-// option 53=1 and the magic cookie + end marker.
-func buildDHCPDiscover() []byte {
-	pkt := make([]byte, 240) // BOOTP header; options follow the cookie
-	pkt[0] = 1               // BOOTREQUEST
-	pkt[1] = 1               // htype: ethernet
-	pkt[2] = 6               // hlen
-	var xid [4]byte
-	_, _ = rand.Read(xid[:])
-	copy(pkt[4:8], xid[:])
-	// chaddr: random MAC with the locally-administered bit set so the probe
-	// never impersonates a real vendor MAC.
-	var mac [6]byte
-	_, _ = rand.Read(mac[:])
-	mac[0] = (mac[0] | 0x02) & 0xfe
-	copy(pkt[28:34], mac[:])
-
-	off := 240
-	binary.BigEndian.PutUint32(pkt[off:off+4], 0x63825363) // magic cookie
-	off += 4
-	pkt[off] = 53 // option: DHCP Message Type
-	pkt[off+1] = 1
-	pkt[off+2] = 1 // DISCOVER
-	off += 3
-	pkt[off] = 255 // end
-	return pkt[:off+1]
-}
-
-// parseDHCPOffer reports whether buf is a DHCPOFFER (op=2, option 53 = 2)
-// and extracts the answering server's IP (option 54, falling back to the
-// BOOTP siaddr) plus the chaddr MAC echo when present.
-func parseDHCPOffer(buf []byte) (*ConflictServer, bool) {
-	if len(buf) < 244 || buf[0] != 2 { // not a BOOTREPLY (or truncated)
-		return nil, false
-	}
-	if binary.BigEndian.Uint32(buf[236:240]) != 0x63825363 {
-		return nil, false
-	}
-	// siaddr (BOOTP header bytes 20–23) is the fallback server address.
-	srvIP := net.IP(make([]byte, 4))
-	copy(srvIP, buf[20:24])
-
-	// Walk the options looking for the message type and server identifier.
-	msgType := 0
-	for off := 244; off < len(buf); {
-		opt := buf[off]
-		switch {
-		case opt == 255: // end
-			off = len(buf)
-			continue
-		case opt == 0: // pad
-			off++
-			continue
-		case off+2 > len(buf):
-			return nil, false
-		}
-		l := int(buf[off+1])
-		if off+2+l > len(buf) {
-			return nil, false
-		}
-		switch opt {
-		case 53: // DHCP Message Type
-			if l >= 1 {
-				msgType = int(buf[off+2])
-			}
-		case 54: // Server Identifier
-			if l >= 4 {
-				srvIP = net.IP(append([]byte(nil), buf[off+2:off+6]...))
-			}
-		}
-		off += 2 + l
-	}
-	if msgType != 2 { // only DHCPOFFER counts as a conflict
-		return nil, false
-	}
-
-	// Echo the chaddr (header bytes 28–33) as the conflicting client's MAC
-	// when non-zero — pure diagnostics for the startup log.
-	var mac string
-	for i := 28; i < 34; i++ {
-		if buf[i] != 0 {
-			mac = fmt.Sprintf("%02x:%02x:%02x:%02x:%02x:%02x",
-				buf[28], buf[29], buf[30], buf[31], buf[32], buf[33])
-			break
-		}
-	}
-	return &ConflictServer{IP: srvIP.String(), MAC: mac}, true
 }

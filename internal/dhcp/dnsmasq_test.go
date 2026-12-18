@@ -50,7 +50,7 @@ dhcp-range=10.77.0.50,10.77.0.250,255.255.255.0,12h
 dhcp-option=option:router,10.77.0.1
 dhcp-option=option:dns-server,10.77.0.1
 
-lease-file=/data/dhcp/dnsmasq.leases
+dhcp-leasefile=/data/dhcp/dnsmasq.leases
 
 dhcp-match=set:efi-x86-64,option:client-arch,7
 dhcp-match=set:efi-x86-64,option:client-arch,9

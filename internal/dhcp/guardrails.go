@@ -155,18 +155,24 @@ func Resolve(ctx context.Context, cfg Config, insp Inspector, prober ConflictPro
 		return nil, fmt.Errorf("refusing to run DHCP on default-route interface %s", cfg.Interface)
 	}
 
-	// 3. Upstream resolution.
+	// 3. Upstream resolution (optional when NAT is off on a truly airgapped
+	// host with no default route).
 	upstreamIface, err := resolveUpstream(ctx, cfg, insp, defRoute)
 	if err != nil {
 		return nil, err
 	}
-	var upstreamIP net.IP
-	upNets, err := insp.IPv4Nets(ctx, upstreamIface)
-	if err != nil {
-		return nil, fmt.Errorf("dhcp: reading addresses on %s: %w", upstreamIface, err)
-	}
-	if len(upNets) > 0 {
-		upstreamIP = upNets[0].IP
+	var (
+		upstreamIP net.IP
+		upNets     []*net.IPNet
+	)
+	if upstreamIface != "" {
+		upNets, err = insp.IPv4Nets(ctx, upstreamIface)
+		if err != nil {
+			return nil, fmt.Errorf("dhcp: reading addresses on %s: %w", upstreamIface, err)
+		}
+		if len(upNets) > 0 {
+			upstreamIP = upNets[0].IP
+		}
 	}
 
 	// 4. Cluster IP resolution.
@@ -218,6 +224,9 @@ func resolveUpstream(ctx context.Context, cfg Config, insp Inspector, defRoute s
 		iface = defRoute
 	}
 	if iface == "" {
+		if !cfg.NAT {
+			return "", nil // airgapped lab with no default route and NAT off
+		}
 		return "", errors.New("dhcp: cannot resolve upstream interface: host has no default route (set FF_DHCP_UPSTREAM)")
 	}
 	if cfg.NAT && iface == cfg.Interface {
