@@ -473,13 +473,21 @@ func k8sAgentTestEnv(serverURL, mac string) []string {
 // /ready POSTs and kubeconfig uploads are answered with fixed codes and
 // recorded separately, so they never pollute the scripted index.
 type clusterTestServer struct {
-	mu         sync.Mutex
-	statuses   []int
-	bodies     []string
-	configGets int
-	readyPosts int
-	uploads    []recordedPost
-	srv        *httptest.Server
+	mu           sync.Mutex
+	statuses     []int
+	bodies       []string
+	configGets   int
+	readyPosts   int
+	uploads      []recordedPost
+	manifestGets int
+	// manifest scripting (Slice B Track C): per-fetch statuses/bodies/ETags,
+	// last value repeats; If-None-Match headers are recorded per fetch.
+	manifestStatuses []int
+	manifestBodies   []string
+	manifestETags    []string
+	inmSeen          []string
+	statusPosts      []recordedPost
+	srv              *httptest.Server
 }
 
 func newClusterTestServer(t *testing.T, statuses []int, bodies ...string) *clusterTestServer {
@@ -510,6 +518,37 @@ func newClusterTestServer(t *testing.T, statuses []int, bodies ...string) *clust
 			cs.readyPosts++
 			cs.mu.Unlock()
 			w.WriteHeader(http.StatusOK)
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/addons/manifests"):
+			cs.mu.Lock()
+			n := cs.manifestGets
+			cs.manifestGets++
+			cs.inmSeen = append(cs.inmSeen, r.Header.Get("If-None-Match"))
+			code := http.StatusNoContent // default: nothing enabled
+			if n < len(cs.manifestStatuses) {
+				code = cs.manifestStatuses[n]
+			}
+			resp := ""
+			if n < len(cs.manifestBodies) {
+				resp = cs.manifestBodies[n]
+			}
+			etag := ""
+			if n < len(cs.manifestETags) {
+				etag = cs.manifestETags[n]
+			}
+			cs.mu.Unlock()
+			if etag != "" {
+				w.Header().Set("ETag", etag)
+			}
+			w.WriteHeader(code)
+			if resp != "" {
+				_, _ = w.Write([]byte(resp))
+			}
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/addons/status"):
+			body, _ := io.ReadAll(r.Body)
+			cs.mu.Lock()
+			cs.statusPosts = append(cs.statusPosts, recordedPost{Path: r.URL.Path, Body: body})
+			cs.mu.Unlock()
+			w.WriteHeader(http.StatusNoContent)
 		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/kubeconfig"):
 			body, _ := io.ReadAll(r.Body)
 			cs.mu.Lock()
@@ -540,6 +579,35 @@ func (cs *clusterTestServer) kubeconfigUploads() []recordedPost {
 	cs.mu.Lock()
 	defer cs.mu.Unlock()
 	return append([]recordedPost(nil), cs.uploads...)
+}
+
+// scriptManifests scripts the GET */addons/manifests replies (Slice B Track
+// C): per-fetch statuses, bodies, and raw ETag header values. Unscripted
+// fetches answer 204 (nothing enabled).
+func (cs *clusterTestServer) scriptManifests(statuses []int, bodies, etags []string) {
+	cs.mu.Lock()
+	cs.manifestStatuses = statuses
+	cs.manifestBodies = bodies
+	cs.manifestETags = etags
+	cs.mu.Unlock()
+}
+
+func (cs *clusterTestServer) manifestFetchCount() int {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return cs.manifestGets
+}
+
+func (cs *clusterTestServer) inmHeaders() []string {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return append([]string(nil), cs.inmSeen...)
+}
+
+func (cs *clusterTestServer) addonStatusPosts() []recordedPost {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return append([]recordedPost(nil), cs.statusPosts...)
 }
 
 // runScriptExpectStatus runs a script and asserts its exit code, returning
@@ -712,6 +780,11 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 		"FF_K3S_BIN="+fakeK3s,
 		"FF_K3S_LOG_DIR="+tmp,
 		"FF_KUBECONFIG_FILE="+kcFile,
+		// One reconciler tick (unscripted manifests answer 204) so the CP
+		// path exits instead of looping forever.
+		"FF_K3S_MANIFEST_DIR="+filepath.Join(tmp, "manifests"),
+		"FF_K8S_ADDON_SYNC_SEC=0",
+		"FF_K8S_ADDON_RUNS=1",
 	)
 
 	argsBytes, err := os.ReadFile(argsFile)
@@ -738,5 +811,141 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 	}
 	if !strings.Contains(string(uploads[0].Body), "server: https://10.0.0.55:6443") {
 		t.Errorf("uploaded kubeconfig did not rewrite 127.0.0.1 -> 10.0.0.55:\n%s", uploads[0].Body)
+	}
+}
+
+func TestK8sAgentAddonReconcile(t *testing.T) {
+	// Slice B Track C: the CP reconciler applies the 200 bundle atomically,
+	// keeps it across a 304, removes it on a 204, and reports the observed
+	// HelmChart states + allocatable GPU counts on every tick that has a
+	// cluster view (200 and 304; the 204 tick skips the probe).
+	etagVal := strings.Repeat("a", 64)
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+	)
+	cs.scriptManifests(
+		[]int{http.StatusOK, http.StatusNotModified, http.StatusNoContent},
+		[]string{"manifest-v1\n", "", ""},
+		[]string{`"` + etagVal + `"`, "", ""},
+	)
+
+	tmp := t.TempDir()
+	manifestDir := filepath.Join(tmp, "manifests")
+	addonFile := filepath.Join(manifestDir, "fastfarm-addons.yaml")
+	kcFile := filepath.Join(tmp, "k3s.yaml")
+	snapshots := filepath.Join(tmp, "snapshots.txt")
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	// The fake k3s answers the probe calls: the nvidia release is ready, the
+	// amd release is degraded, and the node list mixes Ready nodes (4 nvidia,
+	// 2 amd GPUs) with a NotReady one (8 nvidia GPUs that must not count).
+	// Every "get nodes" probe snapshots the manifest file so the test can
+	// prove the 200 wrote it and the 304 kept it.
+	fakeScript := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"server\" ]; then\n" +
+		"    printf 'apiVersion: v1\\n' > \"" + kcFile + "\"\n" +
+		"    exit 0\n" +
+		"fi\n" +
+		"args=\"$*\"\n" +
+		"case \"$args\" in\n" +
+		"    *\"get nodes\"*)\n" +
+		"        if [ -f \"" + addonFile + "\" ]; then\n" +
+		"            cat \"" + addonFile + "\" >> \"" + snapshots + "\"\n" +
+		"        fi\n" +
+		"        printf '4||True\\n|2|True\\n||False\\n'\n" +
+		"        ;;\n" +
+		"    *nvidia*)\n" +
+		"        case \"$args\" in\n" +
+		"            *message*) printf 'operator released' ;;\n" +
+		"            *jsonpath*) printf 'True' ;;\n" +
+		"        esac\n" +
+		"        ;;\n" +
+		"    *amd*)\n" +
+		"        case \"$args\" in\n" +
+		"            *message*) printf 'install job failed: CrashLoopBackOff' ;;\n" +
+		"            *jsonpath*) printf 'False' ;;\n" +
+		"        esac\n" +
+		"        ;;\n" +
+		"esac\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeK3s, []byte(fakeScript), 0o755); err != nil {
+		t.Fatalf("write fake k3s: %v", err)
+	}
+
+	_, out := runScript(t, "k8s-agent.sh",
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:20",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.60",
+		"FF_K8S_DRY_RUN=0",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_KUBECONFIG_FILE="+kcFile,
+		"FF_K3S_MANIFEST_DIR="+manifestDir,
+		"FF_K8S_ADDON_SYNC_SEC=0",
+		"FF_K8S_ADDON_RUNS=3",
+	)
+
+	// Three manifest fetches; If-None-Match only from the second on, carrying
+	// the ETag the server sent verbatim.
+	if n := cs.manifestFetchCount(); n != 3 {
+		t.Errorf("manifest fetches = %d, want 3", n)
+	}
+	wantINM := []string{"", `"` + etagVal + `"`, `"` + etagVal + `"`}
+	gotINM := cs.inmHeaders()
+	if len(gotINM) != len(wantINM) {
+		t.Fatalf("If-None-Match headers = %q, want %q", gotINM, wantINM)
+	}
+	for i := range wantINM {
+		if gotINM[i] != wantINM[i] {
+			t.Errorf("If-None-Match[%d] = %q, want %q", i, gotINM[i], wantINM[i])
+		}
+	}
+
+	// The 200 wrote the bundle (probe snapshots prove the content on both
+	// probe ticks) and the 204 removed it.
+	snapBytes, err := os.ReadFile(snapshots)
+	if err != nil {
+		t.Fatalf("no probe snapshots — the reconciler never probed: %v\noutput: %s", err, out)
+	}
+	if string(snapBytes) != "manifest-v1\nmanifest-v1\n" {
+		t.Errorf("probe snapshots = %q, want the v1 manifest seen on both probe ticks", snapBytes)
+	}
+	if _, err := os.Stat(addonFile); !os.IsNotExist(err) {
+		t.Errorf("addon file still present after the 204 tick (stat err = %v)", err)
+	}
+
+	// Two status reports (the 200 and 304 ticks), with the probed states and
+	// the Ready-node GPU sums.
+	posts := cs.addonStatusPosts()
+	if len(posts) != 2 {
+		t.Fatalf("status posts = %d, want 2\noutput: %s", len(posts), out)
+	}
+	for i, p := range posts {
+		var req core.AddonStatusUpdateRequest
+		if err := json.Unmarshal(p.Body, &req); err != nil {
+			t.Fatalf("status post %d does not unmarshal: %v\n%s", i, err, p.Body)
+		}
+		if len(req.Addons) != 2 {
+			t.Fatalf("post %d carries %d addons, want 2: %s", i, len(req.Addons), p.Body)
+		}
+		nv, amd := req.Addons[0], req.Addons[1]
+		if nv.AddonID != core.AddonNvidiaGPU || nv.Status != core.AddonReady || nv.GPUCapacity != 4 || nv.StatusMessage != "operator released" {
+			t.Errorf("post %d nvidia report = %+v", i, nv)
+		}
+		if amd.AddonID != core.AddonAMDGPU || amd.Status != core.AddonDegraded || amd.GPUCapacity != 2 || amd.StatusMessage != "install job failed: CrashLoopBackOff" {
+			t.Errorf("post %d amd report = %+v", i, amd)
+		}
+	}
+
+	s := string(out)
+	for _, want := range []string{"add-on reconciler running", "add-on manifests applied", "removed " + addonFile} {
+		if !strings.Contains(s, want) {
+			t.Errorf("output missing %q:\n%s", want, s)
+		}
 	}
 }

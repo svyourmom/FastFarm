@@ -19,7 +19,12 @@
 #   4. dispatch on the assigned role:
 #        control-plane: launch k3s server, wait for the kubeconfig k3s
 #                       writes, POST it to
-#                       /api/v1/clusters/{id}/kubeconfig?mac={mac} (D7)
+#                       /api/v1/clusters/{id}/kubeconfig?mac={mac} (D7), then
+#                       run the add-on reconciler loop (GPU operators,
+#                       Slice B): fetch the rendered HelmChart bundle with
+#                       If-None-Match, apply or remove fastfarm-addons.yaml
+#                       in the k3s server manifest dir, and report the
+#                       observed HelmChart states + allocatable GPU counts
 #        worker:        wait (bounded, re-polling) until cp_endpoint is
 #                       published — the CP node may still be booting — then
 #                       launch k3s agent --server ... --token ... (k3s
@@ -50,6 +55,11 @@
 #   FF_K3S_BIN             k3s binary (default: k3s on PATH; the image installs /usr/local/bin/k3s)
 #   FF_NODE_NAME           k3s node name + hostname (default: ff-<last 6 MAC hex chars>)
 #   FF_K3S_LOG_DIR         directory for the k3s server/agent log files (default /var/log)
+#   FF_K3S_MANIFEST_DIR    k3s server manifest dir the add-on bundle is
+#                          written to (default /var/lib/rancher/k3s/server/manifests)
+#   FF_K8S_ADDON_SYNC_SEC  add-on reconciler interval in seconds (default 30)
+#   FF_K8S_ADDON_RUNS      stop the add-on reconciler after N ticks (test
+#                          hook; default 0 = run forever)
 
 set -u
 
@@ -135,6 +145,10 @@ kubeconfig_file="${FF_KUBECONFIG_FILE:-$(cmdline_arg FF_KUBECONFIG_FILE)}"
 [ -n "$kubeconfig_file" ] || kubeconfig_file=/etc/rancher/k3s/k3s.yaml
 k3s_bin="${FF_K3S_BIN:-$(cmdline_arg FF_K3S_BIN)}"
 [ -n "$k3s_bin" ] || k3s_bin=k3s
+addon_sync_sec=$(num_or 30 "${FF_K8S_ADDON_SYNC_SEC:-$(cmdline_arg FF_K8S_ADDON_SYNC_SEC)}")
+addon_runs=$(num_or 0 "${FF_K8S_ADDON_RUNS:-$(cmdline_arg FF_K8S_ADDON_RUNS)}")
+manifest_dir="${FF_K3S_MANIFEST_DIR:-$(cmdline_arg FF_K3S_MANIFEST_DIR)}"
+[ -n "$manifest_dir" ] || manifest_dir=/var/lib/rancher/k3s/server/manifests
 
 if [ -z "$base" ] || [ -z "$mac" ]; then
     echo "k8s-agent: FF_SERVER/MAC unresolved — cannot fetch cluster config" >&2
@@ -277,6 +291,173 @@ upload_kubeconfig() {
     done
 }
 
+# ------------------------------------------------- add-on reconciler (CP)
+
+# addon_release maps a cluster add-on ID to its HelmChart release name (must
+# stay in sync with the release constants in internal/k8saddons/render.go).
+addon_release() {
+    case "$1" in
+        nvidia-gpu-operator) printf "fastfarm-nvidia-gpu-operator" ;;
+        amd-gpu-operator) printf "fastfarm-amd-gpu-operator" ;;
+        *) printf "" ;;
+    esac
+}
+
+# sanitize_msg makes a kubectl message safe to embed in the JSON status body:
+# strip CR/LF, neutralize quotes and backslashes, cap the length.
+sanitize_msg() {
+    printf "%s" "$1" | tr -d "\r\n" | sed "s/[\"\\\\]/ /g" | cut -c1-200
+}
+
+# hc_state echoes "<state> <message>" for a HelmChart release:
+#   ready      — the Available condition is True
+#   degraded   — the Available condition is False (message carries the reason)
+#   installing — the CR exists but the condition has not settled yet
+# Returns 1 with no output when the HelmChart CR is absent — the release is
+# not installed, so there is nothing to report for it.
+hc_state() {
+    release=$1
+    if ! "$k3s_bin" kubectl -n kube-system get helmchart "$release" >/dev/null 2>&1; then
+        return 1
+    fi
+    state=$("$k3s_bin" kubectl -n kube-system get helmchart "$release" -o jsonpath="{.status.conditions[?(@.type==\"Available\")].status}" 2>/dev/null)
+    msg=$("$k3s_bin" kubectl -n kube-system get helmchart "$release" -o jsonpath="{.status.conditions[?(@.type==\"Available\")].message}" 2>/dev/null)
+    case "$state" in
+        True) printf "ready %s" "$(sanitize_msg "$msg")" ;;
+        False) printf "degraded %s" "$(sanitize_msg "$msg")" ;;
+        *) printf "installing %s" "$(sanitize_msg "$msg")" ;;
+    esac
+}
+
+# gpu_totals echoes "<nvidia> <amd>": the allocatable GPU counts summed across
+# Ready nodes. The jsonpath escapes the dots inside the resource keys; fields
+# are pipe-delimited so a node without one resource key stays an empty field
+# instead of shifting the columns.
+gpu_totals() {
+    "$k3s_bin" kubectl get nodes -o jsonpath="{range .items[*]}{.status.allocatable.nvidia\\.com/gpu}|{.status.allocatable.amd\\.com/gpu}|{.status.conditions[?(@.type==\"Ready\")].status}{\"\\n\"}{end}" 2>/dev/null |
+        awk -F"|" "{ if (\$3 == \"True\") { nv += \$1; amd += \$2 } } END { printf \"%d %d\", nv+0, amd+0 }"
+}
+
+# report_addon_status posts the JSON body to the status endpoint. Best
+# effort: a failure logs and retries on the next tick.
+report_addon_status() {
+    if curl -s -m 30 -X POST -H "Content-Type: application/json" \
+            --data "$1" "$addons_status_url" >/dev/null 2>&1; then
+        return 0
+    fi
+    echo "k8s-agent: add-on status POST failed; retrying next tick" >&2
+    return 1
+}
+
+# probe_and_report inspects the cluster via kubectl and posts the observed
+# add-on states (nv_total/amd_total hold this tick GPU sums). Releases whose
+# HelmChart CR is absent are skipped — not installed yet; with nothing
+# installed there is no POST at all.
+probe_and_report() {
+    body="{\"addons\":["
+    found=0
+    for addon in nvidia-gpu-operator amd-gpu-operator; do
+        release=$(addon_release "$addon")
+        [ -n "$release" ] || continue
+        if ! pair=$(hc_state "$release"); then
+            continue
+        fi
+        state=${pair%% *}
+        msg=${pair#* }
+        case "$addon" in
+            nvidia-gpu-operator) cap=$nv_total ;;
+            amd-gpu-operator) cap=$amd_total ;;
+        esac
+        [ -n "$cap" ] || cap=0
+        [ "$found" = "1" ] && body="$body,"
+        body="$body{\"addon_id\":\"$addon\",\"status\":\"$state\",\"gpu_capacity\":$cap,\"status_message\":\"$msg\"}"
+        found=1
+    done
+    body="$body]}"
+    [ "$found" = "1" ] || return 0
+    report_addon_status "$body"
+}
+
+# reconcile_addons is the CP add-on loop (GPU operators Slice B, D1): every
+# FF_K8S_ADDON_SYNC_SEC seconds fetch the rendered bundle with If-None-Match,
+# apply or remove fastfarm-addons.yaml in the k3s server manifest dir, and
+# report the observed HelmChart states + allocatable GPU counts. A 200 writes
+# the bundle atomically (tmp + mv inside the manifest dir), a 204 removes it
+# so the k3s helm-controller uninstalls the releases, and a 304 or a
+# transport error keeps the current file and retries next tick.
+# FF_K8S_ADDON_RUNS bounds the loop in tests (0 = forever).
+reconcile_addons() {
+    if ! command -v curl >/dev/null 2>&1; then
+        echo "k8s-agent: WARNING: curl not found — add-on reconciliation disabled (heartbeat and k3s keep running)" >&2
+        return 0
+    fi
+    manifests_url="$base/api/v1/clusters/$cluster_id/addons/manifests?mac=$mac"
+    addons_status_url="$base/api/v1/clusters/$cluster_id/addons/status?mac=$mac"
+    addon_file="$manifest_dir/fastfarm-addons.yaml"
+    etag=""
+    nv_total=0
+    amd_total=0
+    tick=0
+    echo "k8s-agent: add-on reconciler running (manifest: $addon_file, sync every ${addon_sync_sec}s)"
+    while :; do
+        hdr="/tmp/fastfarm-addons-headers.$$"
+        body="/tmp/fastfarm-addons-body.$$"
+        set -- -s -m 30 -o "$body" -D "$hdr" -w "%{http_code}"
+        [ -n "$etag" ] && set -- "$@" -H "If-None-Match: $etag"
+        set -- "$@" "$manifests_url"
+        code=$(curl "$@" 2>/dev/null)
+        rc=$?
+        case "$code" in
+            200)
+                etag=$(sed -n "s/^[Ee][Tt][Aa][Gg]:[[:space:]]*//p" "$hdr" | tr -d "\r" | head -n 1)
+                rm -f "$hdr"
+                if [ -z "$etag" ]; then
+                    # No ETag header (a proxy stripped it?): the server digest
+                    # is the sha256 of the body, so compute it locally.
+                    etag=$(sha256sum "$body" 2>/dev/null | cut -d" " -f1)
+                    echo "k8s-agent: WARNING: manifests response carried no ETag; using the local sha256 fallback" >&2
+                fi
+                if mkdir -p "$manifest_dir" &&
+                    cp "$body" "$manifest_dir/.fastfarm-addons.yaml.tmp.$$" &&
+                    mv -f "$manifest_dir/.fastfarm-addons.yaml.tmp.$$" "$addon_file"; then
+                    echo "k8s-agent: add-on manifests applied ($etag)"
+                else
+                    echo "k8s-agent: ERROR: could not write $addon_file; retrying next tick" >&2
+                fi
+                rm -f "$body"
+                totals=$(gpu_totals)
+                nv_total=${totals%% *}
+                amd_total=${totals##* }
+                probe_and_report
+                ;;
+            304)
+                rm -f "$hdr" "$body"
+                totals=$(gpu_totals)
+                nv_total=${totals%% *}
+                amd_total=${totals##* }
+                probe_and_report
+                ;;
+            204)
+                rm -f "$hdr" "$body"
+                etag=""
+                if [ -f "$addon_file" ]; then
+                    rm -f "$addon_file"
+                    echo "k8s-agent: no add-ons enabled — removed $addon_file (k3s helm-controller uninstalls the releases)"
+                fi
+                ;;
+            *)
+                rm -f "$hdr" "$body"
+                echo "k8s-agent: manifest fetch failed (curl rc=$rc, HTTP $code); keeping the current file and retrying next tick" >&2
+                ;;
+        esac
+        if [ "$addon_runs" -gt 0 ]; then
+            tick=$((tick + 1))
+            [ "$tick" -ge "$addon_runs" ] && break
+        fi
+        sleep "$addon_sync_sec"
+    done
+}
+
 case "$role" in
 control-plane)
     if [ "$dry_run" = "1" ]; then
@@ -300,6 +481,7 @@ control-plane)
         sleep 2
     done
     upload_kubeconfig
+    reconcile_addons
     exit 0
     ;;
 worker)
