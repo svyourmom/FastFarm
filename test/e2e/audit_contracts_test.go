@@ -33,10 +33,14 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 	}{
 		{core.NodeDTO{}, "NodeDTO", 26},
 		{core.HardwareReport{}, "HardwareReport", 16},
-		{core.PXEHealth{}, "PXEHealth", 19},
+		{core.PXEHealth{}, "PXEHealth", 20},
 		{core.NodeListResponse{}, "NodeListResponse", 1},
 		{core.GitRepoListResponse{}, "GitRepoListResponse", 1},
 		{core.ErrorResponse{}, "ErrorResponse", 1},
+		// Built-in DHCP gateway (docs/PLANS/builtin-dhcp-gateway.md Track 0):
+		// embedded in PXEHealth under `dhcp`; no separate endpoint.
+		{core.DHCPHealthDTO{}, "DHCPHealth", 15},
+		{core.DHCPLeaseDTO{}, "DHCPLease", 4},
 		// Clustering Slice A (docs/PLANS/kubernetes-clustering.md Track 0).
 		{core.ClusterDTO{}, "ClusterDTO", 14},
 		{core.ClusterNodeDTO{}, "ClusterNodeDTO", 6},

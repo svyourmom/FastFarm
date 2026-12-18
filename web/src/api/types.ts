@@ -593,6 +593,52 @@ export interface PXEHealth {
   discovery_os_by_arch?: Record<string, AssetReadiness>;
   /** per-arch built-in default starter image readiness */
   default_image_by_arch?: Record<string, AssetReadiness>;
+  /** Built-in DHCP/DNS/NAT gateway (Head-Node Mode) health — absent when FF_DHCP_ENABLED=false. */
+  dhcp?: DHCPHealth;
+}
+
+/** DHCPHealth — built-in DHCP/DNS/NAT gateway health (dto.go DHCPHealthDTO),
+ *  embedded in the PXE health payload as `dhcp` (docs/DHCP_GATEWAY.md). */
+export interface DHCPHealth {
+  enabled: boolean;
+  /** disabled | active | error */
+  status: string;
+  /** guardrail/setup error detail (status=error) */
+  error?: string;
+  /** cluster NIC dnsmasq serves (FF_DHCP_INTERFACE) */
+  interface?: string;
+  /** managed cluster subnet (FF_DHCP_CIDR), e.g. "10.77.0.0/24" */
+  cidr?: string;
+  /** managed address pool start, e.g. "10.77.0.50" */
+  range_start?: string;
+  /** managed address pool end, e.g. "10.77.0.250" */
+  range_end?: string;
+  /** lease lifetime, e.g. "12h" */
+  lease_time?: string;
+  nat_enabled: boolean;
+  /** disabled | active | error */
+  nat_status?: string;
+  /** upstream (management) NIC name */
+  upstream_interface?: string;
+  /** upstream (management) NIC IPv4 */
+  upstream_ip?: string;
+  /** DNS forwarder address handed to clients */
+  dns_address?: string;
+  lease_count: number;
+  /** current DHCP leases (embedded, no separate endpoint) */
+  leases?: DHCPLease[];
+}
+
+/** DHCPLease — one active lease parsed from the persistent dnsmasq lease file. */
+export interface DHCPLease {
+  /** client hardware address */
+  mac: string;
+  /** leased address */
+  ip: string;
+  /** DHCP client hostname (may be empty) */
+  hostname?: string;
+  /** lease expiry */
+  expires_at: string;
 }
 
 // ---------------------------------------------------------------------------

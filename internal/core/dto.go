@@ -445,6 +445,42 @@ type PXEHealth struct {
 	BootloadersUEFIARM64  string                    `json:"bootloaders_uefi_arm64,omitempty"`  // ipxe-arm64.efi: ready | missing
 	DiscoveryOSByArch     map[string]AssetReadiness `json:"discovery_os_by_arch,omitempty"`    // x86_64 / arm64 → readiness
 	DefaultImageByArch    map[string]AssetReadiness `json:"default_image_by_arch,omitempty"`   // x86_64 / arm64 → readiness
+
+	// DHCP carries the built-in DHCP/DNS/NAT gateway (Head-Node Mode) health
+	// section (docs/DHCP_GATEWAY.md). Nil when FF_DHCP_ENABLED=false — the
+	// key is omitted entirely, keeping single-NIC deployments byte-identical.
+	DHCP *DHCPHealthDTO `json:"dhcp,omitempty"`
+}
+
+// DHCPHealthDTO is the built-in DHCP/DNS/NAT gateway (Head-Node Mode) health
+// payload (docs/DHCP_GATEWAY.md), embedded in the PXE health response under
+// the `dhcp` key. Leases ride along in the same payload — there is no
+// separate /api/v1/dhcp endpoint.
+type DHCPHealthDTO struct {
+	Enabled       bool           `json:"enabled"`
+	Status        string         `json:"status"` // disabled | active | error
+	Error         string         `json:"error,omitempty"`
+	Interface     string         `json:"interface,omitempty"`
+	CIDR          string         `json:"cidr,omitempty"`
+	RangeStart    string         `json:"range_start,omitempty"`
+	RangeEnd      string         `json:"range_end,omitempty"`
+	LeaseTime     string         `json:"lease_time,omitempty"`
+	NATEnabled    bool           `json:"nat_enabled"`
+	NATStatus     string         `json:"nat_status,omitempty"` // disabled | active | error
+	UpstreamIface string         `json:"upstream_interface,omitempty"`
+	UpstreamIP    string         `json:"upstream_ip,omitempty"`
+	DNSAddress    string         `json:"dns_address,omitempty"`
+	LeaseCount    int            `json:"lease_count"`
+	Leases        []DHCPLeaseDTO `json:"leases,omitempty"`
+}
+
+// DHCPLeaseDTO is one active DHCP lease parsed from the persistent dnsmasq
+// lease file (/data/dhcp/dnsmasq.leases).
+type DHCPLeaseDTO struct {
+	MAC       string    `json:"mac"`
+	IP        string    `json:"ip"`
+	Hostname  string    `json:"hostname,omitempty"`
+	ExpiresAt time.Time `json:"expires_at"`
 }
 
 // --- Settings ---------------------------------------------------------------------------

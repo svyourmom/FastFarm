@@ -350,6 +350,15 @@ type PXEHealthProvider interface {
 	Health(ctx context.Context) (*PXEHealth, error)
 }
 
+// DHCPHealthProvider is the built-in DHCP/DNS/NAT gateway (Head-Node Mode,
+// internal/dhcp) diagnostics port. Its Health() result is embedded into the
+// PXE health payload as the `dhcp` key when FF_DHCP_ENABLED=true (there is
+// no separate /api/v1/dhcp endpoint). Implementations must be safe for
+// concurrent use and never block on subprocess I/O.
+type DHCPHealthProvider interface {
+	Health() *DHCPHealthDTO
+}
+
 // LogRing is the bounded in-memory log buffer port (internal/logring)
 // backing GET /api/v1/logs and the Web UI Logs page (docs/PLANS/logs-page.md).
 type LogRing interface {
