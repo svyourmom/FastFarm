@@ -194,6 +194,15 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes/{mac}/cluster-config", s.handleClusterConfig)
 	mux.HandleFunc("POST /api/v1/clusters/{id}/kubeconfig", s.handleUploadClusterKubeconfig)
 
+	// Cluster add-ons (docs/PLANS/kubernetes-gpu-operators.md Slice B):
+	// management API for the GPU Operators card, plus the node-facing
+	// manifest fetch and status report the control-plane k8s-agent drives
+	// (MAC-keyed via ?mac=, same trust model as the kubeconfig upload).
+	mux.HandleFunc("GET /api/v1/clusters/{id}/addons", s.handleListClusterAddons)
+	mux.HandleFunc("PUT /api/v1/clusters/{id}/addons/{addon_id}", s.handleUpdateClusterAddon)
+	mux.HandleFunc("GET /api/v1/clusters/{id}/addons/manifests", s.handleGetClusterAddonManifests)
+	mux.HandleFunc("POST /api/v1/clusters/{id}/addons/status", s.handleUpdateClusterAddonStatus)
+
 	// SPA fallback for everything else (catch-all last: the mux prefers the
 	// most specific pattern, so all routes above win).
 	mux.HandleFunc("GET /{path...}", s.handleSPA)

@@ -35,18 +35,21 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-17 (time management, §9.8): client +2 —
-	// getTime/updateTime on the Time page; server +3 — GET/PATCH
-	// /api/v1/time plus the node-facing GET /api/v1/nodes/{mac}/time-config
-	// (agents fetch it at boot, see nodeFacing below).
+	// Counts re-audited 2026-12-17 (GPU operators, Slice B Track B): server
+	// 40 → 44 — GET/PUT /api/v1/clusters/{id}/addons(+{addon_id}) for the
+	// GPU Operators card plus the node-facing manifests/status pair the CP
+	// k8s-agent drives (?mac=). Client stays at 29 until Track D wires the
+	// two management routes into client.ts (uiPendingClientWiring below).
+	// (Previous re-audit 2026-12-17, time management §9.8: client +2,
+	// server +3 — see git history of this file.)
 	if len(clientRoutes) != 29 {
 		t.Fatalf("parsed %d client request() routes, want 29 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 40 {
-		t.Fatalf("parsed %d server routes, want 40 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 44 {
+		t.Fatalf("parsed %d server routes, want 44 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -79,21 +82,30 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 		"GET /api/v1/clusters/{}": true,
 	}
 	nodeFacing := map[string]bool{ // docs/DESIGN_SPEC.md §7 "Boot & Discovery"; keys normalized
-		"GET /boot/{}":                        true,
-		"POST /api/v1/checkin":                true,
-		"POST /api/v1/nodes/{}/ready":         true,
-		"GET /api/v1/nodes/{}/cluster-config": true, // k8s agent post-boot fetch (clustering Slice A, D2)
-		"GET /api/v1/nodes/{}/time-config":    true, // node agent boot-time time config fetch (§9.8)
-		"POST /api/v1/clusters/{}/kubeconfig": true, // CP agent kubeconfig upload (clustering Slice A, D7)
-		"GET /assets/{}/{}":                   true,
-		"GET /{}":                             true, // SPA fallback
+		"GET /boot/{}":                             true,
+		"POST /api/v1/checkin":                     true,
+		"POST /api/v1/nodes/{}/ready":              true,
+		"GET /api/v1/nodes/{}/cluster-config":      true, // k8s agent post-boot fetch (clustering Slice A, D2)
+		"GET /api/v1/nodes/{}/time-config":         true, // node agent boot-time time config fetch (§9.8)
+		"POST /api/v1/clusters/{}/kubeconfig":      true, // CP agent kubeconfig upload (clustering Slice A, D7)
+		"GET /api/v1/clusters/{}/addons/manifests": true, // CP agent add-on manifest fetch (GPU operators Slice B, D1)
+		"POST /api/v1/clusters/{}/addons/status":   true, // CP agent add-on status report (GPU operators Slice B, D1)
+		"GET /assets/{}/{}":                        true,
+		"GET /{}":                                  true, // SPA fallback
 	}
-	// Track D (clustering Slice A) wired the 9 cluster UI routes in client.ts,
-	// so the old uiPendingClientWiring allowance is gone — every server route
-	// must now be covered directly, be node-facing, or be a URL-builder prefix.
+	// Slice B Track B added the add-on management routes; Track D wires them
+	// into client.ts (GPU Operators card) and removes this allowance — the
+	// uiPendingClientWiring precedent from clustering Slice A.
+	uiPendingClientWiring := map[string]bool{
+		"GET /api/v1/clusters/{}/addons":    true,
+		"PUT /api/v1/clusters/{}/addons/{}": true,
+	}
+	// Track D (clustering Slice A) wired the 9 cluster UI routes in client.ts;
+	// Slice B Track B re-introduced a two-route allowance above until Track D
+	// (GPU operators) wires the add-on management routes.
 	for _, r := range serverRoutes {
 		key := r.method + " " + normalizeServerPath(r.path)
-		if covered[key] || nodeFacing[key] || serverOnly[key] {
+		if covered[key] || nodeFacing[key] || serverOnly[key] || uiPendingClientWiring[key] {
 			continue
 		}
 		if prefixCovered(r.path) {

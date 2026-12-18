@@ -584,3 +584,369 @@ func TestClusterKubeconfigUploadRewritesLoopbackToCPIP(t *testing.T) {
 		t.Errorf("downloaded kubeconfig did not rewrite loopback URL:\n%s", w.Body.String())
 	}
 }
+
+// --- cluster add-ons (Slice B Track B) ------------------------------------------
+
+func TestClusterAddonListDefaults(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	_, clusterID := setupCluster(t, st, "addon-list")
+
+	// A fresh cluster has no add-on rows: the API still returns both catalog
+	// entries in canonical order with defaults synthesized (Slice B Track 0).
+	w := request(t, ts, http.MethodGet, "/api/v1/clusters/"+clusterID+"/addons", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list addons: %d %s", w.Code, w.Body.String())
+	}
+	addons := decode[[]core.ClusterAddonDTO](t, w)
+	if len(addons) != 2 {
+		t.Fatalf("got %d addons, want 2 catalog entries", len(addons))
+	}
+	if addons[0].AddonID != core.AddonNvidiaGPU || addons[1].AddonID != core.AddonAMDGPU {
+		t.Errorf("addon order = %s,%s want canonical nvidia,amd", addons[0].AddonID, addons[1].AddonID)
+	}
+	if addons[0].Enabled || addons[0].DriverMode != core.DriverModePreinstalled || addons[0].Status != core.AddonDisabled {
+		t.Errorf("nvidia default = %+v", addons[0])
+	}
+	if addons[1].DriverMode != core.DriverModeInTree || addons[1].Status != core.AddonDisabled {
+		t.Errorf("amd default = %+v", addons[1])
+	}
+	if addons[0].ChartVersion != "" || addons[0].ValuesYAML != "" || addons[0].GPUCapacity != 0 {
+		t.Errorf("default addon carries unexpected fields: %+v", addons[0])
+	}
+
+	// Unknown cluster → 404.
+	w = request(t, ts, http.MethodGet, "/api/v1/clusters/nope/addons", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown cluster: %d, want 404", w.Code)
+	}
+}
+
+func TestClusterAddonUpdate(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	_, clusterID := setupCluster(t, st, "addon-update")
+	base := "/api/v1/clusters/" + clusterID + "/addons/"
+
+	// Enable NVIDIA with no other fields: default driver mode applies and the
+	// status re-arms to pending (D1: the CP agent reports within one sync).
+	w := request(t, ts, http.MethodPut, base+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{Enabled: ptr(true)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable nvidia: %d %s", w.Code, w.Body.String())
+	}
+	dto := decode[core.ClusterAddonDTO](t, w)
+	if !dto.Enabled || dto.DriverMode != core.DriverModePreinstalled || dto.Status != core.AddonPending {
+		t.Errorf("after enable = %+v", dto)
+	}
+
+	// Driver mode change re-arms status again (still enabled → pending).
+	w = request(t, ts, http.MethodPut, base+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{DriverMode: ptr(core.DriverModeOperator)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("set driver mode: %d %s", w.Code, w.Body.String())
+	}
+	dto = decode[core.ClusterAddonDTO](t, w)
+	if dto.DriverMode != core.DriverModeOperator || dto.Status != core.AddonPending || !dto.Enabled {
+		t.Errorf("after driver mode change = %+v", dto)
+	}
+
+	// A status report moves it to ready; an identical re-write is a no-op that
+	// preserves the reported status (store semantics, Slice B Track 0).
+	if err := st.UpdateClusterAddonStatus(context.Background(), clusterID, core.ClusterAddonStatusReport{
+		AddonID: core.AddonNvidiaGPU, Status: core.AddonReady, GPUCapacity: 2,
+	}); err != nil {
+		t.Fatalf("seed status report: %v", err)
+	}
+	w = request(t, ts, http.MethodPut, base+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{Enabled: ptr(true), DriverMode: ptr(core.DriverModeOperator)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("identical re-write: %d %s", w.Code, w.Body.String())
+	}
+	dto = decode[core.ClusterAddonDTO](t, w)
+	if dto.Status != core.AddonReady || dto.GPUCapacity != 2 {
+		t.Errorf("identical re-write must preserve reported status: %+v", dto)
+	}
+
+	// values_yaml round-trip and clear.
+	w = request(t, ts, http.MethodPut, base+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{ValuesYAML: ptr("monitoring:\n  enabled: true\n")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("set values_yaml: %d %s", w.Code, w.Body.String())
+	}
+	if got := decode[core.ClusterAddonDTO](t, w).ValuesYAML; got != "monitoring:\n  enabled: true\n" {
+		t.Errorf("values_yaml round-trip = %q", got)
+	}
+	w = request(t, ts, http.MethodPut, base+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{ValuesYAML: ptr("")})
+	if w.Code != http.StatusOK {
+		t.Fatalf("clear values_yaml: %d %s", w.Code, w.Body.String())
+	}
+	if got := decode[core.ClusterAddonDTO](t, w).ValuesYAML; got != "" {
+		t.Errorf("values_yaml after clear = %q, want empty", got)
+	}
+
+	// Validation rejections (clean 400s, not wrapped 500s).
+	cases := []struct {
+		name    string
+		addon   string
+		req     core.UpdateClusterAddonRequest
+		wantMsg string
+	}{
+		{"unknown addon", "intel-gpu", core.UpdateClusterAddonRequest{Enabled: ptr(true)}, ""},
+		{"amd driver mode on nvidia", string(core.AddonNvidiaGPU), core.UpdateClusterAddonRequest{DriverMode: ptr(core.DriverModeKMM)}, ""},
+		{"nvidia driver mode on amd", string(core.AddonAMDGPU), core.UpdateClusterAddonRequest{DriverMode: ptr(core.DriverModeOperator)}, ""},
+		{"malformed yaml", string(core.AddonNvidiaGPU), core.UpdateClusterAddonRequest{ValuesYAML: ptr("::: not yaml :::\n\tbad: [")}, ""},
+		{"non-mapping yaml", string(core.AddonNvidiaGPU), core.UpdateClusterAddonRequest{ValuesYAML: ptr("- a\n- b\n")}, ""},
+		{"oversized yaml", string(core.AddonNvidiaGPU), core.UpdateClusterAddonRequest{ValuesYAML: ptr(strings.Repeat("x", maxAddonValuesBytes+1))}, "exceeds"},
+	}
+	for _, tc := range cases {
+		w := request(t, ts, http.MethodPut, base+tc.addon, tc.req)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("%s: %d %s, want 400", tc.name, w.Code, w.Body.String())
+		}
+	}
+
+	// Unknown cluster → 404.
+	w = request(t, ts, http.MethodPut, "/api/v1/clusters/nope/addons/"+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{Enabled: ptr(true)})
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown cluster: %d, want 404", w.Code)
+	}
+}
+
+func TestClusterAddonManifests(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	_, clusterID := setupCluster(t, st, "addon-manifests")
+	seedNode(t, st, "aa:bb:cc:00:00:01")
+	seedNode(t, st, "aa:bb:cc:00:00:02")
+	assignNode(t, st, clusterID, "aa:bb:cc:00:00:01", core.RoleControlPlane)
+	assignNode(t, st, clusterID, "aa:bb:cc:00:00:02", core.RoleWorker)
+	manifestsURL := "/api/v1/clusters/" + clusterID + "/addons/manifests"
+
+	// No add-ons enabled → 204 (the agent removes fastfarm-addons.yaml).
+	w := request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:01", nil)
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("empty manifests: %d %s, want 204", w.Code, w.Body.String())
+	}
+
+	// Enable both operators → 200 with the rendered bundle + ETag.
+	for _, addon := range []core.ClusterAddonID{core.AddonNvidiaGPU, core.AddonAMDGPU} {
+		w = request(t, ts, http.MethodPut, "/api/v1/clusters/"+clusterID+"/addons/"+string(addon),
+			core.UpdateClusterAddonRequest{Enabled: ptr(true)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("enable %s: %d %s", addon, w.Code, w.Body.String())
+		}
+	}
+	w = request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:01", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("manifests: %d %s", w.Code, w.Body.String())
+	}
+	etag := w.Header().Get("ETag")
+	if len(etag) != 66 || etag[0] != '"' || etag[65] != '"' {
+		t.Errorf("ETag = %q, want quoted 64-char sha256", etag)
+	}
+	if ct := w.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/yaml") {
+		t.Errorf("Content-Type = %q, want text/yaml", ct)
+	}
+	body := w.Body.String()
+	for _, want := range []string{"helm.cattle.io/v1", "fastfarm-nvidia-gpu-operator", "fastfarm-amd-gpu-operator", "fastfarm-cert-manager"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("manifest missing %q", want)
+		}
+	}
+
+	// Deterministic digest: a second fetch carries the same ETag.
+	w2 := request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:01", nil)
+	if w2.Header().Get("ETag") != etag {
+		t.Errorf("ETag not stable across fetches: %q vs %q", etag, w2.Header().Get("ETag"))
+	}
+
+	// If-None-Match (quoted, raw, and weak forms) → 304; a stale digest → 200.
+	digest := strings.Trim(etag, "\"")
+	for _, inm := range []string{etag, digest, "W/" + etag} {
+		w := requestHeader(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:01",
+			map[string]string{"If-None-Match": inm})
+		if w.Code != http.StatusNotModified {
+			t.Errorf("If-None-Match %q: %d, want 304", inm, w.Code)
+		}
+	}
+	w = requestHeader(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:01",
+		map[string]string{"If-None-Match": "\"0000000000000000000000000000000000000000000000000000000000000000\""})
+	if w.Code != http.StatusOK {
+		t.Errorf("stale digest: %d, want 200", w.Code)
+	}
+
+	// Disabling everything again flips back to 204.
+	for _, addon := range []core.ClusterAddonID{core.AddonNvidiaGPU, core.AddonAMDGPU} {
+		w = request(t, ts, http.MethodPut, "/api/v1/clusters/"+clusterID+"/addons/"+string(addon),
+			core.UpdateClusterAddonRequest{Enabled: ptr(false)})
+		if w.Code != http.StatusOK {
+			t.Fatalf("disable %s: %d %s", addon, w.Code, w.Body.String())
+		}
+	}
+	w = request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:01", nil)
+	if w.Code != http.StatusNoContent {
+		t.Errorf("after disable: %d, want 204", w.Code)
+	}
+
+	// Trust model (kubeconfig-upload precedent): worker → 403, unassigned
+	// node → 403, unknown MAC → 404, missing/invalid mac → 400.
+	w = request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:02", nil)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("worker mac: %d, want 403", w.Code)
+	}
+	seedNode(t, st, "aa:bb:cc:00:00:03") // unassigned
+	w = request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:00:03", nil)
+	if w.Code != http.StatusForbidden {
+		t.Errorf("unassigned mac: %d, want 403", w.Code)
+	}
+	w = request(t, ts, http.MethodGet, manifestsURL+"?mac=aa:bb:cc:00:99:99", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown mac: %d, want 404", w.Code)
+	}
+	w = request(t, ts, http.MethodGet, manifestsURL, nil)
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("missing mac: %d, want 400", w.Code)
+	}
+	w = request(t, ts, http.MethodGet, "/api/v1/clusters/nope/addons/manifests?mac=aa:bb:cc:00:00:01", nil)
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown cluster: %d, want 404", w.Code)
+	}
+}
+
+func TestClusterAddonStatus(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	_, clusterID := setupCluster(t, st, "addon-status")
+	seedNode(t, st, "aa:bb:cc:00:00:01")
+	seedNode(t, st, "aa:bb:cc:00:00:02")
+	assignNode(t, st, clusterID, "aa:bb:cc:00:00:01", core.RoleControlPlane)
+	assignNode(t, st, clusterID, "aa:bb:cc:00:00:02", core.RoleWorker)
+	statusURL := "/api/v1/clusters/" + clusterID + "/addons/status"
+
+	// Enable NVIDIA; the CP reports ready with 4 allocatable GPUs.
+	w := request(t, ts, http.MethodPut, "/api/v1/clusters/"+clusterID+"/addons/"+string(core.AddonNvidiaGPU),
+		core.UpdateClusterAddonRequest{Enabled: ptr(true)})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enable nvidia: %d %s", w.Code, w.Body.String())
+	}
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:00:01", core.AddonStatusUpdateRequest{
+		Addons: []core.AddonStatusReportDTO{{
+			AddonID: core.AddonNvidiaGPU, Status: core.AddonReady, GPUCapacity: 4,
+		}},
+	})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("status post: %d %s", w.Code, w.Body.String())
+	}
+	stored, err := st.ListClusterAddons(context.Background(), clusterID)
+	if err != nil {
+		t.Fatalf("list addons: %v", err)
+	}
+	if len(stored) != 1 || stored[0].Status != core.AddonReady || stored[0].GPUCapacity != 4 {
+		t.Errorf("stored addon after report = %+v", stored)
+	}
+
+	// Reports for disabled add-ons (no row) are dropped, not errors: the
+	// agent may race a config change.
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:00:01", core.AddonStatusUpdateRequest{
+		Addons: []core.AddonStatusReportDTO{{AddonID: core.AddonAMDGPU, Status: core.AddonReady}},
+	})
+	if w.Code != http.StatusNoContent {
+		t.Errorf("disabled addon report: %d, want 204", w.Code)
+	}
+	stored, _ = st.ListClusterAddons(context.Background(), clusterID)
+	if len(stored) != 1 {
+		t.Errorf("disabled addon report created a row: %+v", stored)
+	}
+
+	// Negative capacity clamps to zero (store semantics via the API).
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:00:01", core.AddonStatusUpdateRequest{
+		Addons: []core.AddonStatusReportDTO{{AddonID: core.AddonNvidiaGPU, Status: core.AddonDegraded, GPUCapacity: -5, StatusMessage: "crashloop"}},
+	})
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("negative capacity post: %d %s", w.Code, w.Body.String())
+	}
+	stored, _ = st.ListClusterAddons(context.Background(), clusterID)
+	if stored[0].GPUCapacity != 0 || stored[0].Status != core.AddonDegraded || stored[0].StatusMessage != "crashloop" {
+		t.Errorf("after degraded report = %+v", stored[0])
+	}
+
+	// Caller bugs fail loud: unknown add-on ID or invalid status → 400.
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:00:01", core.AddonStatusUpdateRequest{
+		Addons: []core.AddonStatusReportDTO{{AddonID: "intel-gpu", Status: core.AddonReady}},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("unknown addon id: %d, want 400", w.Code)
+	}
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:00:01", core.AddonStatusUpdateRequest{
+		Addons: []core.AddonStatusReportDTO{{AddonID: core.AddonNvidiaGPU, Status: "exploded"}},
+	})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("invalid status: %d, want 400", w.Code)
+	}
+
+	// Trust model: worker → 403, unknown MAC → 404, missing mac → 400.
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:00:02", core.AddonStatusUpdateRequest{})
+	if w.Code != http.StatusForbidden {
+		t.Errorf("worker mac: %d, want 403", w.Code)
+	}
+	w = request(t, ts, http.MethodPost, statusURL+"?mac=aa:bb:cc:00:99:99", core.AddonStatusUpdateRequest{})
+	if w.Code != http.StatusNotFound {
+		t.Errorf("unknown mac: %d, want 404", w.Code)
+	}
+	w = request(t, ts, http.MethodPost, statusURL, core.AddonStatusUpdateRequest{})
+	if w.Code != http.StatusBadRequest {
+		t.Errorf("missing mac: %d, want 400", w.Code)
+	}
+}
+
+func TestClusterGPUNodeCountsInDTO(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	_, clusterID := setupCluster(t, st, "gpu-counts")
+
+	// Two members tagged #nvidia / #amd (D4 recommendation banner input).
+	nv := seedNode(t, st, "aa:bb:cc:00:00:11")
+	am := seedNode(t, st, "aa:bb:cc:00:00:12")
+	assignNode(t, st, clusterID, nv.MAC, core.RoleWorker)
+	assignNode(t, st, clusterID, am.MAC, core.RoleWorker)
+	if err := st.SetManualTags(context.Background(), nv.ID, []string{core.TagNVIDIA}); err != nil {
+		t.Fatalf("tag nvidia node: %v", err)
+	}
+	if err := st.SetManualTags(context.Background(), am.ID, []string{core.TagAMD}); err != nil {
+		t.Fatalf("tag amd node: %v", err)
+	}
+
+	// Detail view: counts + synthesized add-on view.
+	w := request(t, ts, http.MethodGet, "/api/v1/clusters/"+clusterID, nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get cluster: %d %s", w.Code, w.Body.String())
+	}
+	dto := decode[core.ClusterDTO](t, w)
+	if dto.NvidiaNodes != 1 || dto.AMDNodes != 1 {
+		t.Errorf("detail counts = nvidia %d amd %d, want 1/1", dto.NvidiaNodes, dto.AMDNodes)
+	}
+	if len(dto.Addons) != 2 {
+		t.Errorf("detail addons = %d, want 2 catalog entries", len(dto.Addons))
+	}
+
+	// List view: same counts via the batched query.
+	w = request(t, ts, http.MethodGet, "/api/v1/clusters", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("list clusters: %d %s", w.Code, w.Body.String())
+	}
+	list := decode[core.ClusterListResponse](t, w)
+	if len(list.Clusters) != 1 {
+		t.Fatalf("list has %d clusters, want 1", len(list.Clusters))
+	}
+	if list.Clusters[0].NvidiaNodes != 1 || list.Clusters[0].AMDNodes != 1 {
+		t.Errorf("list counts = nvidia %d amd %d, want 1/1", list.Clusters[0].NvidiaNodes, list.Clusters[0].AMDNodes)
+	}
+}

@@ -24,7 +24,10 @@ import (
 	"net/http"
 	"strings"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/k8saddons"
 )
 
 // maxKubeconfigBytes mirrors the store's blob limit (D7); the handler checks
@@ -32,11 +35,16 @@ import (
 // error. Keep in sync with internal/store/clusters.go.
 const maxKubeconfigBytes = 256 * 1024
 
+// maxAddonValuesBytes mirrors the store's add-on values limit (Slice B D6);
+// same clean-400 rationale as maxKubeconfigBytes. Keep in sync with
+// internal/store/cluster_addons.go.
+const maxAddonValuesBytes = 32 * 1024
+
 // --- management API (Web UI) ---------------------------------------------------
 
 // handleListClusters answers GET /api/v1/clusters. Liveness, kubeconfig
-// presence, and image names are batch-fetched (four queries total) rather
-// than one round of lookups per cluster.
+// presence, image names, GPU member counts, and add-on rows are batch-fetched
+// (six queries total) rather than one round of lookups per cluster.
 func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	clusters, err := s.st.ListClusters(ctx)
@@ -59,13 +67,23 @@ func (s *Server) handleListClusters(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	gpuCounts, err := s.st.AllClusterGPUCounts(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	allAddons, err := s.st.AllClusterAddons(ctx)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
 	imageNames := make(map[string]string, len(images))
 	for _, img := range images {
 		imageNames[img.ID] = img.Name
 	}
 	dtos := make([]core.ClusterDTO, 0, len(clusters))
 	for _, c := range clusters {
-		dtos = append(dtos, renderClusterDTO(c, liveness[c.ID], imageNames[c.ImageID], kubeconfigFlags[c.ID]))
+		dtos = append(dtos, renderClusterDTO(c, liveness[c.ID], imageNames[c.ImageID], kubeconfigFlags[c.ID], gpuCounts[c.ID], allAddons[c.ID]))
 	}
 	writeJSON(w, http.StatusOK, core.ClusterListResponse{Clusters: dtos})
 }
@@ -511,9 +529,9 @@ func (s *Server) handleUploadClusterKubeconfig(w http.ResponseWriter, r *http.Re
 // --- shared rendering ------------------------------------------------------------
 
 // clusterDTO renders a single cluster row: it fetches the cluster's liveness,
-// image name, and kubeconfig presence from the store, then delegates to
-// renderClusterDTO. The list view uses the batched path in
-// handleListClusters instead.
+// image name, kubeconfig presence, GPU member counts, and add-on rows from
+// the store, then delegates to renderClusterDTO. The list view uses the
+// batched path in handleListClusters instead.
 func (s *Server) clusterDTO(ctx context.Context, c core.Cluster) (core.ClusterDTO, error) {
 	live, err := s.st.ClusterLiveness(ctx, c.ID)
 	if err != nil {
@@ -529,14 +547,24 @@ func (s *Server) clusterDTO(ctx context.Context, c core.Cluster) (core.ClusterDT
 	if err != nil {
 		return core.ClusterDTO{}, err
 	}
-	return renderClusterDTO(c, live, imageName, hasKubeconfig), nil
+	addons, err := s.st.ListClusterAddons(ctx, c.ID)
+	if err != nil {
+		return core.ClusterDTO{}, err
+	}
+	gpuCounts, err := s.st.AllClusterGPUCounts(ctx)
+	if err != nil {
+		return core.ClusterDTO{}, err
+	}
+	return renderClusterDTO(c, live, imageName, hasKubeconfig, gpuCounts[c.ID], addons), nil
 }
 
 // renderClusterDTO renders a cluster row with its computed liveness (D6),
 // image name, token prefix (last 4 chars, D3 — the full token never reaches
-// the UI), and kubeconfig presence. It performs no store calls; the list
-// view supplies batch-fetched values, single-row views fetch per cluster.
-func renderClusterDTO(c core.Cluster, live core.ClusterLiveness, imageName string, hasKubeconfig bool) core.ClusterDTO {
+// the UI), kubeconfig presence, GPU member counts (Slice B D4), and the
+// add-on view (Slice B: catalog defaults synthesized for rows without config
+// yet). It performs no store calls; the list view supplies batch-fetched
+// values, single-row views fetch per cluster.
+func renderClusterDTO(c core.Cluster, live core.ClusterLiveness, imageName string, hasKubeconfig bool, gpu core.ClusterGPUCounts, addons []core.ClusterAddon) core.ClusterDTO {
 	dto := core.ClusterDTO{
 		ID:            c.ID,
 		Name:          c.Name,
@@ -547,10 +575,248 @@ func renderClusterDTO(c core.Cluster, live core.ClusterLiveness, imageName strin
 		CPOnline:      live.CPOnline,
 		WorkerReady:   live.WorkerReady,
 		HasKubeconfig: hasKubeconfig,
+		NvidiaNodes:   gpu.Nvidia,
+		AMDNodes:      gpu.AMD,
+		Addons:        clusterAddonViews(c.ID, addons),
 		CreatedAt:     c.CreatedAt,
 	}
 	if len(c.Token) > 4 {
 		dto.TokenPrefix = c.Token[len(c.Token)-4:]
 	}
 	return dto
+}
+
+// --- cluster add-ons (Slice B, docs/PLANS/kubernetes-gpu-operators.md) ------------
+
+// addonDTO renders one stored add-on row for the wire.
+func addonDTO(a core.ClusterAddon) core.ClusterAddonDTO {
+	return core.ClusterAddonDTO{
+		AddonID:       a.AddonID,
+		Enabled:       a.Enabled,
+		DriverMode:    a.DriverMode,
+		ChartVersion:  a.ChartVersion,
+		ValuesYAML:    a.ValuesYAML,
+		Status:        a.Status,
+		StatusMessage: a.StatusMessage,
+		GPUCapacity:   a.GPUCapacity,
+		UpdatedAt:     a.UpdatedAt,
+	}
+}
+
+// clusterAddonViews renders the cluster's add-on view: every catalog entry in
+// canonical order (core.AllClusterAddonIDs), with catalog defaults synthesized
+// for add-ons that have no stored row yet (the store omits those; Slice B
+// Track 0 contract — "returns both catalog entries with defaults even before
+// first edit").
+func clusterAddonViews(clusterID string, stored []core.ClusterAddon) []core.ClusterAddonDTO {
+	byID := make(map[core.ClusterAddonID]core.ClusterAddon, len(stored))
+	for _, a := range stored {
+		byID[a.AddonID] = a
+	}
+	out := make([]core.ClusterAddonDTO, 0, len(core.AllClusterAddonIDs))
+	for _, id := range core.AllClusterAddonIDs {
+		a, ok := byID[id]
+		if !ok {
+			a = core.ClusterAddon{
+				ClusterID:  clusterID,
+				AddonID:    id,
+				DriverMode: core.DefaultDriverMode(id),
+				Status:     core.AddonDisabled,
+			}
+		}
+		out = append(out, addonDTO(a))
+	}
+	return out
+}
+
+// handleListClusterAddons answers GET /api/v1/clusters/{id}/addons with the
+// cluster's add-on view as a bare JSON array (the frozen Slice B contract has
+// no list-response envelope; the UI reads ClusterAddonDTO[] directly).
+func (s *Server) handleListClusterAddons(w http.ResponseWriter, r *http.Request) {
+	stored, err := s.st.ListClusterAddons(r.Context(), r.PathValue("id"))
+	if notFound(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, clusterAddonViews(r.PathValue("id"), stored))
+}
+
+// handleUpdateClusterAddon answers PUT /api/v1/clusters/{id}/addons/{addon_id}
+// with the updated add-on config. Nil request fields leave the stored value
+// unchanged; the store re-arms status on any real config change (pending when
+// the add-on ends up enabled, disabled otherwise — D1/D6). Validation mirrors
+// the store's write rules up front so bad input gets a clean 400 instead of a
+// wrapped 500.
+func (s *Server) handleUpdateClusterAddon(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	addonID := core.ClusterAddonID(r.PathValue("addon_id"))
+	if !addonID.Valid() {
+		writeError(w, http.StatusBadRequest, "unknown add-on %q", r.PathValue("addon_id"))
+		return
+	}
+	var req core.UpdateClusterAddonRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	if req.DriverMode != nil && !req.DriverMode.ValidFor(addonID) {
+		writeError(w, http.StatusBadRequest, "driver mode %q is not valid for add-on %s", *req.DriverMode, addonID)
+		return
+	}
+	if req.ValuesYAML != nil && strings.TrimSpace(*req.ValuesYAML) != "" {
+		if len(*req.ValuesYAML) > maxAddonValuesBytes {
+			writeError(w, http.StatusBadRequest, "values_yaml exceeds the %d byte limit", maxAddonValuesBytes)
+			return
+		}
+		var doc map[string]any
+		if err := yaml.Unmarshal([]byte(*req.ValuesYAML), &doc); err != nil {
+			writeError(w, http.StatusBadRequest, "values_yaml is not valid YAML: %v", err)
+			return
+		}
+		if doc == nil {
+			writeError(w, http.StatusBadRequest, "values_yaml must be a YAML mapping")
+			return
+		}
+	}
+	patch := core.ClusterAddonPatch{
+		Enabled:      req.Enabled,
+		DriverMode:   req.DriverMode,
+		ChartVersion: req.ChartVersion,
+		ValuesYAML:   req.ValuesYAML,
+	}
+	updated, err := s.st.UpsertClusterAddon(r.Context(), id, addonID, patch)
+	if notFound(w, err) {
+		return
+	}
+	writeJSON(w, http.StatusOK, addonDTO(*updated))
+}
+
+// requireClusterCP verifies the ?mac= caller is the cluster's control-plane
+// member — the kubeconfig-upload trust model (Slice A D7): unknown cluster or
+// unknown MAC → 404, a member that is not this cluster's CP → 403. It reports
+// whether the request may proceed (having answered with an error otherwise).
+func (s *Server) requireClusterCP(w http.ResponseWriter, r *http.Request) bool {
+	id := r.PathValue("id")
+	mac, ok := normalizeMAC(r.URL.Query().Get("mac"))
+	if !ok {
+		writeError(w, http.StatusBadRequest, "mac query parameter is required and must be a valid MAC address")
+		return false
+	}
+	ctx := r.Context()
+	if _, err := s.st.GetClusterByID(ctx, id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeError(w, http.StatusNotFound, "not found")
+			return false
+		}
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return false
+	}
+	node, err := s.st.GetNodeByMAC(ctx, mac)
+	if notFound(w, err) {
+		return false
+	}
+	if node.ClusterID != id || node.ClusterRole != core.RoleControlPlane {
+		writeError(w, http.StatusForbidden, "node %s is not the control-plane of cluster %s", mac, id)
+		return false
+	}
+	return true
+}
+
+// handleGetClusterAddonManifests answers GET
+// /api/v1/clusters/{id}/addons/manifests?mac= for the CP k8s-agent (Slice B
+// D1): the rendered add-on bundle as text/yaml with ETag: "<sha256>".
+//
+//   - 204 No Content when no add-ons are enabled: the agent removes
+//     fastfarm-addons.yaml so k3s's helm-controller uninstalls the releases.
+//   - 304 Not Modified on an If-None-Match hit with the current digest
+//     (quoted, unquoted, and weak W/ forms all accepted).
+//   - 403 when the caller MAC is not the cluster's control-plane member.
+func (s *Server) handleGetClusterAddonManifests(w http.ResponseWriter, r *http.Request) {
+	if !s.requireClusterCP(w, r) {
+		return
+	}
+	stored, err := s.st.ListClusterAddons(r.Context(), r.PathValue("id"))
+	if notFound(w, err) {
+		return
+	}
+	var enabled []core.ClusterAddon
+	for _, a := range stored {
+		if a.Enabled {
+			enabled = append(enabled, a)
+		}
+	}
+	manifest, digest, err := k8saddons.Render(enabled)
+	if err != nil {
+		// The store validates on write; a render error here means a row the
+		// renderer cannot honor (fail loud, D2 backstop).
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	if manifest == "" {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	if etagMatches(r.Header.Get("If-None-Match"), digest) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("ETag", "\""+digest+"\"")
+	w.Header().Set("Content-Type", "text/yaml; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, manifest)
+}
+
+// etagMatches reports whether an If-None-Match header value references the
+// current digest. Accepts the forms a reconcile loop actually sends: the raw
+// digest, the quoted ETag we serve, a weak W/ prefix, and comma-separated
+// candidate lists.
+func etagMatches(header, digest string) bool {
+	if header == "" {
+		return false
+	}
+	for _, candidate := range strings.Split(header, ",") {
+		c := strings.TrimSpace(candidate)
+		c = strings.TrimPrefix(c, "W/")
+		c = strings.Trim(c, "\"")
+		if strings.EqualFold(c, digest) {
+			return true
+		}
+	}
+	return false
+}
+
+// handleUpdateClusterAddonStatus answers POST
+// /api/v1/clusters/{id}/addons/status?mac= — the CP k8s-agent posts the
+// observed HelmChart states and allocatable GPU counts (Slice B D1). Reports
+// for add-ons that are disabled or have no row yet (a config change raced the
+// report) are skipped rather than failing the whole batch; unknown add-on IDs
+// or statuses are a caller bug and fail with 400.
+func (s *Server) handleUpdateClusterAddonStatus(w http.ResponseWriter, r *http.Request) {
+	if !s.requireClusterCP(w, r) {
+		return
+	}
+	var req core.AddonStatusUpdateRequest
+	if !decodeJSON(w, r, &req) {
+		return
+	}
+	for _, report := range req.Addons {
+		if !report.AddonID.Valid() {
+			writeError(w, http.StatusBadRequest, "unknown add-on %q in status report", report.AddonID)
+			return
+		}
+		if !report.Status.Valid() {
+			writeError(w, http.StatusBadRequest, "invalid status %q for add-on %s", report.Status, report.AddonID)
+			return
+		}
+	}
+	ctx := r.Context()
+	id := r.PathValue("id")
+	for _, report := range req.Addons {
+		if err := s.st.UpdateClusterAddonStatus(ctx, id, report); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue // disabled/unknown add-on: stale report, drop it
+			}
+			writeError(w, http.StatusInternalServerError, "%v", err)
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
