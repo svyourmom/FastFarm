@@ -854,16 +854,26 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 		"        fi\n" +
 		"        printf '4||True\\n|2|True\\n||False\\n'\n" +
 		"        ;;\n" +
-		"    *nvidia*)\n" +
+		"    *\"get helmchart fastfarm-nvidia-gpu-operator\"*)\n" +
 		"        case \"$args\" in\n" +
-		"            *message*) printf 'operator released' ;;\n" +
-		"            *jsonpath*) printf 'True' ;;\n" +
+		"            *jobName*) printf 'helm-install-fastfarm-nvidia-gpu-operator' ;;\n" +
 		"        esac\n" +
 		"        ;;\n" +
-		"    *amd*)\n" +
+		"    *\"get job helm-install-fastfarm-nvidia-gpu-operator\"*)\n" +
+		"        case \"$args\" in\n" +
+		"            *succeeded*) printf '1' ;;\n" +
+		"        esac\n" +
+		"        ;;\n" +
+		"    *\"get helmchart fastfarm-amd-gpu-operator\"*)\n" +
+		"        case \"$args\" in\n" +
+		"            *jobName*) printf 'helm-install-fastfarm-amd-gpu-operator' ;;\n" +
+		"        esac\n" +
+		"        ;;\n" +
+		"    *\"get job helm-install-fastfarm-amd-gpu-operator\"*)\n" +
 		"        case \"$args\" in\n" +
 		"            *message*) printf 'install job failed: CrashLoopBackOff' ;;\n" +
-		"            *jsonpath*) printf 'False' ;;\n" +
+		"            *Failed*) printf 'True' ;;\n" +
+		"            *failed*) printf '1' ;;\n" +
 		"        esac\n" +
 		"        ;;\n" +
 		"esac\n" +
@@ -934,7 +944,7 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 			t.Fatalf("post %d carries %d addons, want 2: %s", i, len(req.Addons), p.Body)
 		}
 		nv, amd := req.Addons[0], req.Addons[1]
-		if nv.AddonID != core.AddonNvidiaGPU || nv.Status != core.AddonReady || nv.GPUCapacity != 4 || nv.StatusMessage != "operator released" {
+		if nv.AddonID != core.AddonNvidiaGPU || nv.Status != core.AddonReady || nv.GPUCapacity != 4 || nv.StatusMessage != "helm job helm-install-fastfarm-nvidia-gpu-operator succeeded" {
 			t.Errorf("post %d nvidia report = %+v", i, nv)
 		}
 		if amd.AddonID != core.AddonAMDGPU || amd.Status != core.AddonDegraded || amd.GPUCapacity != 2 || amd.StatusMessage != "install job failed: CrashLoopBackOff" {

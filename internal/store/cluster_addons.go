@@ -11,6 +11,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -159,7 +160,11 @@ func (s *Store) UpsertClusterAddon(ctx context.Context, clusterID string, addonI
 		merged.ChartVersion = *patch.ChartVersion
 	}
 	if patch.ValuesYAML != nil {
-		merged.ValuesYAML = *patch.ValuesYAML
+		if strings.TrimSpace(*patch.ValuesYAML) == "" {
+			merged.ValuesYAML = ""
+		} else {
+			merged.ValuesYAML = *patch.ValuesYAML
+		}
 	}
 
 	// Validate the merged config (D3/D6). The API layer pre-checks for clean

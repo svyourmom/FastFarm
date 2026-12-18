@@ -157,10 +157,12 @@ function AddonCard({
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [valuesDraft, setValuesDraft] = useState(addon.values_yaml ?? '');
 
-  // Re-seed the values editor whenever the server state changes underneath.
+  // Re-seed the values editor only when the saved values or target addon
+  // change — NOT on every 30s CP status poll (which bumps updated_at and
+  // would wipe unsaved edits mid-typing).
   useEffect(() => {
     setValuesDraft(addon.values_yaml ?? '');
-  }, [addon.values_yaml, addon.updated_at]);
+  }, [addon.values_yaml, clusterId, addon.addon_id]);
 
   const patch = async (body: UpdateClusterAddonRequest, msg: string) => {
     setBusy(true);
@@ -797,7 +799,7 @@ function ClusterDetail({
                   )}
                 </td>
                 <td className="py-2 pr-3 font-mono text-slate-400">
-                  {m.node?.pinned_image_name ?? cluster.image_name ?? '—'}
+                  {m.image_name ?? m.node?.pinned_image_name ?? cluster.image_name ?? '—'}
                 </td>
                 <td className="py-2 pr-3 font-mono text-slate-400">{m.node?.k8s_node ?? '—'}</td>
                 <td className="py-2 text-right">

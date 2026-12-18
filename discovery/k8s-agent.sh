@@ -309,10 +309,13 @@ sanitize_msg() {
     printf "%s" "$1" | tr -d "\r\n" | sed "s/[\"\\\\]/ /g" | cut -c1-200
 }
 
-# hc_state echoes "<state> <message>" for a HelmChart release:
-#   ready      — the Available condition is True
-#   degraded   — the Available condition is False (message carries the reason)
-#   installing — the CR exists but the condition has not settled yet
+# hc_state echoes "<state> <message>" for a k3s HelmChart release.
+# k3s helm-controller sets .status.jobName on the HelmChart CR (it does not
+# populate .status.conditions on HelmChart itself); the actual install result
+# lives on that kube-system Job:
+#   ready      — the install Job has .status.succeeded >= 1
+#   degraded   — the install Job Failed condition is True (or failed >= 1)
+#   installing — the HelmChart CR exists, job still running or not created yet
 # Returns 1 with no output when the HelmChart CR is absent — the release is
 # not installed, so there is nothing to report for it.
 hc_state() {
@@ -320,13 +323,27 @@ hc_state() {
     if ! "$k3s_bin" kubectl -n kube-system get helmchart "$release" >/dev/null 2>&1; then
         return 1
     fi
-    state=$("$k3s_bin" kubectl -n kube-system get helmchart "$release" -o jsonpath="{.status.conditions[?(@.type==\"Available\")].status}" 2>/dev/null)
-    msg=$("$k3s_bin" kubectl -n kube-system get helmchart "$release" -o jsonpath="{.status.conditions[?(@.type==\"Available\")].message}" 2>/dev/null)
-    case "$state" in
-        True) printf "ready %s" "$(sanitize_msg "$msg")" ;;
-        False) printf "degraded %s" "$(sanitize_msg "$msg")" ;;
-        *) printf "installing %s" "$(sanitize_msg "$msg")" ;;
+    job=$("$k3s_bin" kubectl -n kube-system get helmchart "$release" -o jsonpath="{.status.jobName}" 2>/dev/null)
+    if [ -z "$job" ]; then
+        printf "installing waiting for helm-controller job"
+        return 0
+    fi
+    succeeded=$("$k3s_bin" kubectl -n kube-system get job "$job" -o jsonpath="{.status.succeeded}" 2>/dev/null)
+    case "$succeeded" in
+        [1-9]*)
+            printf "ready helm job %s succeeded" "$(sanitize_msg "$job")"
+            return 0
+            ;;
     esac
+    failed_cond=$("$k3s_bin" kubectl -n kube-system get job "$job" -o jsonpath="{.status.conditions[?(@.type==\"Failed\")].status}" 2>/dev/null)
+    failed_cnt=$("$k3s_bin" kubectl -n kube-system get job "$job" -o jsonpath="{.status.failed}" 2>/dev/null)
+    if [ "$failed_cond" = "True" ] || [ "${failed_cnt:-0}" -gt 0 ] 2>/dev/null; then
+        msg=$("$k3s_bin" kubectl -n kube-system get job "$job" -o jsonpath="{.status.conditions[?(@.type==\"Failed\")].message}" 2>/dev/null)
+        [ -n "$msg" ] || msg="helm job $job failed"
+        printf "degraded %s" "$(sanitize_msg "$msg")"
+        return 0
+    fi
+    printf "installing helm job %s running" "$(sanitize_msg "$job")"
 }
 
 # gpu_totals echoes "<nvidia> <amd>": the allocatable GPU counts summed across

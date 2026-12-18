@@ -133,17 +133,20 @@ func TestRenderNvidiaPreinstalled(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	docs := parseDocs(t, manifest)
-	if len(docs) != 2 {
-		t.Fatalf("expected Namespace + 1 HelmChart, got %d docs", len(docs))
+	if len(docs) != 1 {
+		t.Fatalf("expected 1 HelmChart, got %d docs", len(docs))
 	}
-	findDoc(t, docs, "Namespace", targetNamespace)
 	hc := findDoc(t, docs, "HelmChart", NvidiaRelease)
+	meta := hc["metadata"].(map[string]any)
+	if meta["namespace"] != helmChartNamespace {
+		t.Fatalf("unexpected HelmChart metadata.namespace: %v", meta["namespace"])
+	}
 	spec := hc["spec"].(map[string]any)
 	if spec["repo"] != NvidiaRepo || spec["chart"] != NvidiaChart || spec["version"] != NvidiaVersion {
 		t.Fatalf("unexpected pinned chart spec: %v", spec)
 	}
-	if spec["targetNamespace"] != targetNamespace {
-		t.Fatalf("unexpected targetNamespace: %v", spec["targetNamespace"])
+	if spec["targetNamespace"] != NvidiaNamespace || spec["createNamespace"] != true {
+		t.Fatalf("unexpected targetNamespace/createNamespace: %v / %v", spec["targetNamespace"], spec["createNamespace"])
 	}
 	values := parseValues(t, spec["valuesContent"].(string))
 	// D3: preinstalled => driver.enabled false, toolkit.enabled true.
@@ -208,14 +211,17 @@ func TestRenderAmdInTree(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	docs := parseDocs(t, manifest)
-	// Namespace + cert-manager prerequisite + AMD operator (D2).
-	if len(docs) != 3 {
-		t.Fatalf("expected Namespace + cert-manager + AMD HelmCharts, got %d docs", len(docs))
+	// cert-manager prerequisite + AMD operator (D2).
+	if len(docs) != 2 {
+		t.Fatalf("expected cert-manager + AMD HelmCharts, got %d docs", len(docs))
 	}
 	cm := findDoc(t, docs, "HelmChart", CertManagerRele)
 	cmSpec := cm["spec"].(map[string]any)
 	if cmSpec["repo"] != CertManagerRepo || cmSpec["chart"] != CertManagerChart || cmSpec["version"] != CertManagerVersion {
 		t.Fatalf("unexpected cert-manager spec: %v", cmSpec)
+	}
+	if cmSpec["targetNamespace"] != CertManagerNamespace || cmSpec["createNamespace"] != true {
+		t.Fatalf("unexpected cert-manager targetNamespace/createNamespace: %v / %v", cmSpec["targetNamespace"], cmSpec["createNamespace"])
 	}
 	cmValues := parseValues(t, cmSpec["valuesContent"].(string))
 	crds := cmValues["crds"].(map[string]any)
@@ -226,6 +232,9 @@ func TestRenderAmdInTree(t *testing.T) {
 	spec := hc["spec"].(map[string]any)
 	if spec["repo"] != AMDRepo || spec["chart"] != AMDChart || spec["version"] != AMDVersion {
 		t.Fatalf("unexpected AMD chart spec: %v", spec)
+	}
+	if spec["targetNamespace"] != AMDNamespace || spec["createNamespace"] != true {
+		t.Fatalf("unexpected AMD targetNamespace/createNamespace: %v / %v", spec["targetNamespace"], spec["createNamespace"])
 	}
 	values := parseValues(t, spec["valuesContent"].(string))
 	driver := values["deviceConfig"].(map[string]any)["spec"].(map[string]any)["driver"].(map[string]any)
@@ -259,19 +268,16 @@ func TestRenderBothOperators(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	docs := parseDocs(t, manifest)
-	// Namespace + NVIDIA + cert-manager + AMD = 4 docs, canonical order:
+	// NVIDIA + cert-manager + AMD = 3 docs, canonical order:
 	// NVIDIA before AMD (core.AllClusterAddonIDs), cert-manager first inside AMD.
-	if len(docs) != 4 {
-		t.Fatalf("expected 4 docs, got %d", len(docs))
+	if len(docs) != 3 {
+		t.Fatalf("expected 3 docs, got %d", len(docs))
 	}
-	order := []string{"Namespace", "HelmChart", "HelmChart", "HelmChart"}
+	names := []string{NvidiaRelease, CertManagerRele, AMDRelease}
 	for i, d := range docs {
-		if d["kind"] != order[i] {
-			t.Fatalf("doc %d: expected kind %s, got %s", i, order[i], d["kind"])
+		if d["kind"] != "HelmChart" {
+			t.Fatalf("doc %d: expected kind HelmChart, got %s", i, d["kind"])
 		}
-	}
-	names := []string{targetNamespace, NvidiaRelease, CertManagerRele, AMDRelease}
-	for i, d := range docs {
 		meta := d["metadata"].(map[string]any)
 		if meta["name"] != names[i] {
 			t.Fatalf("doc %d: expected name %s, got %v", i, names[i], meta["name"])

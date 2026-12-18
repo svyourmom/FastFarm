@@ -58,10 +58,17 @@ const (
 // /var/lib/rancher/k3s/server/manifests).
 const ManifestFileName = "fastfarm-addons.yaml"
 
-// targetNamespace is where every FastFarm HelmChart release is installed.
-// k3s always has kube-system; the bundle also carries the Namespace object
-// so the file is self-contained on any cluster.
-const targetNamespace = "kube-system"
+// helmChartNamespace is where k3s's helm-controller watches HelmChart CRs.
+// Each chart installs its own workloads into its standard targetNamespace
+// with createNamespace: true (never into kube-system, and never embedding a
+// Namespace/kube-system object that k3s's deploy controller would try to
+// prune when fastfarm-addons.yaml is deleted).
+const (
+	helmChartNamespace   = "kube-system"
+	NvidiaNamespace      = "gpu-operator"
+	AMDNamespace         = "kube-amd-gpu"
+	CertManagerNamespace = "cert-manager"
+)
 
 // Airgap mirror overrides (Track A): non-empty values replace the pinned
 // public repo URLs, e.g. for a private Harbor/Artifactory mirror.
@@ -105,7 +112,7 @@ func Render(addons []core.ClusterAddon) (manifest string, digest string, err err
 		return "", "", nil
 	}
 
-	docs := []map[string]any{namespaceDoc()}
+	var docs []map[string]any
 	// Canonical catalog order (core.AllClusterAddonIDs); the AMD section
 	// renders its cert-manager prerequisite first (D2).
 	for _, id := range core.AllClusterAddonIDs {
@@ -141,29 +148,16 @@ func Render(addons []core.ClusterAddon) (manifest string, digest string, err err
 	return manifest, hex.EncodeToString(sum[:]), nil
 }
 
-// namespaceDoc is the self-contained Namespace object so the manifest works
-// on any cluster (kube-system exists on every k3s; the object is idempotent).
-func namespaceDoc() map[string]any {
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "Namespace",
-		"metadata": map[string]any{
-			"name":   targetNamespace,
-			"labels": map[string]any{"app.kubernetes.io/managed-by": "fastfarm"},
-			"annotations": map[string]any{
-				"helm.sh/hook": "pre-install",
-			},
-		},
-	}
-}
-
-// helmChartDoc builds one helm.cattle.io/v1 HelmChart document.
-func helmChartDoc(release, repo, chart, version, valuesYAML string) map[string]any {
+// helmChartDoc builds one helm.cattle.io/v1 HelmChart document. The CR lives
+// in kube-system (where k3s's helm-controller watches it), while workloads
+// install into targetNS with createNamespace: true.
+func helmChartDoc(release, targetNS, repo, chart, version, valuesYAML string) map[string]any {
 	spec := map[string]any{
 		"repo":            repo,
 		"chart":           chart,
 		"version":         version,
-		"targetNamespace": targetNamespace,
+		"targetNamespace": targetNS,
+		"createNamespace": true,
 	}
 	if valuesYAML != "" {
 		spec["valuesContent"] = valuesYAML
@@ -173,7 +167,7 @@ func helmChartDoc(release, repo, chart, version, valuesYAML string) map[string]a
 		"kind":       "HelmChart",
 		"metadata": map[string]any{
 			"name":      release,
-			"namespace": targetNamespace,
+			"namespace": helmChartNamespace,
 		},
 		"spec": spec,
 	}
@@ -230,7 +224,7 @@ func nvidiaDoc(a core.ClusterAddon) (map[string]any, error) {
 	}
 	repo := repoOrEnv(NvidiaRepo, envNvidiaRepo)
 	version := chartVersionOrPinned(a.ChartVersion, NvidiaVersion)
-	return helmChartDoc(NvidiaRelease, repo, NvidiaChart, version, values), nil
+	return helmChartDoc(NvidiaRelease, NvidiaNamespace, repo, NvidiaChart, version, values), nil
 }
 
 // amdDocs renders the AMD section: the pinned cert-manager prerequisite
@@ -241,7 +235,7 @@ func amdDocs(a core.ClusterAddon) ([]map[string]any, error) {
 		return nil, fmt.Errorf("k8saddons: amd: driver mode %q not valid for %s", a.DriverMode, core.AddonAMDGPU)
 	}
 	cmRepo := repoOrEnv(CertManagerRepo, envCertManagerRep)
-	cmDoc := helmChartDoc(CertManagerRele, cmRepo, CertManagerChart, CertManagerVersion,
+	cmDoc := helmChartDoc(CertManagerRele, CertManagerNamespace, cmRepo, CertManagerChart, CertManagerVersion,
 		"crds:\n  enabled: true\n")
 
 	outOfTree := a.DriverMode == core.DriverModeKMM
@@ -261,7 +255,7 @@ func amdDocs(a core.ClusterAddon) ([]map[string]any, error) {
 	}
 	repo := repoOrEnv(AMDRepo, envAMDRepo)
 	version := chartVersionOrPinned(a.ChartVersion, AMDVersion)
-	amdDoc := helmChartDoc(AMDRelease, repo, AMDChart, version, values)
+	amdDoc := helmChartDoc(AMDRelease, AMDNamespace, repo, AMDChart, version, values)
 	return []map[string]any{cmDoc, amdDoc}, nil
 }
 
