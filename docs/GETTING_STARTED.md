@@ -9,7 +9,7 @@
 - A Linux host on the same Layer-2 network (VLAN/subnet) as the bare-metal nodes you want to boot.
 - Docker and Docker Compose v2 (`docker compose`).
 - At least one target node with PXE/Network Boot enabled in BIOS/UEFI. *(Mixed-arch PXE is supported: a single FastFarm host serves `x86_64` and `arm64` nodes — UEFI and Legacy BIOS — at the same time. See [MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md) for the router DHCP Option 93 setup.)*
-- An existing router/DHCP server configured to point PXE boot requests (DHCP Options `66` and `67`) at your FastFarm host IP.
+- An existing router/DHCP server configured to point PXE boot requests (DHCP Options `66` and `67`) at your FastFarm host IP — **or**, on a 2-NIC host with a dedicated isolated cluster switch, you can opt into FastFarm's built-in DHCP + DNS + NAT **Head-Node Mode** (`FF_DHCP_ENABLED=true`, off by default; see [DHCP_GATEWAY.md](./DHCP_GATEWAY.md)).
 
 ---
 
@@ -38,6 +38,18 @@ Start the container:
 ```bash
 docker compose up -d
 ```
+
+### Optional Docker Compose Environment Variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `FF_BIND_INTERFACE` | `""` *(auto-detect)* | Pin FastFarm to a specific LAN NIC (e.g. `enp3s0`) on multi-homed hosts. |
+| `FF_HTTP_PORT` | `8080` | TCP port for the Web UI, API, and iPXE HTTP boot/asset server. |
+| `FF_SSH_PUBKEY` | `""` *(unset)* | Operator SSH public key seeded on first boot and injected into nodes booting the default image. |
+| `FF_DATA_DIR` | `/data` | Persistent data root inside the container (mounted from `./data:/data`). |
+| `FF_IPXE_ARCH` | `$(uname -m)` | Override which architecture the legacy `ipxe.efi` alias serves (`x86_64` or `aarch64`). |
+
+*(For optional 2-NIC Head-Node Mode — built-in DHCP, DNS, and NAT on an isolated cluster NIC — see the `FF_DHCP_*` options and safety guardrails in [DHCP_GATEWAY.md](./DHCP_GATEWAY.md). For airgap Kubernetes GPU Operator chart mirrors, see `FF_HELM_*_REPO` in [KUBERNETES.md](./KUBERNETES.md).)*
 
 ### What Happens Automatically on Startup
 1. **Network Auto-Detection**: If `FF_BIND_INTERFACE` is not set, FastFarm automatically detects the host's primary LAN interface and IPv4 address (override with `FF_BIND_INTERFACE=enp3s0` if your host has multiple NICs).

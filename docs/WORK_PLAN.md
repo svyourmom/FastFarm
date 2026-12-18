@@ -253,7 +253,7 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 
 ### v2+ Roadmap Slices (from [DESIGN_SPEC.md §9](./DESIGN_SPEC.md#9-future-roadmap-v2))
 1. **Time Management (`/time`)** — Cluster time source of truth, per-node skew telemetry, stateless NTP config, opt-in hardware RTC sync.
-2. **Dual-Network, ProxyDHCP & Router Helpers** — Split management/provisioning interfaces + vendor router DHCP setup guides.
+2. **Built-In DHCP, DNS & NAT Gateway (2-NIC Head-Node Mode)** — Opt-in (`FF_DHCP_ENABLED=true`, off by default) managed `dnsmasq` DHCPv4 + Option 93 mixed-arch PXE + DNS forwarding + scoped IPv4 NAT masquerade on an explicit isolated cluster NIC (`FF_DHCP_INTERFACE`), guarded by five fail-closed rogue-DHCP protections. Design contract: [docs/DHCP_GATEWAY.md](./DHCP_GATEWAY.md); execution plan: [docs/PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md) (📝 planned, Rev 1; includes staged website `FF_*` config table & doc status syncs).
 3. **Node `warning` Flag & Diagnostics Boot** — Force dedicated diagnostics OS on flagged hardware.
 4. **Cross-Image Key Broker & Optional Auth/RBAC** — One-time boot-token secret delivery + optional login/roles.
 5. **Image Import/Export & Log Export** — QCOW2/raw ingest, `.tar.zst` bundles, filtered log export/shipping.

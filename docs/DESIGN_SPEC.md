@@ -384,9 +384,9 @@ services:
 
 ## 9. Future Roadmap (v2+)
 
-### 9.1 Dual-Network Support & Router DHCP/PXE Helpers
-- **Dual-Network Container Setup**: Support separating a management/LAN interface (Web UI, Git/OCI pulls) from an isolated cluster/provisioning interface (TFTP/PXE/image streaming), with optional built-in DHCP or ProxyDHCP on the provisioning network.
-- **Router Setup Assistance (PXE Page)**: Interactive vendor-specific setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and optional router API integrations to configure DHCP Options `66`/`67` directly from the **PXE Management** page.
+### 9.1 Dual-Network Support & Built-In DHCP/NAT Gateway
+- **Head-Node Mode (Opt-In Built-In DHCP + DNS + NAT)**: Support separating a management/upstream LAN interface (Web UI, Git/OCI pulls, outbound NAT) from an isolated cluster/provisioning interface (`FF_DHCP_INTERFACE`, never auto-detected) running a managed `dnsmasq` DHCPv4/Option-93/DNS server plus scoped IPv4 NAT masquerade — strictly off by default with five fail-closed safety guardrails. Design contract: [DHCP_GATEWAY.md](./DHCP_GATEWAY.md); execution plan: [PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md) (Rev 1, planned).
+- **Router Setup Assistance (PXE Page)**: Interactive vendor-specific setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and optional router API integrations to configure DHCP Options `66`/`67`/`93` directly from the **PXE Management** page.
 
 ### 9.2 Kubernetes (K8s) Cluster Bootstrapping
 
