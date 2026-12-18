@@ -531,7 +531,7 @@ func TestClusterStatusComputed(t *testing.T) {
 // covered by TestClusterNodeAssignment).
 func assignNode(t *testing.T, st core.Store, clusterID, mac string, role core.ClusterRole) {
 	t.Helper()
-	if _, err := st.AssignClusterNode(context.Background(), clusterID, mac, role); err != nil {
+	if _, err := st.AssignClusterNode(context.Background(), clusterID, mac, role, ""); err != nil {
 		t.Fatalf("assign %s to %s: %v", mac, clusterID, err)
 	}
 }

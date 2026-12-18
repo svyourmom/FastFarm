@@ -64,20 +64,25 @@ type Store interface {
 
 	// DeleteCluster removes the cluster and unassigns all its members (their
 	// cluster columns and k8s state are cleared, and their pin is cleared
-	// when it matches the cluster's image).
+	// when it matches the member's cluster image or the cluster's image).
+	// Add-on rows cascade-delete with the cluster (migration 004).
 	DeleteCluster(ctx context.Context, id string) error
 
 	// AssignClusterNode assigns the node with the given MAC to the cluster
 	// with an explicit role (D4). Enforces a single control-plane per
-	// cluster (ErrControlPlaneExists) and pins the node to the cluster's
-	// image when set (D5). Returns sql.ErrNoRows when the cluster or node
-	// is unknown, and an error for an invalid role.
-	AssignClusterNode(ctx context.Context, clusterID, mac string, role ClusterRole) (*Node, error)
+	// cluster (ErrControlPlaneExists) and pins the node to the effective
+	// image: imageID when set (per-node override, Slice B D5), else the
+	// cluster's image. The resolved image is also recorded in
+	// nodes.cluster_image_id so unassign can roll the pin back. Returns
+	// sql.ErrNoRows when the cluster or node is unknown, and an error for an
+	// invalid role.
+	AssignClusterNode(ctx context.Context, clusterID, mac string, role ClusterRole, imageID string) (*Node, error)
 
 	// UnassignClusterNode removes a node's membership: cluster_id,
-	// cluster_role, k8s_node and k8s_ready are cleared, and the pin is
-	// cleared when it matches the cluster's image. Returns sql.ErrNoRows
-	// when the cluster is unknown or the node is not a member of it.
+	// cluster_role, cluster_image_id, k8s_node and k8s_ready are cleared,
+	// and the pin is cleared when it matches the member's cluster image or
+	// the cluster's image. Returns sql.ErrNoRows when the cluster is unknown
+	// or the node is not a member of it.
 	UnassignClusterNode(ctx context.Context, clusterID, mac string) error
 
 	// ClusterMembers returns the cluster's member nodes with their roles.
@@ -117,6 +122,42 @@ type Store interface {
 	// non-empty kubeconfig blob — one query for the whole list view. Every
 	// cluster appears in the map (false when unset or empty).
 	ClusterKubeconfigFlags(ctx context.Context) (map[string]bool, error)
+
+	// --- Cluster add-ons (migration 004, docs/PLANS/kubernetes-gpu-operators.md) ---
+
+	// ListClusterAddons returns the cluster's persisted add-on rows ordered
+	// by addon_id. Addons without a row yet are absent — the API synthesizes
+	// catalog defaults for them. Returns sql.ErrNoRows when the cluster is
+	// unknown.
+	ListClusterAddons(ctx context.Context, clusterID string) ([]ClusterAddon, error)
+
+	// AllClusterAddons returns every persisted add-on row across all clusters
+	// in one pass (batching the list view). Clusters without add-on rows may
+	// be absent from the map.
+	AllClusterAddons(ctx context.Context) (map[string][]ClusterAddon, error)
+
+	// UpsertClusterAddon inserts or updates the cluster's config for the
+	// given addon and returns the stored row. Nil patch fields leave the
+	// stored config unchanged (defaults apply on a first write: the add-on's
+	// DefaultDriverMode). Any write that changes the config re-arms status:
+	// pending when the addon ends up enabled (the CP agent re-reports within
+	// one sync interval), disabled otherwise — clearing status message and
+	// GPU capacity so stale telemetry never survives a config change. An
+	// identical re-write is a no-op that preserves status. Returns
+	// sql.ErrNoRows when the cluster is unknown.
+	UpsertClusterAddon(ctx context.Context, clusterID string, addonID ClusterAddonID, patch ClusterAddonPatch) (*ClusterAddon, error)
+
+	// UpdateClusterAddonStatus records the observed state reported by the
+	// cluster's control-plane agent (D1). Only enabled addons have rows that
+	// accept updates; reports for disabled or unknown addons (or clusters)
+	// yield sql.ErrNoRows. Negative GPU capacities are clamped to zero.
+	UpdateClusterAddonStatus(ctx context.Context, clusterID string, report ClusterAddonStatusReport) error
+
+	// AllClusterGPUCounts counts, for every cluster, the members tagged
+	// #nvidia / #amd (D4 recommendation banner and list-card GPU badges) —
+	// one query for the whole list view. Clusters without GPU-tagged members
+	// may be absent from the map (absent means zero).
+	AllClusterGPUCounts(ctx context.Context) (map[string]ClusterGPUCounts, error)
 
 	// MarkK8sState records the k8s_node/k8s_ready fields reported by a
 	// cluster node's ready heartbeat (ReadyRequest). An empty k8sNode

@@ -159,8 +159,10 @@ func (s *Store) UpdateCluster(ctx context.Context, id string, patch core.Cluster
 
 // DeleteCluster removes the cluster row and unassigns all its members in one
 // transaction: members get their cluster columns and k8s state cleared, and
-// their pin is cleared when it matches the cluster's image (the nodes stay
-// otherwise untouched and rejoin the normal selection pool).
+// their pin is cleared when it matches the member's cluster image or the
+// cluster's image (the nodes stay otherwise untouched and rejoin the normal
+// selection pool). Add-on rows cascade-delete with the cluster (migration
+// 004, FK ON DELETE CASCADE).
 func (s *Store) DeleteCluster(ctx context.Context, id string) error {
 	if err := s.requireCluster(ctx, id); err != nil {
 		return err
@@ -177,13 +179,14 @@ func (s *Store) DeleteCluster(ctx context.Context, id string) error {
 	}
 
 	// Unassign every member: clear membership + k8s state; drop the pin only
-	// when it points at this cluster's image. The CASE comparison against a
-	// NULL image never matches, so a cluster without an image leaves pins
-	// alone.
+	// when it points at the member's cluster image or this cluster's image.
+	// The CASE comparisons against NULL never match, so unset images leave
+	// pins alone.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE nodes SET
-			cluster_id = NULL, cluster_role = NULL, k8s_node = NULL, k8s_ready = 0,
-			pinned_image_id = CASE WHEN pinned_image_id = ? THEN NULL ELSE pinned_image_id END
+			cluster_id = NULL, cluster_role = NULL, cluster_image_id = NULL,
+			k8s_node = NULL, k8s_ready = 0,
+			pinned_image_id = CASE WHEN pinned_image_id = ? OR pinned_image_id = cluster_image_id THEN NULL ELSE pinned_image_id END
 		WHERE cluster_id = ?`,
 		nullString(imageID.String), id); err != nil {
 		return fmt.Errorf("store: delete cluster %s: %w", id, err)
@@ -218,12 +221,15 @@ func scanCluster(row rowScanner) (core.Cluster, error) {
 
 // AssignClusterNode assigns the node with the given MAC to the cluster with
 // the given role (D4: explicit role). It enforces ErrControlPlaneExists when
-// a second control-plane would join, pins the node to the cluster's image
-// when set (D5), and clears stale k8s state so the node reports fresh once
-// it boots the cluster image. Re-assigning a node moves or refreshes the
-// membership (an existing control-plane re-assigned as control-plane is a
-// no-op refresh). Returns sql.ErrNoRows when the cluster or node is unknown.
-func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, role core.ClusterRole) (*core.Node, error) {
+// a second control-plane would join, records the effective image in
+// nodes.cluster_image_id and pins the node to it (imageID when set — the
+// per-node override, Slice B D5 — else the cluster's image; an existing pin
+// is kept only when neither is set), and clears stale k8s state so the node
+// reports fresh once it boots the cluster image. Re-assigning a node moves or
+// refreshes the membership (an existing control-plane re-assigned as
+// control-plane is a no-op refresh). Returns sql.ErrNoRows when the cluster
+// or node is unknown.
+func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, role core.ClusterRole, imageID string) (*core.Node, error) {
 	nmac, err := normalizeMAC(mac)
 	if err != nil {
 		return nil, err
@@ -238,13 +244,21 @@ func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, ro
 	}
 	defer tx.Rollback()
 
-	// The cluster must exist; its image drives the pin (D5).
-	var imageID sql.NullString
-	if err := tx.QueryRowContext(ctx, `SELECT image_id FROM clusters WHERE id = ?`, clusterID).Scan(&imageID); err != nil {
+	// The cluster must exist; its image is the pin fallback (D5).
+	var clusterImageID sql.NullString
+	if err := tx.QueryRowContext(ctx, `SELECT image_id FROM clusters WHERE id = ?`, clusterID).Scan(&clusterImageID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, sql.ErrNoRows
 		}
 		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
+	}
+
+	// Resolve the effective image: the per-node override wins (D5), else the
+	// cluster image. The FK on nodes.cluster_image_id / pinned_image_id
+	// rejects unknown image IDs (the API layer checks first for clean 400s).
+	effectiveImage := imageID
+	if effectiveImage == "" {
+		effectiveImage = clusterImageID.String
 	}
 
 	// Single control-plane per cluster (D4). The node's own current
@@ -272,14 +286,16 @@ func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, ro
 		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
 	}
 
-	// Set membership, clear stale k8s state, and pin to the cluster image
-	// when the cluster has one (COALESCE keeps any existing pin otherwise).
+	// Set membership (recording the effective image for pin rollback on
+	// unassign), clear stale k8s state, and pin to the effective image when
+	// there is one (COALESCE keeps any existing pin otherwise).
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE nodes SET
-			cluster_id = ?, cluster_role = ?, k8s_node = NULL, k8s_ready = 0,
+			cluster_id = ?, cluster_role = ?, cluster_image_id = ?,
+			k8s_node = NULL, k8s_ready = 0,
 			pinned_image_id = COALESCE(?, pinned_image_id)
 		WHERE id = ?`,
-		clusterID, string(role), nullString(imageID.String), nodeID); err != nil {
+		clusterID, string(role), nullString(effectiveImage), nullString(effectiveImage), nodeID); err != nil {
 		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -289,17 +305,24 @@ func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, ro
 }
 
 // UnassignClusterNode removes a node's membership from the cluster:
-// cluster_id, cluster_role, k8s_node and k8s_ready are cleared, and the pin
-// is cleared when it matches the cluster's image (the node rejoins the
-// normal selection pool). Returns sql.ErrNoRows when the cluster is unknown
-// or the node is not a member of it.
+// cluster_id, cluster_role, cluster_image_id, k8s_node and k8s_ready are
+// cleared, and the pin is cleared when it matches the member's cluster image
+// or the cluster's image (the node rejoins the normal selection pool; a pin
+// set independently of the cluster survives). Returns sql.ErrNoRows when the
+// cluster is unknown or the node is not a member of it.
 func (s *Store) UnassignClusterNode(ctx context.Context, clusterID, mac string) error {
 	nmac, err := normalizeMAC(mac)
 	if err != nil {
 		return err
 	}
-	var imageID sql.NullString
-	if err := s.db.QueryRowContext(ctx, `SELECT image_id FROM clusters WHERE id = ?`, clusterID).Scan(&imageID); err != nil {
+	// One lookup for both pin-rollback candidates: the member's recorded
+	// cluster image (Slice B D5) and the cluster's own image. A missing row
+	// means the cluster is unknown or the node is not a member of it.
+	var memberImageID, clusterImageID sql.NullString
+	if err := s.db.QueryRowContext(ctx, `
+		SELECT n.cluster_image_id, c.image_id
+		FROM nodes n JOIN clusters c ON c.id = n.cluster_id
+		WHERE n.mac = ? AND n.cluster_id = ?`, nmac, clusterID).Scan(&memberImageID, &clusterImageID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return sql.ErrNoRows
 		}
@@ -307,10 +330,11 @@ func (s *Store) UnassignClusterNode(ctx context.Context, clusterID, mac string) 
 	}
 	res, err := s.db.ExecContext(ctx, `
 		UPDATE nodes SET
-			cluster_id = NULL, cluster_role = NULL, k8s_node = NULL, k8s_ready = 0,
-			pinned_image_id = CASE WHEN pinned_image_id = ? THEN NULL ELSE pinned_image_id END
+			cluster_id = NULL, cluster_role = NULL, cluster_image_id = NULL,
+			k8s_node = NULL, k8s_ready = 0,
+			pinned_image_id = CASE WHEN pinned_image_id = ? OR pinned_image_id = ? THEN NULL ELSE pinned_image_id END
 		WHERE mac = ? AND cluster_id = ?`,
-		nullString(imageID.String), nmac, clusterID)
+		nullString(memberImageID.String), nullString(clusterImageID.String), nmac, clusterID)
 	if err != nil {
 		return fmt.Errorf("store: unassign node %s: %w", nmac, err)
 	}

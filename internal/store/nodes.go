@@ -15,7 +15,7 @@ import (
 // nodeColumns is the explicit column list for every nodes SELECT (order
 // matters for scanNode).
 const nodeColumns = `id, mac, system_uuid, hostname, arch, status, ip_address,
-	pinned_image_id, last_booted_image_id, cluster_id, cluster_role, k8s_node, k8s_ready,
+	pinned_image_id, last_booted_image_id, cluster_id, cluster_role, cluster_image_id, k8s_node, k8s_ready,
 	clock_offset_ms, clock_tz, rtc_utc,
 	last_seen_at, created_at`
 
@@ -211,6 +211,7 @@ func scanNode(row rowScanner) (*core.Node, error) {
 		systemUUID, hostname, ipAddress sql.NullString
 		pinned, lastBooted, lastSeen    sql.NullString
 		clusterID, clusterRole          sql.NullString
+		clusterImageID                  sql.NullString
 		k8sNode                         sql.NullString
 		k8sReady                        int64
 		clockOffset                     sql.NullInt64
@@ -220,7 +221,7 @@ func scanNode(row rowScanner) (*core.Node, error) {
 	)
 	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status,
 		&ipAddress, &pinned, &lastBooted,
-		&clusterID, &clusterRole, &k8sNode, &k8sReady,
+		&clusterID, &clusterRole, &clusterImageID, &k8sNode, &k8sReady,
 		&clockOffset, &clockTZ, &rtcUTC, &lastSeen, &createdAt); err != nil {
 		return nil, err
 	}
@@ -232,6 +233,7 @@ func scanNode(row rowScanner) (*core.Node, error) {
 	n.LastBootedImageID = lastBooted.String
 	n.ClusterID = clusterID.String
 	n.ClusterRole = core.ClusterRole(clusterRole.String)
+	n.ClusterImageID = clusterImageID.String
 	n.K8sNode = k8sNode.String
 	n.K8sReady = k8sReady != 0
 	if clockOffset.Valid {

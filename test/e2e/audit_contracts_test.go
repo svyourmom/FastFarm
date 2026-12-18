@@ -38,14 +38,19 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		{core.GitRepoListResponse{}, "GitRepoListResponse", 1},
 		{core.ErrorResponse{}, "ErrorResponse", 1},
 		// Clustering Slice A (docs/PLANS/kubernetes-clustering.md Track 0).
-		{core.ClusterDTO{}, "ClusterDTO", 11},
-		{core.ClusterNodeDTO{}, "ClusterNodeDTO", 4},
+		{core.ClusterDTO{}, "ClusterDTO", 14},
+		{core.ClusterNodeDTO{}, "ClusterNodeDTO", 6},
 		{core.CreateClusterRequest{}, "CreateClusterRequest", 2},
 		{core.UpdateClusterRequest{}, "UpdateClusterRequest", 3},
-		{core.ClusterNodeRequest{}, "ClusterNodeRequest", 2},
+		{core.ClusterNodeRequest{}, "ClusterNodeRequest", 3},
 		{core.ClusterAssignmentDTO{}, "ClusterAssignmentDTO", 5},
 		{core.ClusterListResponse{}, "ClusterListResponse", 1},
 		{core.ClusterNodesResponse{}, "ClusterNodesResponse", 1},
+		// Clustering Slice B (docs/PLANS/kubernetes-gpu-operators.md Track 0).
+		{core.ClusterAddonDTO{}, "ClusterAddonDTO", 9},
+		{core.UpdateClusterAddonRequest{}, "UpdateClusterAddonRequest", 4},
+		{core.AddonStatusReportDTO{}, "AddonStatusReportDTO", 4},
+		{core.AddonStatusUpdateRequest{}, "AddonStatusUpdateRequest", 1},
 		// Time management (docs/DESIGN_SPEC.md §9.8).
 		{core.TimeSettingsDTO{}, "TimeSettingsDTO", 3},
 		{core.UpdateTimeSettingsRequest{}, "UpdateTimeSettingsRequest", 3},

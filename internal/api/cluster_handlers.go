@@ -196,13 +196,23 @@ func (s *Server) handleDeleteCluster(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListClusterNodes answers GET /api/v1/clusters/{id}/nodes: the
-// membership table (MAC + role + node liveness summary).
+// membership table (MAC + role + node liveness summary + effective boot
+// image, Slice B D5).
 func (s *Server) handleListClusterNodes(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
-	members, err := s.st.ClusterMembers(ctx, r.PathValue("id"))
+	clusterID := r.PathValue("id")
+	members, err := s.st.ClusterMembers(ctx, clusterID)
 	if notFound(w, err) {
 		return
 	}
+	// The cluster image is the fallback for members without a per-node
+	// override (COALESCE semantics, mirrored from the store).
+	cluster, err := s.st.GetClusterByID(ctx, clusterID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	imageNames := map[string]string{}
 	dtos := make([]core.ClusterNodeDTO, 0, len(members))
 	for _, m := range members {
 		nodeDTO, err := s.nodeDTO(ctx, m.Node, false)
@@ -210,12 +220,34 @@ func (s *Server) handleListClusterNodes(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusInternalServerError, "%v", err)
 			return
 		}
-		dtos = append(dtos, core.ClusterNodeDTO{
+		dto := core.ClusterNodeDTO{
 			MAC:          m.Node.MAC,
 			Role:         m.Role,
 			Node:         &nodeDTO,
 			ClockWarning: core.ClockSkewWarning(m.Node.ClockOffsetMS),
-		})
+		}
+		// Effective boot image (Slice B D5): the member's override when
+		// set, else the cluster image.
+		imageID := m.Node.ClusterImageID
+		if imageID == "" {
+			imageID = cluster.ImageID
+		}
+		if imageID != "" {
+			name, ok := imageNames[imageID]
+			if !ok {
+				name = ""
+				if img, err := s.st.GetImageByID(ctx, imageID); err == nil {
+					name = img.Name
+				} else if !errors.Is(err, sql.ErrNoRows) {
+					writeError(w, http.StatusInternalServerError, "%v", err)
+					return
+				}
+				imageNames[imageID] = name
+			}
+			dto.ImageID = imageID
+			dto.ImageName = name
+		}
+		dtos = append(dtos, dto)
 	}
 	writeJSON(w, http.StatusOK, core.ClusterNodesResponse{Nodes: dtos})
 }
@@ -247,6 +279,8 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 	// arch mismatches at assignment time. Fail closed: every lookup error is
 	// surfaced (404 for a missing row, 500 otherwise) instead of being
 	// swallowed, which would silently downgrade the guard to "allow".
+	// A per-node override (Slice B D5, e.g. a CPU control-plane image for a
+	// cluster of GPU workers) is validated the same way as the cluster image.
 	cluster, err := s.st.GetClusterByID(ctx, clusterID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -256,16 +290,22 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
-	if cluster.ImageID != "" {
-		img, err := s.st.GetImageByID(ctx, cluster.ImageID)
+	effectiveImageID := req.ImageID
+	if effectiveImageID == "" {
+		effectiveImageID = cluster.ImageID
+	}
+	imgName := ""
+	if effectiveImageID != "" {
+		img, err := s.st.GetImageByID(ctx, effectiveImageID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
-				writeError(w, http.StatusNotFound, "cluster image %q not found", cluster.ImageID)
+				writeError(w, http.StatusNotFound, "image %q not found", effectiveImageID)
 			} else {
 				writeError(w, http.StatusInternalServerError, "%v", err)
 			}
 			return
 		}
+		imgName = img.Name
 		if img.Arch != "" {
 			target, err := s.st.GetNodeByMAC(ctx, mac)
 			if err != nil {
@@ -281,14 +321,14 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 				nodeArch, okN := core.NormalizeArch(target.Arch)
 				if okI && okN && imgArch != nodeArch {
 					writeError(w, http.StatusBadRequest,
-						"node %s (%s) does not match cluster image %q architecture (%s)",
+						"node %s (%s) does not match image %q architecture (%s)",
 						mac, nodeArch, img.Name, imgArch)
 					return
 				}
 			}
 		}
 	}
-	node, err := s.st.AssignClusterNode(ctx, clusterID, mac, req.Role)
+	node, err := s.st.AssignClusterNode(ctx, clusterID, mac, req.Role, req.ImageID)
 	if err != nil {
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
@@ -318,6 +358,8 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 		MAC:          node.MAC,
 		Role:         node.ClusterRole,
 		Node:         &nodeDTO,
+		ImageID:      node.ClusterImageID,
+		ImageName:    imgName,
 		ClockWarning: clockWarning,
 	})
 }

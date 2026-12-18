@@ -229,6 +229,160 @@ var (
 	ErrClusterNameTaken = errors.New("core: cluster name already in use")
 )
 
+// --- Kubernetes GPU add-ons (docs/PLANS/kubernetes-gpu-operators.md, migration 004) ----
+
+// ClusterAddonID identifies a curated cluster add-on (cluster_addons.addon_id).
+// Slice B ships a typed two-operator catalog (D2); a generic Helm marketplace
+// is explicitly out of scope.
+type ClusterAddonID string
+
+const (
+	// AddonNvidiaGPU is the NVIDIA GPU Operator (CUDA): device plugin,
+	// container toolkit, and DCGM exporter via the pinned gpu-operator chart.
+	AddonNvidiaGPU ClusterAddonID = "nvidia-gpu-operator"
+	// AddonAMDGPU is the AMD GPU Operator (ROCm): device plugin and exporter
+	// via the pinned gpu-operator chart, with cert-manager auto-rendered as a
+	// prerequisite in the same manifest bundle (D2).
+	AddonAMDGPU ClusterAddonID = "amd-gpu-operator"
+)
+
+// AllClusterAddonIDs lists the catalog add-on IDs in canonical order.
+var AllClusterAddonIDs = []ClusterAddonID{AddonNvidiaGPU, AddonAMDGPU}
+
+// Valid reports whether id is a recognized cluster add-on ID.
+func (id ClusterAddonID) Valid() bool {
+	switch id {
+	case AddonNvidiaGPU, AddonAMDGPU:
+		return true
+	}
+	return false
+}
+
+// AddonDriverMode selects how a cluster's GPU kernel driver is provided
+// (cluster_addons.driver_mode, D3). Stateless PXE-booted nodes should keep
+// host-provided drivers: compiling kernel modules in tmpfs on every reboot
+// takes minutes and gigabytes.
+type AddonDriverMode string
+
+const (
+	// DriverModePreinstalled (NVIDIA default) expects the host image to ship
+	// the NVIDIA driver; the operator runs with driver.enabled=false and
+	// toolkit.enabled=true.
+	DriverModePreinstalled AddonDriverMode = "preinstalled"
+	// DriverModeOperator (NVIDIA) lets the operator build and manage the
+	// driver (driver.enabled=true) — for nodes with kernel headers but no
+	// pre-installed driver.
+	DriverModeOperator AddonDriverMode = "operator"
+	// DriverModeInTree (AMD default) uses the kernel's in-tree amdgpu driver
+	// plus firmware (deviceConfig driver.enable=false, no blacklist).
+	DriverModeInTree AddonDriverMode = "in-tree"
+	// DriverModeKMM (AMD) deploys KernelModuleManagement for out-of-tree ROCm
+	// DKMS builds — for Instinct-class GPUs (driver.enable=true).
+	DriverModeKMM AddonDriverMode = "kmm"
+)
+
+// ValidFor reports whether m is a driver mode the given add-on supports.
+func (m AddonDriverMode) ValidFor(addon ClusterAddonID) bool {
+	switch addon {
+	case AddonNvidiaGPU:
+		return m == DriverModePreinstalled || m == DriverModeOperator
+	case AddonAMDGPU:
+		return m == DriverModeInTree || m == DriverModeKMM
+	}
+	return false
+}
+
+// DefaultDriverMode returns the add-on's default driver mode (D3), or "" for
+// an unknown add-on.
+func DefaultDriverMode(addon ClusterAddonID) AddonDriverMode {
+	switch addon {
+	case AddonNvidiaGPU:
+		return DriverModePreinstalled
+	case AddonAMDGPU:
+		return DriverModeInTree
+	}
+	return ""
+}
+
+// AddonStatus is the reconciled state of a cluster add-on
+// (cluster_addons.status). Config writes re-arm it to pending/disabled; the
+// control-plane agent's status reports (D1) move it through installing →
+// ready/degraded. Unlike node heartbeat liveness it is persisted, because
+// Helm chart reconciliation state lives inside Kubernetes, not in SQLite.
+type AddonStatus string
+
+const (
+	// AddonDisabled: the add-on is not enabled on the cluster.
+	AddonDisabled AddonStatus = "disabled"
+	// AddonPending: enabled, but the control-plane agent has not confirmed
+	// the rendered manifest yet (or a config change awaits re-sync).
+	AddonPending AddonStatus = "pending"
+	// AddonInstalling: the agent observes the HelmChart release installing.
+	AddonInstalling AddonStatus = "installing"
+	// AddonReady: the HelmChart release is deployed and healthy.
+	AddonReady AddonStatus = "ready"
+	// AddonDegraded: the agent observes a failing release; StatusMessage
+	// carries the detail.
+	AddonDegraded AddonStatus = "degraded"
+)
+
+// Valid reports whether s is a recognized add-on status.
+func (s AddonStatus) Valid() bool {
+	switch s {
+	case AddonDisabled, AddonPending, AddonInstalling, AddonReady, AddonDegraded:
+		return true
+	}
+	return false
+}
+
+// ClusterAddon is one cluster's configuration of a catalog add-on
+// (cluster_addons table, migration 004). The config fields (Enabled,
+// DriverMode, ChartVersion, ValuesYAML) are operator-managed via
+// UpsertClusterAddon; the status fields are server/agent-managed
+// (UpdateClusterAddonStatus, D1). An empty ChartVersion means "use the
+// renderer's pinned catalog default".
+type ClusterAddon struct {
+	ClusterID     string          `json:"cluster_id"`
+	AddonID       ClusterAddonID  `json:"addon_id"`
+	Enabled       bool            `json:"enabled"`
+	DriverMode    AddonDriverMode `json:"driver_mode"`
+	ChartVersion  string          `json:"chart_version,omitempty"`
+	ValuesYAML    string          `json:"values_yaml,omitempty"` // ≤ 32 KB, validated YAML (D6)
+	Status        AddonStatus     `json:"status"`
+	StatusMessage string          `json:"status_message,omitempty"`
+	GPUCapacity   int             `json:"gpu_capacity"` // allocatable GPUs reported by the CP agent
+	UpdatedAt     time.Time       `json:"updated_at"`
+}
+
+// ClusterAddonPatch carries optional add-on config updates (nil = leave the
+// stored value unchanged). Applied by UpsertClusterAddon; a nil DriverMode on
+// a first write falls back to DefaultDriverMode.
+type ClusterAddonPatch struct {
+	Enabled      *bool
+	DriverMode   *AddonDriverMode
+	ChartVersion *string // "" selects the pinned catalog default
+	ValuesYAML   *string // "" clears the override
+}
+
+// ClusterAddonStatusReport is one add-on's observed state, posted by the
+// cluster's control-plane agent (POST .../addons/status?mac=, D1).
+// GPUCapacity is the sum of the add-on's device-plugin resource across Ready
+// nodes.
+type ClusterAddonStatusReport struct {
+	AddonID       ClusterAddonID `json:"addon_id"`
+	Status        AddonStatus    `json:"status"`
+	StatusMessage string         `json:"status_message,omitempty"`
+	GPUCapacity   int            `json:"gpu_capacity"`
+}
+
+// ClusterGPUCounts counts a cluster's GPU-tagged members (D4): how many carry
+// the #nvidia / #amd Discovery tags. It backs the ClusterDTO recommendation
+// banner and the cluster list cards' GPU badges.
+type ClusterGPUCounts struct {
+	Nvidia int
+	AMD    int
+}
+
 // --- Architecture -----------------------------------------------------------------
 
 // Supported architectures for node and image records (nodes.arch,
@@ -295,6 +449,13 @@ type Node struct {
 	// empty when the node is not assigned to a cluster.
 	ClusterID   string      `json:"cluster_id,omitempty"`
 	ClusterRole ClusterRole `json:"cluster_role,omitempty"`
+
+	// ClusterImageID is the image this membership boots (migration 004,
+	// docs/PLANS/kubernetes-gpu-operators.md D5): the per-node override when
+	// the node was assigned with one, else the cluster's image. Empty when
+	// unassigned or when neither is set. The effective image for display is
+	// COALESCE(cluster_image_id, clusters.image_id).
+	ClusterImageID string `json:"cluster_image_id,omitempty"`
 
 	// K8s state reported by cluster nodes' ready heartbeats
 	// (ReadyRequest.k8s_node/.k8s_ready). K8sReady is true once the node has

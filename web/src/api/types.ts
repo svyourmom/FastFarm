@@ -56,6 +56,15 @@ export type ClusterRole = 'control-plane' | 'worker';
 /** ClusterStatus — computed cluster health (D6); derived on read, never stored. */
 export type ClusterStatus = 'provisioning' | 'forming' | 'ready';
 
+/** ClusterAddonID — curated cluster add-on catalog (Slice B D2); typed, no marketplace. */
+export type ClusterAddonID = 'nvidia-gpu-operator' | 'amd-gpu-operator';
+
+/** AddonDriverMode — how a cluster's GPU kernel driver is provided (Slice B D3). */
+export type AddonDriverMode = 'preinstalled' | 'operator' | 'in-tree' | 'kmm';
+
+/** AddonStatus — reconciled state of a cluster add-on; persisted from CP telemetry (D1). */
+export type AddonStatus = 'disabled' | 'pending' | 'installing' | 'ready' | 'degraded';
+
 // ---------------------------------------------------------------------------
 // Boot & discovery (node-facing) — dto.go
 // ---------------------------------------------------------------------------
@@ -262,6 +271,12 @@ export interface ClusterDTO {
   /** online workers */
   worker_ready: number;
   has_kubeconfig: boolean;
+  /** nvidia_nodes,omitempty — members tagged #nvidia (Slice B D4); omitted when zero */
+  nvidia_nodes?: number;
+  /** amd_nodes,omitempty — members tagged #amd (Slice B D4); omitted when zero */
+  amd_nodes?: number;
+  /** addons,omitempty — every catalog entry with defaults synthesized for rowless addons */
+  addons?: ClusterAddonDTO[];
   created_at: string;
 }
 
@@ -271,6 +286,10 @@ export interface ClusterNodeDTO {
   role: ClusterRole;
   /** node,omitempty — liveness/hardware summary */
   node?: NodeDTO;
+  /** image_id,omitempty — effective boot image: the member's override when set, else the cluster's (Slice B D5) */
+  image_id?: string;
+  /** image_name,omitempty — display name of the effective boot image */
+  image_name?: string;
   /** clock_warning,omitempty — K8s clock-skew preflight (§9.2); empty when synced or never reported */
   clock_warning?: string;
 }
@@ -293,6 +312,8 @@ export interface UpdateClusterRequest {
 export interface ClusterNodeRequest {
   mac: string;
   role: ClusterRole;
+  /** image_id,omitempty — per-node boot image override (Slice B D5); falls back to the cluster image */
+  image_id?: string;
 }
 
 /** ClusterAssignmentDTO — node-facing cluster config (D2), GET /api/v1/nodes/{mac}/cluster-config. Carries the full join token — only assigned nodes fetch it, MAC-keyed. */
@@ -313,6 +334,51 @@ export interface ClusterListResponse {
 /** ClusterNodesResponse — wraps GET /api/v1/clusters/{id}/nodes. */
 export interface ClusterNodesResponse {
   nodes: ClusterNodeDTO[];
+}
+
+/**
+ * Cluster add-ons (Slice B, docs/PLANS/kubernetes-gpu-operators.md).
+ * ClusterAddonDTO — one cluster add-on config: operator-managed fields plus
+ * the agent-reported status (D1/D6).
+ */
+export interface ClusterAddonDTO {
+  addon_id: ClusterAddonID;
+  enabled: boolean;
+  driver_mode: AddonDriverMode;
+  /** chart_version,omitempty — "" selects the renderer's pinned catalog default */
+  chart_version?: string;
+  /** values_yaml,omitempty — optional Helm values override (≤ 32 KB, D6) */
+  values_yaml?: string;
+  status: AddonStatus;
+  /** status_message,omitempty — agent-reported detail (e.g. degraded reasons) */
+  status_message?: string;
+  /** allocatable GPUs reported by the CP agent */
+  gpu_capacity: number;
+  updated_at: string;
+}
+
+/** UpdateClusterAddonRequest — PUT /api/v1/clusters/{id}/addons/{addon_id} body. Nil fields left unchanged. */
+export interface UpdateClusterAddonRequest {
+  enabled?: boolean;
+  driver_mode?: AddonDriverMode;
+  /** chart_version — "" selects the pinned catalog default */
+  chart_version?: string;
+  /** values_yaml — "" clears the override */
+  values_yaml?: string;
+}
+
+/** AddonStatusReportDTO — one add-on's observed state inside an AddonStatusUpdateRequest (Go type alias of ClusterAddonStatusReport). */
+export interface AddonStatusReportDTO {
+  addon_id: ClusterAddonID;
+  status: AddonStatus;
+  /** status_message,omitempty */
+  status_message?: string;
+  gpu_capacity: number;
+}
+
+/** AddonStatusUpdateRequest — POST /api/v1/clusters/{id}/addons/status body posted by the CP k8s-agent (D1). */
+export interface AddonStatusUpdateRequest {
+  addons: AddonStatusReportDTO[];
 }
 
 // ---------------------------------------------------------------------------

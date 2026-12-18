@@ -26,7 +26,7 @@ func mustCreateCluster(t *testing.T, s *Store, name string) *core.Cluster {
 // on error.
 func mustAssign(t *testing.T, s *Store, c *core.Cluster, mac string, role core.ClusterRole) *core.Node {
 	t.Helper()
-	n, err := s.AssignClusterNode(context.Background(), c.ID, mac, role)
+	n, err := s.AssignClusterNode(context.Background(), c.ID, mac, role, "")
 	if err != nil {
 		t.Fatalf("AssignClusterNode(cluster %s, mac %q, role %q): %v", c.ID, mac, role, err)
 	}
@@ -238,7 +238,7 @@ func TestAssignClusterNode(t *testing.T) {
 	}
 
 	// A second control-plane is rejected (D4).
-	_, err = s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:02", core.RoleControlPlane)
+	_, err = s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:02", core.RoleControlPlane, "")
 	if !errors.Is(err, core.ErrControlPlaneExists) {
 		t.Fatalf("second CP: err = %v, want ErrControlPlaneExists", err)
 	}
@@ -251,20 +251,20 @@ func TestAssignClusterNode(t *testing.T) {
 
 	// Re-assigning the existing control-plane as control-plane refreshes
 	// without tripping the single-CP rule.
-	if _, err := s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:01", core.RoleControlPlane); err != nil {
+	if _, err := s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:01", core.RoleControlPlane, ""); err != nil {
 		t.Fatalf("re-assign same CP: %v", err)
 	}
 
 	// Invalid role.
-	if _, err := s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:02", core.ClusterRole("boss")); err == nil {
+	if _, err := s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:02", core.ClusterRole("boss"), ""); err == nil {
 		t.Fatal("invalid role accepted, want error")
 	}
 
 	// Unknown cluster / node.
-	if _, err := s.AssignClusterNode(ctx, "nope", "aa:bb:cc:dd:ee:02", core.RoleWorker); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.AssignClusterNode(ctx, "nope", "aa:bb:cc:dd:ee:02", core.RoleWorker, ""); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("assign to unknown cluster: err = %v, want sql.ErrNoRows", err)
 	}
-	if _, err := s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:99", core.RoleWorker); !errors.Is(err, sql.ErrNoRows) {
+	if _, err := s.AssignClusterNode(ctx, c.ID, "aa:bb:cc:dd:ee:99", core.RoleWorker, ""); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("assign unknown node: err = %v, want sql.ErrNoRows", err)
 	}
 }

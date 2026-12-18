@@ -144,7 +144,18 @@ type ClusterDTO struct {
 	CPOnline      bool          `json:"cp_online"`
 	WorkerReady   int           `json:"worker_ready"` // online workers
 	HasKubeconfig bool          `json:"has_kubeconfig"`
-	CreatedAt     time.Time     `json:"created_at"`
+
+	// GPU member counts (docs/PLANS/kubernetes-gpu-operators.md D4): members
+	// carrying the #nvidia / #amd Discovery tags — the Clustering page's
+	// one-click operator recommendation banner. Omitted when zero.
+	NvidiaNodes int `json:"nvidia_nodes,omitempty"`
+	AMDNodes    int `json:"amd_nodes,omitempty"`
+
+	// Addons is the cluster's add-on view (Slice B): every catalog entry,
+	// with defaults synthesized for add-ons that have no stored row yet.
+	Addons []ClusterAddonDTO `json:"addons,omitempty"`
+
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // ClusterNodeDTO is one membership row: the node's MAC, its cluster role, and
@@ -153,6 +164,11 @@ type ClusterNodeDTO struct {
 	MAC  string      `json:"mac"`
 	Role ClusterRole `json:"role"`
 	Node *NodeDTO    `json:"node,omitempty"` // liveness/hardware summary
+
+	// Effective boot image for this membership (Slice B D5): the member's
+	// cluster_image_id override when set, else the cluster's image.
+	ImageID   string `json:"image_id,omitempty"`
+	ImageName string `json:"image_name,omitempty"`
 
 	// ClockWarning is the K8s clock-skew preflight (docs/DESIGN_SPEC.md
 	// §9.2): set when the member reports significant drift that could
@@ -181,6 +197,12 @@ type UpdateClusterRequest struct {
 type ClusterNodeRequest struct {
 	MAC  string      `json:"mac"`
 	Role ClusterRole `json:"role"`
+
+	// ImageID optionally overrides the cluster image for this member
+	// (Slice B D5): a lightweight CPU control plane can manage GPU workers
+	// on Ubuntu images. Empty falls back to the cluster's image; the handler
+	// still enforces image existence and node.Arch == image.Arch.
+	ImageID string `json:"image_id,omitempty"`
 }
 
 // ClusterAssignmentDTO is the node-facing cluster config (D2), served at
@@ -203,6 +225,44 @@ type ClusterListResponse struct {
 // ClusterNodesResponse wraps GET /api/v1/clusters/{id}/nodes (envelope convention).
 type ClusterNodesResponse struct {
 	Nodes []ClusterNodeDTO `json:"nodes"`
+}
+
+// --- Cluster add-ons (docs/PLANS/kubernetes-gpu-operators.md Slice B) ------------
+
+// ClusterAddonDTO is the wire representation of one cluster add-on config:
+// operator-managed fields plus the agent-reported status (D1/D6).
+type ClusterAddonDTO struct {
+	AddonID       ClusterAddonID  `json:"addon_id"`
+	Enabled       bool            `json:"enabled"`
+	DriverMode    AddonDriverMode `json:"driver_mode"`
+	ChartVersion  string          `json:"chart_version,omitempty"` // "" = pinned catalog default
+	ValuesYAML    string          `json:"values_yaml,omitempty"`
+	Status        AddonStatus     `json:"status"`
+	StatusMessage string          `json:"status_message,omitempty"`
+	GPUCapacity   int             `json:"gpu_capacity"`
+	UpdatedAt     time.Time       `json:"updated_at"`
+}
+
+// UpdateClusterAddonRequest is the PUT
+// /api/v1/clusters/{id}/addons/{addon_id} body. Nil fields are left unchanged
+// (UpdateClusterRequest precedent); values_yaml is validated as YAML and
+// bounded ≤ 32 KB before persistence (D6).
+type UpdateClusterAddonRequest struct {
+	Enabled      *bool            `json:"enabled,omitempty"`
+	DriverMode   *AddonDriverMode `json:"driver_mode,omitempty"`
+	ChartVersion *string          `json:"chart_version,omitempty"`
+	ValuesYAML   *string          `json:"values_yaml,omitempty"`
+}
+
+// AddonStatusReportDTO is one add-on's observed state inside an
+// AddonStatusUpdateRequest. Alias of ClusterAddonStatusReport — the wire
+// contract lives on the entity (GitRepoDTO = GitRepo precedent).
+type AddonStatusReportDTO = ClusterAddonStatusReport
+
+// AddonStatusUpdateRequest is the POST /api/v1/clusters/{id}/addons/status
+// body posted by the control-plane k8s-agent (D1).
+type AddonStatusUpdateRequest struct {
+	Addons []AddonStatusReportDTO `json:"addons"`
 }
 
 // --- Images (management API) ---------------------------------------------------
