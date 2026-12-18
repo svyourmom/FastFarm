@@ -32,16 +32,19 @@ type recordedPost struct {
 
 // postServer captures POST bodies and replies with the scripted status codes
 // and response bodies.
-// GETs of /boot/ssh_pubkey (the Wave 3.5 key fetch) are recorded separately
-// and answered from pubkey, so the scripted statuses keep indexing POSTs only.
+// GETs of /boot/ssh_pubkey (the Wave 3.5 key fetch) and */time-config (the
+// §9.8 boot-time time config fetch) are recorded separately and answered from
+// pubkey / timeResp, so the scripted statuses keep indexing POSTs only.
 type postServer struct {
-	mu       sync.Mutex
-	posts    []recordedPost
-	gets     []recordedPost
-	pubkey   string   // served at GET /boot/ssh_pubkey; empty → 404
-	statuses []int    // per-POST response codes; last value repeats
-	bodies   []string // per-POST response bodies; last value repeats; empty → defaultCheckinBody
-	srv      *httptest.Server
+	mu         sync.Mutex
+	posts      []recordedPost
+	gets       []recordedPost
+	timeGets   []recordedPost
+	pubkey     string   // served at GET /boot/ssh_pubkey; empty → 404
+	timeResp   string   // served at GET */time-config; empty → default empty config
+	statuses   []int    // per-POST response codes; last value repeats
+	bodies     []string // per-POST response bodies; last value repeats; empty → defaultCheckinBody
+	srv        *httptest.Server
 }
 
 func newPostServer(t *testing.T, statuses ...int) *postServer {
@@ -59,6 +62,17 @@ func newPostServer(t *testing.T, statuses ...int) *postServer {
 				return
 			}
 			_, _ = w.Write([]byte(key))
+			return
+		}
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/time-config") {
+			ps.timeGets = append(ps.timeGets, recordedPost{Path: r.URL.Path, Body: body})
+			resp := ps.timeResp
+			ps.mu.Unlock()
+			if resp == "" {
+				resp = `{"ntp_servers":[],"default_tz":"","rtc_sync":false}`
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(resp))
 			return
 		}
 		ps.posts = append(ps.posts, recordedPost{Path: r.URL.Path, Body: body})
@@ -94,6 +108,21 @@ func (ps *postServer) setPubkey(key string) {
 	ps.mu.Lock()
 	defer ps.mu.Unlock()
 	ps.pubkey = key
+}
+
+// setTimeConfig scripts the body served at GET */time-config ("" = the
+// default empty config: no NTP sources, no timezone, RTC sync off).
+func (ps *postServer) setTimeConfig(body string) {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	ps.timeResp = body
+}
+
+// timeConfigFetches returns the GET */time-config requests captured so far.
+func (ps *postServer) timeConfigFetches() []recordedPost {
+	ps.mu.Lock()
+	defer ps.mu.Unlock()
+	return append([]recordedPost(nil), ps.timeGets...)
 }
 
 func (ps *postServer) count() int {
@@ -337,6 +366,85 @@ func TestReadyShFetchesSSHPubkeyFromServer(t *testing.T) {
 	}
 	if gets[0].Path != "/boot/ssh_pubkey" {
 		t.Errorf("fetch path = %q, want /boot/ssh_pubkey", gets[0].Path)
+	}
+}
+
+// TestReadyShAppliesTimeConfig covers the §9.8 boot-time flow: the agent
+// fetches the node-facing time config once, steps the clock from the
+// configured NTP source, and — because the config opts in — writes the
+// system time to the hardware RTC (with the documented warning). The fake
+// ntpd/hwclock binaries record their invocations (FF_NTPD_BIN/FF_HWCLOCK_BIN
+// test hooks, mirroring FF_K3S_BIN in the k8s-agent tests).
+func TestReadyShAppliesTimeConfig(t *testing.T) {
+	ps := newPostServer(t, http.StatusOK)
+	ps.setTimeConfig(`{"ntp_servers":["10.0.0.9"],"default_tz":"Europe/Berlin","rtc_sync":true}`)
+
+	tmp := t.TempDir()
+	ntpdLog := filepath.Join(tmp, "ntpd-args.txt")
+	hwclockLog := filepath.Join(tmp, "hwclock-args.txt")
+	fakeNtpd := filepath.Join(tmp, "fake-ntpd")
+	fakeHwclock := filepath.Join(tmp, "fake-hwclock")
+	writeFake := func(path, log string) {
+		t.Helper()
+		script := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"" + log + "\"\n"
+		if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake %s: %v", filepath.Base(path), err)
+		}
+	}
+	writeFake(fakeNtpd, ntpdLog)
+	writeFake(fakeHwclock, hwclockLog)
+
+	_, out := runScript(t, "fastfarm-ready.sh",
+		"FF_SERVER="+ps.srv.URL,
+		"FF_IP=10.0.0.8",
+		"FF_MAC=52:54:00:aa:bb:04",
+		"FF_IMAGE=default",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_NTPD_BIN="+fakeNtpd,
+		"FF_HWCLOCK_BIN="+fakeHwclock,
+	)
+
+	// The time config is fetched exactly once, before the ready loop.
+	fetches := ps.timeConfigFetches()
+	if len(fetches) != 1 {
+		t.Fatalf("time-config fetches = %d, want 1", len(fetches))
+	}
+	if want := "/api/v1/nodes/52:54:00:aa:bb:04/time-config"; fetches[0].Path != want {
+		t.Errorf("time-config path = %q, want %q", fetches[0].Path, want)
+	}
+
+	// The configured NTP source was stepped from (fake ntpd -n -q <server>).
+	ntpdArgs, err := os.ReadFile(ntpdLog)
+	if err != nil {
+		t.Fatalf("fake ntpd was not invoked (time config not applied?): %v", err)
+	}
+	if !strings.Contains(string(ntpdArgs), "-n -q 10.0.0.9") {
+		t.Errorf("ntpd args = %q, want them to contain %q", ntpdArgs, "-n -q 10.0.0.9")
+	}
+
+	// The opt-in RTC sync ran with the documented flags and a loud warning.
+	hwclockArgs, err := os.ReadFile(hwclockLog)
+	if err != nil {
+		t.Fatalf("fake hwclock was not invoked (rtc_sync not applied?): %v", err)
+	}
+	if !strings.Contains(string(hwclockArgs), "--systohc --utc") {
+		t.Errorf("hwclock args = %q, want them to contain %q", hwclockArgs, "--systohc --utc")
+	}
+	if !strings.Contains(string(out), "WARNING") {
+		t.Errorf("output missing RTC-sync WARNING: %s", out)
+	}
+
+	// The heartbeat body carries the clock telemetry the server needs.
+	if ps.count() != 1 {
+		t.Fatalf("ready posts = %d, want 1", ps.count())
+	}
+	var rr core.ReadyRequest
+	if err := json.Unmarshal(ps.posts[0].Body, &rr); err != nil {
+		t.Fatalf("post body does not unmarshal into core.ReadyRequest: %v\n%s", err, ps.posts[0].Body)
+	}
+	if rr.NodeTimeMS <= 0 {
+		t.Errorf("NodeTimeMS = %d, want > 0 (date is available on the test host)", rr.NodeTimeMS)
 	}
 }
 

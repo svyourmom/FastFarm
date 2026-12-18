@@ -24,9 +24,12 @@ COPY init scan.sh fastfarm-ready.sh default.script /discovery/
 # Alpine's busybox is dynamically linked (PT_INTERP
 # /lib/ld-musl-<arch>.so.1), so the musl loader must be staged next to it or
 # no applet can exec; udhcpc's event script needs the route applet, and the
-# ready agent needs mkdir/chmod/touch. init's best-effort driver-loading
-# loop needs modprobe/insmod. The applet list must cover every external
-# command used by init, scan.sh, fastfarm-ready.sh and default.script.
+# ready agent needs mkdir/chmod/touch. The §9.8 time-management code needs
+# date (clock telemetry), ntpd (the one-shot upstream NTP step), hwclock
+# (the opt-in RTC sync) and timeout (bounding that step). init's best-effort
+# driver-loading loop needs modprobe/insmod. The applet list must cover every
+# external command used by init, scan.sh, fastfarm-ready.sh and
+# default.script.
 RUN set -eux; \
     mkdir -p /initramfs/bin /initramfs/lib /initramfs/etc /initramfs/proc \
         /initramfs/sys /initramfs/dev /initramfs/tmp \
@@ -35,7 +38,8 @@ RUN set -eux; \
     cd /initramfs/bin; \
     for applet in sh mount umount hostname ifconfig ip udhcpc wget sleep sync \
         reboot dirname basename readlink cat grep sed tr awk cut head tail \
-        uname mknod modprobe insmod poweroff route mkdir chmod touch rm; do \
+        uname mknod modprobe insmod poweroff route mkdir chmod touch rm \
+        date hwclock ntpd timeout; do \
         ln -s busybox "$applet"; \
     done; \
     n=0; \

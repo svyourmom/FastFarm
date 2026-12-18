@@ -94,6 +94,12 @@ export interface ReadyRequest {
   k8s_node?: string;
   /** k8s_ready,omitempty — true once the node has joined the cluster */
   k8s_ready?: boolean;
+  /** node_time_ms,omitempty — node epoch milliseconds when the heartbeat was generated (additive, §9.8) */
+  node_time_ms?: number;
+  /** clock_tz,omitempty — node IANA timezone (additive, §9.8) */
+  clock_tz?: string;
+  /** rtc_utc,omitempty — hardware RTC kept in UTC (nil = unknown; additive, §9.8) */
+  rtc_utc?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -156,6 +162,12 @@ export interface HardwareReport {
   nics: NICReport[];
   pci_devices: PCIDevice[];
   block_devices: BlockDevice[];
+  /** node_time_ms,omitempty — node epoch milliseconds when the scan ran (0 = unknown; additive, §9.8) */
+  node_time_ms?: number;
+  /** clock_tz,omitempty — IANA timezone ("" = unknown; additive, §9.8) */
+  clock_tz?: string;
+  /** rtc_utc,omitempty — hardware RTC kept in UTC (nil = unknown; additive, §9.8) */
+  rtc_utc?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -199,6 +211,12 @@ export interface NodeDTO {
   k8s_node?: string;
   /** k8s_ready,omitempty — true once the node has joined the cluster */
   k8s_ready?: boolean;
+  /** clock_offset_ms,omitempty — server-computed node−server clock offset in ms (nil = never reported; §9.8) */
+  clock_offset_ms?: number;
+  /** clock_tz,omitempty — node IANA timezone (empty = unknown; §9.8) */
+  clock_tz?: string;
+  /** rtc_utc,omitempty — hardware RTC kept in UTC (nil = unknown; §9.8) */
+  rtc_utc?: boolean;
   /** last_seen_at,omitempty (*time.Time) */
   last_seen_at?: string;
   created_at: string;
@@ -253,6 +271,8 @@ export interface ClusterNodeDTO {
   role: ClusterRole;
   /** node,omitempty — liveness/hardware summary */
   node?: NodeDTO;
+  /** clock_warning,omitempty — K8s clock-skew preflight (§9.2); empty when synced or never reported */
+  clock_warning?: string;
 }
 
 /** CreateClusterRequest — POST /api/v1/clusters body. The join token is generated server-side (D3), never accepted from clients. */
@@ -542,6 +562,86 @@ export interface SettingsDTO {
 /** UpdateSettingsRequest — PATCH /api/v1/settings body. Non-nil (possibly "") replaces the stored key. */
 export interface UpdateSettingsRequest {
   ssh_pubkey?: string;
+}
+
+// ---------------------------------------------------------------------------
+// Time management — dto.go (docs/DESIGN_SPEC.md §9.8)
+// ---------------------------------------------------------------------------
+
+/** TimeSettingsDTO — the stateless NTP / RTC-sync configuration. */
+export interface TimeSettingsDTO {
+  /** upstream NTP sources; empty → FastFarm host is the relay / time source */
+  ntp_servers: string[];
+  /** ephemeral default timezone applied on boot ("" = untouched) */
+  default_tz: string;
+  /** opt-in hwclock --systohc --utc (off by default) */
+  rtc_sync: boolean;
+}
+
+/** UpdateTimeSettingsRequest — PATCH /api/v1/time body. Nil fields left unchanged. */
+export interface UpdateTimeSettingsRequest {
+  ntp_servers?: string[];
+  default_tz?: string;
+  rtc_sync?: boolean;
+}
+
+/** UpstreamNTPDTO — one configured upstream NTP source plus its latest SNTP probe result. */
+export interface UpstreamNTPDTO {
+  server: string;
+  /** false + error set = unreachable or unusable response (kiss-o-death, bad stratum) */
+  synced: boolean;
+  /** stratum,omitempty */
+  stratum?: number;
+  /** offset_ms,omitempty — server clock − FastFarm clock */
+  offset_ms?: number;
+  /** rtt_ms,omitempty */
+  rtt_ms?: number;
+  /** last_check,omitempty (*time.Time) */
+  last_check?: string;
+  /** error,omitempty */
+  error?: string;
+}
+
+/** NodeClockDTO — one row of the Time page's per-node clock table. */
+export interface NodeClockDTO {
+  id: string;
+  mac: string;
+  /** hostname,omitempty */
+  hostname?: string;
+  status: NodeStatus;
+  /** node has sent clock telemetry at least once */
+  reported: boolean;
+  /** offset_ms,omitempty — node − server clock offset (ms) */
+  offset_ms?: number;
+  /** tz,omitempty — node's IANA timezone */
+  tz?: string;
+  /** rtc_utc,omitempty — hardware RTC kept in UTC */
+  rtc_utc?: boolean;
+  /** reported && |offset| ≤ ClockSkewThresholdMS */
+  synced: boolean;
+  /** skew / timezone / RTC discrepancy notes */
+  issues: string[];
+  /** last_seen_at,omitempty (*time.Time) */
+  last_seen_at?: string;
+}
+
+/** TimeDTO — GET /api/v1/time payload. */
+export interface TimeDTO {
+  /** FastFarm's UTC reference clock */
+  server_time: string;
+  /** no upstream configured: FastFarm host is the time source */
+  relay: boolean;
+  upstream: UpstreamNTPDTO[];
+  settings: TimeSettingsDTO;
+  nodes: NodeClockDTO[];
+}
+
+/** TimeConfigDTO — node-facing time config fetched by agents (GET /api/v1/nodes/{mac}/time-config). */
+export interface TimeConfigDTO {
+  ntp_servers: string[];
+  default_tz: string;
+  /** resolved per node: global setting OR a #rtc-sync tag */
+  rtc_sync: boolean;
 }
 
 // ---------------------------------------------------------------------------

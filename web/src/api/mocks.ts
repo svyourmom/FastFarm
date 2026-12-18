@@ -44,9 +44,14 @@ import type {
   PreviewRowDTO,
   SelectionPreviewDTO,
   SettingsDTO,
+  TimeDTO,
+  TimeSettingsDTO,
   UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
+  UpdateTimeSettingsRequest,
+  UpstreamNTPDTO,
+  NodeClockDTO,
 } from './types';
 
 // ---------------------------------------------------------------------------
@@ -247,6 +252,10 @@ const seedNodes: NodeDTO[] = [
     cluster_role: 'control-plane',
     k8s_node: 'node-01',
     k8s_ready: true,
+    // Synced within the ±500ms threshold; UTC RTC.
+    clock_offset_ms: 12,
+    clock_tz: 'UTC',
+    rtc_utc: true,
     last_seen_at: ago(5_000),
     hardware: hwNode01,
   }),
@@ -268,6 +277,11 @@ const seedNodes: NodeDTO[] = [
     last_booted_image_name: 'default',
     cluster_id: 'cluster-beta',
     cluster_role: 'control-plane',
+    // Significantly skewed (|−2400| > 500ms): trips the Time page's skew
+    // warning and the K8s clock-skew preflight on cluster-beta.
+    clock_offset_ms: -2400,
+    clock_tz: 'UTC',
+    rtc_utc: true,
     last_seen_at: ago(12_000),
     hardware: hwNode02,
   }),
@@ -299,6 +313,12 @@ const seedNodes: NodeDTO[] = [
     last_booted_image_name: 'default',
     cluster_id: 'cluster-beta',
     cluster_role: 'worker',
+    // Timezone differs from the cluster default AND the RTC is kept in
+    // local time while the OS runs UTC: two discrepancy issues on the
+    // Time page (clock may jump on reboot).
+    clock_offset_ms: 80,
+    clock_tz: 'Europe/Berlin',
+    rtc_utc: false,
     last_seen_at: ago(14 * MIN),
     hardware: hwNode04,
   }),
@@ -517,6 +537,14 @@ const seedRepos: GitRepo[] = [
 const seedSettings: SettingsDTO = {
   // "" = unset → HealthBar shows the "+ Set Default SSH Key" popover CTA.
   ssh_pubkey: '',
+};
+
+// §9.8 time management fixtures: one upstream configured (relay mode off),
+// UTC cluster default, RTC sync off (the non-destructive default).
+const seedTimeSettings: TimeSettingsDTO = {
+  ntp_servers: ['time.cloudflare.com'],
+  default_tz: 'UTC',
+  rtc_sync: false,
 };
 
 // Seeded kubeconfig blobs: only clusters whose control-plane has uploaded one
@@ -822,6 +850,7 @@ const state = {
   clusters: seedClusters,
   health: mkHealth(),
   settings: seedSettings,
+  time: seedTimeSettings,
 };
 
 let idSeq = 100;
@@ -831,6 +860,55 @@ const nowISO = () => new Date().toISOString();
 /** Recompute a node's derived tag list from auto+manual. */
 function refreshTags(n: NodeDTO) {
   n.tags = [...new Set([...n.auto_tags, ...n.manual_tags])];
+}
+
+/** Mirrors core.ClockSkewThresholdMS (internal/core/dto.go). */
+const CLOCK_SKEW_THRESHOLD_MS = 500;
+
+/**
+ * mkClockRow derives one Time-page row from a fixture node, mirroring
+ * internal/core's ClockSynced/ClockIssues (internal/core/clock.go) against
+ * the seeded cluster default timezone.
+ */
+function mkClockRow(n: NodeDTO): NodeClockDTO {
+  const reported = n.clock_offset_ms !== undefined;
+  const offset = n.clock_offset_ms ?? 0;
+  const synced = reported && Math.abs(offset) <= CLOCK_SKEW_THRESHOLD_MS;
+  const issues: string[] = [];
+  if (reported && !synced) {
+    issues.push(`clock skew ${offset > 0 ? '+' : ''}${offset}ms exceeds ±${CLOCK_SKEW_THRESHOLD_MS}ms`);
+  }
+  const defaultTZ = state.time.default_tz;
+  const tz = n.clock_tz ?? '';
+  if (defaultTZ !== '' && tz !== '' && tz !== defaultTZ) {
+    issues.push(`timezone ${tz} differs from cluster default ${defaultTZ}`);
+  }
+  if (n.rtc_utc === false && (tz === '' || tz === 'UTC' || defaultTZ === 'UTC')) {
+    issues.push('hardware RTC kept in local time while the OS runs UTC — clock may jump on reboot');
+  }
+  return {
+    id: n.id,
+    mac: n.mac,
+    hostname: n.hostname,
+    status: n.status,
+    reported,
+    offset_ms: n.clock_offset_ms,
+    tz: n.clock_tz,
+    rtc_utc: n.rtc_utc,
+    synced,
+    issues,
+    last_seen_at: n.last_seen_at,
+  };
+}
+
+/** Mirrors core.ClockSkewWarning (§9.2 K8s clock-skew preflight). */
+function clockWarningFor(n: NodeDTO): string | undefined {
+  if (n.clock_offset_ms === undefined || Math.abs(n.clock_offset_ms) <= CLOCK_SKEW_THRESHOLD_MS) {
+    return undefined;
+  }
+  const off = n.clock_offset_ms;
+  return `node clock is ${off > 0 ? '+' : ''}${off}ms off the FastFarm UTC reference — ` +
+    'significant skew may disrupt etcd quorum or TLS certificate validation';
 }
 
 function findImageOrThrow(id: string): ImageDTO {
@@ -1265,7 +1343,7 @@ export const mockApi = {
     const nodes: ClusterNodeDTO[] = [];
     for (const n of state.nodes) {
       if (n.cluster_id === id && n.cluster_role) {
-        nodes.push({ mac: n.mac, role: n.cluster_role, node: clone(n) });
+        nodes.push({ mac: n.mac, role: n.cluster_role, node: clone(n), clock_warning: clockWarningFor(n) });
       }
     }
     return clone({ nodes });
@@ -1295,7 +1373,7 @@ export const mockApi = {
       node.pinned_image_name = c.image_name;
     }
     refreshCluster(c);
-    return { mac: node.mac, role: req.role, node: clone(node) };
+    return { mac: node.mac, role: req.role, node: clone(node), clock_warning: clockWarningFor(node) };
   },
 
   async unassignClusterNode(id: string, mac: string): Promise<void> {
@@ -1336,6 +1414,37 @@ export const mockApi = {
     await delay();
     if (req.ssh_pubkey !== undefined) state.settings.ssh_pubkey = req.ssh_pubkey;
     return clone(state.settings);
+  },
+
+  // --- Time management (§9.8) ------------------------------------------------
+  async getTime(): Promise<TimeDTO> {
+    await delay(60);
+    const settings = clone(state.time);
+    // Fake-but-plausible upstream probe rows: the mock never touches the
+    // network, so every configured server reports synced.
+    const upstream: UpstreamNTPDTO[] = settings.ntp_servers.map((server) => ({
+      server,
+      synced: true,
+      stratum: 3,
+      offset_ms: 4,
+      rtt_ms: 12,
+      last_check: nowISO(),
+    }));
+    return clone({
+      server_time: nowISO(),
+      relay: settings.ntp_servers.length === 0,
+      upstream,
+      settings,
+      nodes: state.nodes.map(mkClockRow),
+    });
+  },
+
+  async updateTime(req: UpdateTimeSettingsRequest): Promise<TimeSettingsDTO> {
+    await delay();
+    if (req.ntp_servers !== undefined) state.time.ntp_servers = [...req.ntp_servers];
+    if (req.default_tz !== undefined) state.time.default_tz = req.default_tz;
+    if (req.rtc_sync !== undefined) state.time.rtc_sync = req.rtc_sync;
+    return clone(state.time);
   },
 
   // --- Server logs -------------------------------------------------------------

@@ -123,6 +123,16 @@ type Store interface {
 	// clears the field. An unknown MAC yields sql.ErrNoRows.
 	MarkK8sState(ctx context.Context, mac, k8sNode string, k8sReady bool) error
 
+	// MarkClockState records the clock telemetry a node reported via its
+	// Discovery checkin or ready heartbeat (docs/DESIGN_SPEC.md §9.8): the
+	// server-computed node−server clock offset in milliseconds (nil when the
+	// agent sent no usable timestamp), the node's IANA timezone ("" when
+	// unknown), and whether its hardware RTC is kept in UTC (nil = the
+	// agent could not determine it). All three columns are written on every
+	// call (nil/"" → NULL/empty); callers skip nodes that report nothing.
+	// An unknown MAC yields sql.ErrNoRows.
+	MarkClockState(ctx context.Context, mac string, offsetMS *int64, tz string, rtcUTC *bool) error
+
 	// --- Hardware reports & tags ----------------------------------------
 
 	// SaveHardwareReport persists a HardwareReport snapshot for the node.

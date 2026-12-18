@@ -16,6 +16,7 @@ import (
 // matters for scanNode).
 const nodeColumns = `id, mac, system_uuid, hostname, arch, status, ip_address,
 	pinned_image_id, last_booted_image_id, cluster_id, cluster_role, k8s_node, k8s_ready,
+	clock_offset_ms, clock_tz, rtc_utc,
 	last_seen_at, created_at`
 
 // UpsertDiscoveredNode registers an unknown MAC seen PXE-booting into the
@@ -212,11 +213,15 @@ func scanNode(row rowScanner) (*core.Node, error) {
 		clusterID, clusterRole          sql.NullString
 		k8sNode                         sql.NullString
 		k8sReady                        int64
+		clockOffset                     sql.NullInt64
+		clockTZ                         sql.NullString
+		rtcUTC                          sql.NullBool
 		status, createdAt               string
 	)
 	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status,
 		&ipAddress, &pinned, &lastBooted,
-		&clusterID, &clusterRole, &k8sNode, &k8sReady, &lastSeen, &createdAt); err != nil {
+		&clusterID, &clusterRole, &k8sNode, &k8sReady,
+		&clockOffset, &clockTZ, &rtcUTC, &lastSeen, &createdAt); err != nil {
 		return nil, err
 	}
 	n.Status = core.NodeStatus(status)
@@ -229,6 +234,15 @@ func scanNode(row rowScanner) (*core.Node, error) {
 	n.ClusterRole = core.ClusterRole(clusterRole.String)
 	n.K8sNode = k8sNode.String
 	n.K8sReady = k8sReady != 0
+	if clockOffset.Valid {
+		off := clockOffset.Int64
+		n.ClockOffsetMS = &off
+	}
+	n.ClockTZ = clockTZ.String
+	if rtcUTC.Valid {
+		utc := rtcUTC.Bool
+		n.RTCUtc = &utc
+	}
 	if lastSeen.Valid {
 		t, err := parseTime(lastSeen.String)
 		if err != nil {

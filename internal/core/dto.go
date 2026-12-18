@@ -52,6 +52,17 @@ type ReadyRequest struct {
 	// K8sReady is true once the node has joined the cluster.
 	K8sNode  string `json:"k8s_node,omitempty"`
 	K8sReady bool   `json:"k8s_ready,omitempty"`
+
+	// Clock telemetry (docs/DESIGN_SPEC.md §9.8; additive + omitempty so
+	// pre-time-management agents keep the pre-clustering behavior).
+	// NodeTimeMS is the node's epoch milliseconds when the heartbeat was
+	// generated — the server computes the skew against its own UTC
+	// reference clock. ClockTZ is the node's IANA timezone; RTCUtc reports
+	// whether the hardware RTC is kept in UTC (nil = the agent could not
+	// determine it).
+	NodeTimeMS int64  `json:"node_time_ms,omitempty"`
+	ClockTZ    string `json:"clock_tz,omitempty"`
+	RTCUtc     *bool  `json:"rtc_utc,omitempty"`
 }
 
 // --- Nodes (management API) -------------------------------------------------
@@ -89,6 +100,13 @@ type NodeDTO struct {
 	// the cluster. Distinguishes "OS up" from "joined cluster" in the UI.
 	K8sNode  string `json:"k8s_node,omitempty"`
 	K8sReady bool   `json:"k8s_ready,omitempty"`
+
+	// Clock telemetry (docs/DESIGN_SPEC.md §9.8), nil/empty until the node
+	// reports: server-computed node−server offset in milliseconds, the
+	// node's IANA timezone, and whether its hardware RTC is kept in UTC.
+	ClockOffsetMS *int64 `json:"clock_offset_ms,omitempty"`
+	ClockTZ       string `json:"clock_tz,omitempty"`
+	RTCUtc        *bool  `json:"rtc_utc,omitempty"`
 
 	LastSeenAt *time.Time      `json:"last_seen_at,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
@@ -135,6 +153,12 @@ type ClusterNodeDTO struct {
 	MAC  string      `json:"mac"`
 	Role ClusterRole `json:"role"`
 	Node *NodeDTO    `json:"node,omitempty"` // liveness/hardware summary
+
+	// ClockWarning is the K8s clock-skew preflight (docs/DESIGN_SPEC.md
+	// §9.2): set when the member reports significant drift that could
+	// disrupt etcd quorum or TLS certificate validation once k3s
+	// bootstraps. Empty when synced or never reported.
+	ClockWarning string `json:"clock_warning,omitempty"`
 }
 
 // CreateClusterRequest is the POST /api/v1/clusters body. The join token is
@@ -374,6 +398,80 @@ type SettingsDTO struct {
 // SSHPubkey (possibly "") replaces the stored key.
 type UpdateSettingsRequest struct {
 	SSHPubkey *string `json:"ssh_pubkey,omitempty"`
+}
+
+// --- Time management (docs/DESIGN_SPEC.md §9.8) --------------------------------------
+
+// ClockSkewThresholdMS is the |node−server| offset above which a node counts
+// as significantly skewed: it trips the Time page's skew warnings and the
+// K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2 — etcd quorum and TLS
+// certificate validation degrade well before a full second of drift).
+const ClockSkewThresholdMS int64 = 500
+
+// TimeSettingsDTO is the Time page's stateless NTP / RTC-sync configuration.
+type TimeSettingsDTO struct {
+	NtpServers []string `json:"ntp_servers"` // upstream NTP sources; empty → FastFarm host is the relay
+	DefaultTZ  string   `json:"default_tz"`  // ephemeral default timezone applied on boot ("" = untouched)
+	RTCSync    bool     `json:"rtc_sync"`    // opt-in hwclock --systohc --utc (off by default)
+}
+
+// UpdateTimeSettingsRequest is the PATCH /api/v1/time body. Nil fields are
+// left unchanged; a non-nil NtpServers (possibly empty) replaces the
+// upstream list; DefaultTZ "" clears the default timezone; RTCSync is the
+// global opt-in switch for hardware RTC writes.
+type UpdateTimeSettingsRequest struct {
+	NtpServers *[]string `json:"ntp_servers,omitempty"`
+	DefaultTZ  *string   `json:"default_tz,omitempty"`
+	RTCSync    *bool     `json:"rtc_sync,omitempty"`
+}
+
+// UpstreamNTPDTO is one configured upstream NTP source plus its latest SNTP
+// probe result. Synced false with Error set means unreachable or an
+// unusable response (kiss-o-death, bad stratum).
+type UpstreamNTPDTO struct {
+	Server    string     `json:"server"`
+	Synced    bool       `json:"synced"`
+	Stratum   int        `json:"stratum,omitempty"`
+	OffsetMS  int64      `json:"offset_ms,omitempty"` // server clock − FastFarm clock
+	RTTMS     int64      `json:"rtt_ms,omitempty"`
+	LastCheck *time.Time `json:"last_check,omitempty"`
+	Error     string     `json:"error,omitempty"`
+}
+
+// NodeClockDTO is one row of the Time page's per-node clock table.
+type NodeClockDTO struct {
+	ID         string     `json:"id"`
+	MAC        string     `json:"mac"`
+	Hostname   string     `json:"hostname,omitempty"`
+	Status     NodeStatus `json:"status"`
+	Reported   bool       `json:"reported"`            // node has sent clock telemetry at least once
+	OffsetMS   *int64     `json:"offset_ms,omitempty"` // node − server clock offset (ms)
+	TZ         string     `json:"tz,omitempty"`        // node's IANA timezone
+	RTCUtc     *bool      `json:"rtc_utc,omitempty"`   // hardware RTC kept in UTC
+	Synced     bool       `json:"synced"`              // reported && |offset| ≤ ClockSkewThresholdMS
+	Issues     []string   `json:"issues"`              // skew / timezone / RTC discrepancy notes
+	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+}
+
+// TimeDTO is the GET /api/v1/time payload: FastFarm's UTC reference clock,
+// the upstream NTP sync status, the stateless settings, and the per-node
+// clock table (docs/DESIGN_SPEC.md §9.8).
+type TimeDTO struct {
+	ServerTime time.Time        `json:"server_time"` // FastFarm's UTC reference clock
+	Relay      bool             `json:"relay"`       // no upstream configured: FastFarm host is the time source
+	Upstream   []UpstreamNTPDTO `json:"upstream"`
+	Settings   TimeSettingsDTO  `json:"settings"`
+	Nodes      []NodeClockDTO   `json:"nodes"`
+}
+
+// TimeConfigDTO is the node-facing time configuration fetched by agents
+// (GET /api/v1/nodes/{mac}/time-config): what to apply ephemerally in RAM
+// on this node's boot. RTC sync is resolved per node — the global setting
+// OR a #rtc-sync tag on the node (tag scope, docs/DESIGN_SPEC.md §9.8).
+type TimeConfigDTO struct {
+	NtpServers []string `json:"ntp_servers"`
+	DefaultTZ  string   `json:"default_tz"`
+	RTCSync    bool     `json:"rtc_sync"`
 }
 
 // --- Logs ----------------------------------------------------------------------------------

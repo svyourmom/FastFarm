@@ -11,7 +11,7 @@ import { NavLink } from 'react-router-dom';
 import { listNodes } from '../api/client';
 import { useEventStream } from '../api/events';
 import { useQuery } from '../hooks/useQuery';
-import { IconCpu, IconGit, IconLayers, IconMenu, IconNetwork, IconServer, IconTerminal, IconX } from './Icons';
+import { IconClock, IconCpu, IconGit, IconLayers, IconMenu, IconNetwork, IconServer, IconTerminal, IconX } from './Icons';
 import pkg from '../../package.json';
 
 interface NavItem {
@@ -28,6 +28,7 @@ const NAV: NavItem[] = [
   { to: '/pxe', label: 'PXE Boot', icon: IconNetwork },
   { to: '/clustering', label: 'Clustering', icon: IconGit },
   { to: '/logs', label: 'Logs', icon: IconTerminal },
+  { to: '/time', label: 'Time', icon: IconClock },
 ];
 
 function NavItems({ onNavigate }: { onNavigate?: () => void }) {
