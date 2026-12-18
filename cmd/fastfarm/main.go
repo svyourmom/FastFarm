@@ -18,6 +18,7 @@ import (
 	"github.com/svyourmom/fastfarm/internal/api"
 	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/dhcp"
 	"github.com/svyourmom/fastfarm/internal/events"
 	"github.com/svyourmom/fastfarm/internal/gitsync"
 	"github.com/svyourmom/fastfarm/internal/logring"
@@ -82,6 +83,31 @@ func run() error {
 		log.Printf("fastfarm: warning: interface auto-detection failed (%v); continuing degraded", err)
 	}
 
+	// Built-in DHCP/DNS/NAT gateway (Head-Node Mode, docs/DHCP_GATEWAY.md):
+	// off unless FF_DHCP_ENABLED=true — with the default (disabled) nothing
+	// below runs and the appliance behaves exactly as before. When enabled,
+	// Start() runs the full guardrail battery (interface required,
+	// default-route refusal, subnet-overlap refusal, rogue-DHCP probe,
+	// strict bind-interfaces) before touching the host, then assigns the
+	// cluster NIC address, raises the dedicated NAT chains, and spawns the
+	// managed dnsmasq. A failure here is fatal: the operator explicitly
+	// asked for a gateway that cannot be brought up safely, so refusing to
+	// start is the fail-closed behavior (decision D5). Close() is deferred
+	// so dnsmasq flushes its lease file and the FASTFARM_* chains are torn
+	// down on shutdown.
+	var dhcpSvc *dhcp.Service
+	if cfg.DHCP.Enabled {
+		dhcpSvc = dhcp.New(cfg.DHCP.Gateway, dhcp.Deps{Logs: logRing})
+		if err := dhcpSvc.Start(ctx); err != nil {
+			return fmt.Errorf("dhcp gateway: %w", err)
+		}
+		defer func() {
+			if err := dhcpSvc.Close(); err != nil {
+				log.Printf("fastfarm: dhcp shutdown: %v", err)
+			}
+		}()
+	}
+
 	// Embedded TFTP serving the staged bootloaders (undionly.kpxe, ipxe.efi).
 	// A bind conflict (port 69 taken) is reported through the health payload
 	// instead of killing the appliance.
@@ -102,10 +128,19 @@ func run() error {
 	// handler goroutine, and the closure still guards the nil window.
 	var srv *api.Server
 
+	// Nil-safe interface for the health payload: with the gateway disabled
+	// (the default) DHCP stays nil and the `dhcp` key is omitted from
+	// GET /api/v1/pxe/health entirely.
+	var dhcpHealth core.DHCPHealthProvider
+	if dhcpSvc != nil {
+		dhcpHealth = dhcpSvc
+	}
+
 	health := pxe.NewHealthProvider(pxe.HealthConfig{
 		Interface: det.Interface,
 		IPAddress: det.IP,
 		TFTP:      tftp,
+		DHCP:      dhcpHealth,
 		// Live probe (Wave 3.5): report the HTTP service reachable only
 		// once the port actually accepts connections, instead of
 		// claiming listening unconditionally. A failed dial reports
@@ -172,9 +207,21 @@ func run() error {
 		api.WithDiscoveryDir(cfg.DiscoveryDir),
 		api.WithGitSync(git),
 	}
-	if det.IP != "" {
+	// Decision D4 (docs/PLANS/builtin-dhcp-gateway.md): with the built-in
+	// gateway active, node-facing asset URLs (iPXE scripts, checkin replies,
+	// FF_SERVER kernel args) point at the cluster NIC IP — nodes boot on
+	// the isolated cluster switch and could never reach the management IP.
+	// HTTP itself keeps listening on 0.0.0.0:<port>, so the Web UI stays
+	// reachable on the management NIC.
+	assetIP := det.IP
+	if dhcpSvc != nil {
+		if ip := dhcpSvc.ClusterIP(); ip != "" {
+			assetIP = ip
+		}
+	}
+	if assetIP != "" {
 		// Absolute asset URLs in checkin replies and iPXE scripts.
-		opts = append(opts, api.WithBaseURL(fmt.Sprintf("http://%s:%s", det.IP, cfg.HTTPPort)))
+		opts = append(opts, api.WithBaseURL(fmt.Sprintf("http://%s:%s", assetIP, cfg.HTTPPort)))
 	}
 	srv = api.NewServer(st, bus, opts...)
 
@@ -264,7 +311,11 @@ func run() error {
 		}
 	}()
 
-	fmt.Print(renderBanner(det.Interface, det.IP, cfg.HTTPPort))
+	if dhcpSvc != nil {
+		fmt.Print(renderHeadNodeBanner(det.Interface, det.IP, cfg.HTTPPort, dhcpSvc.Info(), cfg.DHCP.Gateway))
+	} else {
+		fmt.Print(renderBanner(det.Interface, det.IP, cfg.HTTPPort))
+	}
 
 	if err := httpSrv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("http serve: %w", err)
@@ -285,6 +336,38 @@ TFTP:        udp://0.0.0.0:69 (next-server: %s)
 Bootfiles:   undionly.kpxe (BIOS) | ipxe.efi (UEFI)
 Default OS:  ready
 `, ip, port, iface, ip, ip)
+}
+
+// renderHeadNodeBanner prints the dual-NIC startup banner documented in
+// docs/DHCP_GATEWAY.md ("Startup Banner (Head-Node Mode)"). It is rendered
+// only when FF_DHCP_ENABLED=true and the gateway started successfully (a
+// failed Start is fatal before this point, so the DHCP line is always
+// "active" here). res is the frozen guardrail outcome from Service.Info; gw
+// carries the lease time and NAT setting that Resolved does not duplicate.
+// The Web UI line shows the management NIC address (operators connect
+// there); the cluster lines and next-server show the cluster NIC IP that
+// booting nodes actually reach (decision D4).
+func renderHeadNodeBanner(mgmtIface, mgmtIP, port string, res *dhcp.Resolved, gw dhcp.Config) string {
+	natLine := "disabled (airgapped)"
+	if gw.NAT {
+		natLine = fmt.Sprintf("active (%s -> %s, MASQUERADE)", res.Interface, res.UpstreamIface)
+	}
+	prefixLen, _ := res.Subnet.Mask.Size()
+	return fmt.Sprintf(`FastFarm ready (Head-Node Mode)
+Web UI:       http://%s:%s  (management: %s)
+Cluster NIC:  %s (%s/%d)
+DHCP:         active (%s–%s, lease %s, Option 93 mixed-arch)
+DNS:          forwarding on %s:53
+NAT Gateway:  %s
+TFTP:         udp://0.0.0.0:69 (next-server: %s)
+Bootfiles:    undionly.kpxe (BIOS) | ipxe-x86_64.efi | ipxe-arm64.efi
+Default OS:   ready
+`, mgmtIP, port, mgmtIface,
+		res.Interface, res.GatewayIP, prefixLen,
+		res.PoolStart, res.PoolEnd, dhcp.FormatLeaseTime(gw.LeaseTime),
+		res.GatewayIP,
+		natLine,
+		res.GatewayIP)
 }
 
 // registerDefaultImage idempotently registers the prepared built-in default

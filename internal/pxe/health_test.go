@@ -420,3 +420,53 @@ func TestHealthCanceledContext(t *testing.T) {
 		t.Fatal("expected error for canceled context")
 	}
 }
+
+// fakeDHCPProvider is a core.DHCPHealthProvider fake for the Head-Node Mode
+// health-embedding test.
+type fakeDHCPProvider struct {
+	dto *core.DHCPHealthDTO
+}
+
+func (f *fakeDHCPProvider) Health() *core.DHCPHealthDTO { return f.dto }
+
+// TestHealthEmbedsDHCPWhenConfigured verifies that when a DHCP provider is
+// wired (FF_DHCP_ENABLED=true), its DTO is embedded verbatim under the dhcp
+// key of the PXE health payload (docs/DHCP_GATEWAY.md).
+func TestHealthEmbedsDHCPWhenConfigured(t *testing.T) {
+	want := &core.DHCPHealthDTO{
+		Enabled:    true,
+		Status:     "active",
+		Interface:  "enp2s0",
+		CIDR:       "10.77.0.1/24",
+		RangeStart: "10.77.0.50",
+		RangeEnd:   "10.77.0.250",
+		LeaseTime:  "12h",
+		NATEnabled: true,
+		NATStatus:  "active",
+		DNSAddress: "10.77.0.1:53",
+		LeaseCount: 2,
+	}
+	h := NewHealthProvider(HealthConfig{DHCP: &fakeDHCPProvider{dto: want}})
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if hp.DHCP != want {
+		t.Fatalf("DHCP = %+v, want the provider's DTO pointer", hp.DHCP)
+	}
+}
+
+// TestHealthOmitsDHCPWhenDisabled verifies the default-off contract: with no
+// DHCP provider configured (FF_DHCP_ENABLED=false), the dhcp key stays nil so
+// it is omitted from the JSON payload and the response is byte-identical to
+// the pre-gateway shape.
+func TestHealthOmitsDHCPWhenDisabled(t *testing.T) {
+	h := NewHealthProvider(HealthConfig{})
+	hp, err := h.Health(context.Background())
+	if err != nil {
+		t.Fatalf("Health: %v", err)
+	}
+	if hp.DHCP != nil {
+		t.Fatalf("DHCP = %+v, want nil when the gateway is disabled", hp.DHCP)
+	}
+}

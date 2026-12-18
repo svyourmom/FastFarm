@@ -6,9 +6,14 @@
 package main
 
 import (
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"time"
+
+	"github.com/svyourmom/fastfarm/internal/dhcp"
 )
 
 // Config is the resolved FastFarm runtime configuration (docs/DESIGN_SPEC.md
@@ -30,6 +35,12 @@ type Config struct {
 	// host-arch build and the entrypoint falls back to Stage 3 discovery).
 	BundlesDir string
 
+	// DHCP is the built-in DHCP/DNS/NAT gateway configuration (Head-Node
+	// Mode, docs/DHCP_GATEWAY.md). The gateway service is only constructed
+	// when DHCP.Enabled is true; the fields are parsed unconditionally so
+	// LoadConfig tests can inspect them.
+	DHCP DHCPConfig
+
 	// Derived paths (docs/DESIGN_SPEC.md §8).
 	DBPath        string // <data>/db/fastfarm.db
 	DiscoveryDir  string // <data>/discovery
@@ -38,6 +49,18 @@ type Config struct {
 	BootloaderDir string // <data>/bootloaders
 	GitWorkDir    string // <data>/gitsync
 	DefaultImgDir string // <data>/images/default
+}
+
+// DHCPConfig is the FF_DHCP_* environment block (docs/DHCP_GATEWAY.md §4):
+// the Head-Node Mode master switch plus the resolved internal/dhcp
+// configuration. Enabled defaults to false — leaving every FF_DHCP_*
+// variable unset guarantees zero DHCP, DNS, or firewall changes.
+type DHCPConfig struct {
+	// Enabled is FF_DHCP_ENABLED (master switch, default false).
+	Enabled bool
+	// Gateway is the internal/dhcp.Config (Interface, CIDR, pool, lease
+	// time, NAT, upstream, DNS, danger overrides, DataDir).
+	Gateway dhcp.Config
 }
 
 // DefaultDataDir is the FF_DATA_DIR default.
@@ -69,6 +92,7 @@ func LoadConfig(getenv func(string) string) Config {
 		cfg.DataDir = DefaultDataDir
 	}
 	cfg.BundlesDir = resolveBundlesDir(getenv("FF_BUNDLES_DIR"))
+	cfg.DHCP = parseDHCPConfig(getenv, cfg.DataDir)
 	cfg.DBPath = filepath.Join(cfg.DataDir, "db", "fastfarm.db")
 	cfg.DiscoveryDir = filepath.Join(cfg.DataDir, "discovery")
 	cfg.ImageDir = filepath.Join(cfg.DataDir, "images")
@@ -122,4 +146,60 @@ func (c Config) ensureDirs() error {
 func validPort(port string) bool {
 	n, err := strconv.Atoi(port)
 	return err == nil && n > 0 && n <= 65535
+}
+
+// parseDHCPConfig reads the FF_DHCP_* environment block (docs/DHCP_GATEWAY.md
+// §4). Booleans use the strconv.ParseBool vocabulary ("true"/"false"/"1"/"0",
+// case-insensitive); invalid values log a warning and keep the documented
+// default. Unset FF_DHCP_DNS leaves DNSServers empty, which dnsmasq resolves
+// from the host /etc/resolv.conf (internal/dhcp/dnsmasq.go).
+func parseDHCPConfig(getenv func(string) string, dataDir string) DHCPConfig {
+	gw := dhcp.Config{
+		Interface:         getenv("FF_DHCP_INTERFACE"),
+		CIDR:              getenv("FF_DHCP_CIDR"),
+		RangeStart:        getenv("FF_DHCP_RANGE_START"),
+		RangeEnd:          getenv("FF_DHCP_RANGE_END"),
+		LeaseTime:         dhcp.DefaultLeaseTime,
+		NAT:               envBool(getenv, "FF_DHCP_NAT", true),
+		Upstream:          getenv("FF_DHCP_UPSTREAM"),
+		AllowDefaultRoute: envBool(getenv, "FF_DHCP_ALLOW_DEFAULT_ROUTE", false),
+		SkipConflictCheck: envBool(getenv, "FF_DHCP_SKIP_CONFLICT_CHECK", false),
+		DataDir:           dataDir,
+	}
+	if v := getenv("FF_DHCP_LEASE_TIME"); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			log.Printf("fastfarm: warning: invalid FF_DHCP_LEASE_TIME %q; using %s", v, dhcp.DefaultLeaseTime)
+		} else {
+			gw.LeaseTime = d
+		}
+	}
+	if v := getenv("FF_DHCP_DNS"); v != "" {
+		for _, s := range strings.Split(v, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				gw.DNSServers = append(gw.DNSServers, s)
+			}
+		}
+	}
+	return DHCPConfig{
+		Enabled: envBool(getenv, "FF_DHCP_ENABLED", false),
+		Gateway: gw,
+	}
+}
+
+// envBool reads a boolean environment variable with a documented default.
+// ParseBool covers "1"/"t"/"T"/"TRUE"/"true"/"True" etc.; anything else logs
+// a warning and returns the default instead of failing startup — Head-Node
+// Mode is opt-in, but a typo in an override must not brick the appliance.
+func envBool(getenv func(string) string, key string, def bool) bool {
+	v := getenv(key)
+	if v == "" {
+		return def
+	}
+	b, err := strconv.ParseBool(strings.TrimSpace(v))
+	if err != nil {
+		log.Printf("fastfarm: warning: invalid %s=%q; using %t", key, v, def)
+		return def
+	}
+	return b
 }

@@ -11,6 +11,12 @@ services:
     # narrow it to an explicit cap_add list (SYS_ADMIN, MKNOD, ...) plus
     # seccomp/apparmor profiles once the minimal set is verified on target
     # kernels. FastFarm itself needs no more than NET_BIND_SERVICE for TFTP.
+    # Head-Node Mode (built-in DHCP/DNS/NAT gateway, FF_DHCP_ENABLED=true,
+    # docs/DHCP_GATEWAY.md) additionally needs NET_ADMIN (ip addr replace,
+    # iptables FASTFARM_* chains, ip_forward) and NET_RAW (the 2-second
+    # DHCPDISCOVER rogue-server probe); privileged: true already grants
+    # both, so no change is required here — a narrowed cap_add list must
+    # include them before enabling the gateway.
     privileged: true
     cap_add:
       - NET_BIND_SERVICE
@@ -19,5 +25,24 @@ services:
       FF_HTTP_PORT: 8080
       FF_SSH_PUBKEY: ""
       FF_DATA_DIR: /data
+      # --- Built-in DHCP + DNS + NAT Gateway (Head-Node Mode) ---------------
+      # OFF by default: leave everything below commented out and FastFarm
+      # never touches DHCP, DNS, or the firewall. To run a 2-NIC isolated
+      # cluster (management NIC keeps the default route; a dedicated switch
+      # on FF_DHCP_INTERFACE serves the nodes), uncomment and fill in the
+      # block — full reference: docs/DHCP_GATEWAY.md §4. FF_DHCP_INTERFACE
+      # is REQUIRED when enabled and must NOT carry the host's default route.
+      #
+      # FF_DHCP_ENABLED: "true"
+      # FF_DHCP_INTERFACE: "enp2s0"         # REQUIRED: isolated cluster NIC
+      # FF_DHCP_CIDR: "10.77.0.1/24"        # optional: assign if NIC has no IP
+      # FF_DHCP_RANGE_START: "10.77.0.50"   # optional: defaults to <subnet>.50
+      # FF_DHCP_RANGE_END: "10.77.0.250"    # optional: defaults to <subnet>.250
+      # FF_DHCP_LEASE_TIME: "12h"           # optional: lease duration
+      # FF_DHCP_NAT: "true"                 # optional: masquerade cluster -> upstream
+      # FF_DHCP_UPSTREAM: ""                # optional: default-route NIC (auto)
+      # FF_DHCP_DNS: ""                     # optional: upstream resolvers (host resolv.conf)
+      # FF_DHCP_ALLOW_DEFAULT_ROUTE: "false"    # danger override, see docs
+      # FF_DHCP_SKIP_CONFLICT_CHECK: "false"    # danger override, see docs
     volumes:
       - ./data:/data

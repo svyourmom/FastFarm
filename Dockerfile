@@ -205,10 +205,19 @@ FROM public.ecr.aws/docker/library/alpine:3.20
 #                     the Time page validates configured timezones with
 #                     time.LoadLocation (docs/DESIGN_SPEC.md §9.8), which
 #                     reads /usr/share/zoneinfo
+#   dnsmasq         — the managed DHCP/DNS engine of the built-in gateway
+#                     (Head-Node Mode, docs/DHCP_GATEWAY.md; only spawned
+#                     when FF_DHCP_ENABLED=true, which defaults to false)
+#   iptables        — FASTFARM_* NAT chains (masquerade + forwarding)
+#   iproute2        — `ip addr replace` / `ip link set` for FF_DHCP_CIDR
+#                     cluster-NIC assignment
 RUN apk add --no-cache \
         ca-certificates \
         buildah \
+        dnsmasq \
         git \
+        iptables \
+        iproute2 \
         netavark \
         skopeo \
         squashfs-tools \

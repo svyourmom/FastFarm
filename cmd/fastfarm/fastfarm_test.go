@@ -4,13 +4,16 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/dhcp"
 	"github.com/svyourmom/fastfarm/internal/store"
 )
 
@@ -84,6 +87,203 @@ func TestBannerSubstitution(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("banner missing %q:\n%s", want, got)
 		}
+	}
+}
+
+// TestBannerHeadNodeMatchesDHCPGatewayDoc renders the Head-Node Mode banner
+// with the doc's own example values (docs/DHCP_GATEWAY.md, "Startup Banner
+// (Head-Node Mode)") and compares it, byte for byte, against the fenced
+// block in the doc. Any drift between the printed banner and the documented
+// one fails here — including the en dash in the pool range.
+func TestBannerHeadNodeMatchesDHCPGatewayDoc(t *testing.T) {
+	doc, err := os.ReadFile(filepath.Join("..", "..", "docs", "DHCP_GATEWAY.md"))
+	if err != nil {
+		t.Fatalf("read doc: %v", err)
+	}
+	lines := strings.Split(string(doc), "\n")
+	var block []string
+	inBlock := false
+	for _, ln := range lines {
+		if !inBlock {
+			if ln == "FastFarm ready (Head-Node Mode)" {
+				inBlock = true
+				block = append(block, ln)
+			}
+			continue
+		}
+		if ln == "```" {
+			break
+		}
+		block = append(block, ln)
+	}
+	if len(block) < 2 {
+		t.Fatal("Head-Node banner block not found in docs/DHCP_GATEWAY.md")
+	}
+	want := strings.Join(block, "\n") + "\n"
+
+	// The doc's example topology: management enp1s0 = 192.168.1.10,
+	// cluster enp2s0 = 10.77.0.1/24, pool .50–.250, 12h leases, NAT on.
+	_, subnet, err := net.ParseCIDR("10.77.0.0/24")
+	if err != nil {
+		t.Fatalf("parse subnet: %v", err)
+	}
+	res := &dhcp.Resolved{
+		Interface:     "enp2s0",
+		Subnet:        subnet,
+		GatewayIP:     net.ParseIP("10.77.0.1"),
+		PoolStart:     net.ParseIP("10.77.0.50"),
+		PoolEnd:       net.ParseIP("10.77.0.250"),
+		UpstreamIface: "enp1s0",
+	}
+	got := renderHeadNodeBanner("enp1s0", "192.168.1.10", "8080", res,
+		dhcp.Config{LeaseTime: 12 * time.Hour, NAT: true})
+	if got != want {
+		t.Errorf("Head-Node banner drifted from docs/DHCP_GATEWAY.md:\ngot:\n%q\nwant:\n%q", got, want)
+	}
+}
+
+// TestBannerHeadNodeNATDisabled covers the airgapped variant: with
+// FF_DHCP_NAT=false the NAT line reports the gateway as disabled instead of
+// printing a masquerade direction.
+func TestBannerHeadNodeNATDisabled(t *testing.T) {
+	_, subnet, err := net.ParseCIDR("10.77.0.0/24")
+	if err != nil {
+		t.Fatalf("parse subnet: %v", err)
+	}
+	res := &dhcp.Resolved{
+		Interface:     "enp2s0",
+		Subnet:        subnet,
+		GatewayIP:     net.ParseIP("10.77.0.1"),
+		PoolStart:     net.ParseIP("10.77.0.50"),
+		PoolEnd:       net.ParseIP("10.77.0.250"),
+		UpstreamIface: "enp1s0",
+	}
+	got := renderHeadNodeBanner("enp1s0", "192.168.1.10", "8080", res,
+		dhcp.Config{LeaseTime: dhcp.DefaultLeaseTime, NAT: false})
+	if !strings.Contains(got, "NAT Gateway:  disabled (airgapped)") {
+		t.Errorf("NAT-disabled banner missing airgapped line:\n%s", got)
+	}
+	if strings.Contains(got, "MASQUERADE") {
+		t.Errorf("NAT-disabled banner must not mention MASQUERADE:\n%s", got)
+	}
+}
+
+// TestLoadConfigDHCPDefaults verifies the FF_DHCP_* defaults: Head-Node Mode
+// is off unless FF_DHCP_ENABLED is set, NAT defaults to true (when enabled),
+// the lease time is 12h, and no interface/CIDR/pool/upstream/DNS values are
+// invented (docs/DHCP_GATEWAY.md §4).
+func TestLoadConfigDHCPDefaults(t *testing.T) {
+	cfg := LoadConfig(func(string) string { return "" })
+	if cfg.DHCP.Enabled {
+		t.Error("DHCP.Enabled = true, want false (default-off)")
+	}
+	gw := cfg.DHCP.Gateway
+	if gw.Interface != "" || gw.CIDR != "" || gw.RangeStart != "" || gw.RangeEnd != "" || gw.Upstream != "" {
+		t.Errorf("DHCP gateway fields invented from empty env: %+v", gw)
+	}
+	if gw.LeaseTime != dhcp.DefaultLeaseTime {
+		t.Errorf("LeaseTime = %v, want %v", gw.LeaseTime, dhcp.DefaultLeaseTime)
+	}
+	if !gw.NAT {
+		t.Error("NAT = false, want true (default when enabled)")
+	}
+	if gw.AllowDefaultRoute || gw.SkipConflictCheck {
+		t.Errorf("danger overrides defaulted on: %+v", gw)
+	}
+	if len(gw.DNSServers) != 0 {
+		t.Errorf("DNSServers = %v, want empty (host resolv.conf fallback)", gw.DNSServers)
+	}
+	if gw.DataDir != DefaultDataDir {
+		t.Errorf("DataDir = %q, want %q", gw.DataDir, DefaultDataDir)
+	}
+}
+
+// TestLoadConfigDHCPOVERRIDES verifies every FF_DHCP_* variable is honored,
+// including the NAT tri-state (unset → true, explicit false → false) and
+// DataDir propagation from FF_DATA_DIR.
+func TestLoadConfigDHCPOVERRIDES(t *testing.T) {
+	env := map[string]string{
+		"FF_DATA_DIR":                 "/var/lib/fastfarm",
+		"FF_DHCP_ENABLED":             "true",
+		"FF_DHCP_INTERFACE":           "enp2s0",
+		"FF_DHCP_CIDR":                "10.77.0.1/24",
+		"FF_DHCP_RANGE_START":         "10.77.0.70",
+		"FF_DHCP_RANGE_END":           "10.77.0.200",
+		"FF_DHCP_LEASE_TIME":          "1h30m",
+		"FF_DHCP_NAT":                 "false",
+		"FF_DHCP_UPSTREAM":            "enp1s0",
+		"FF_DHCP_DNS":                 "1.1.1.1, 8.8.8.8 , ,9.9.9.9",
+		"FF_DHCP_ALLOW_DEFAULT_ROUTE": "true",
+		"FF_DHCP_SKIP_CONFLICT_CHECK": "1",
+	}
+	cfg := LoadConfig(func(k string) string { return env[k] })
+	if !cfg.DHCP.Enabled {
+		t.Fatal("DHCP.Enabled = false, want true")
+	}
+	gw := cfg.DHCP.Gateway
+	if gw.Interface != "enp2s0" || gw.CIDR != "10.77.0.1/24" ||
+		gw.RangeStart != "10.77.0.70" || gw.RangeEnd != "10.77.0.200" ||
+		gw.Upstream != "enp1s0" {
+		t.Errorf("string fields not applied: %+v", gw)
+	}
+	if gw.LeaseTime != 90*time.Minute {
+		t.Errorf("LeaseTime = %v, want 1h30m", gw.LeaseTime)
+	}
+	if gw.NAT {
+		t.Error("NAT = true, want false (explicit override)")
+	}
+	if !gw.AllowDefaultRoute || !gw.SkipConflictCheck {
+		t.Errorf("danger overrides not applied: %+v", gw)
+	}
+	wantDNS := []string{"1.1.1.1", "8.8.8.8", "9.9.9.9"}
+	if len(gw.DNSServers) != len(wantDNS) {
+		t.Fatalf("DNSServers = %v, want %v", gw.DNSServers, wantDNS)
+	}
+	for i, want := range wantDNS {
+		if gw.DNSServers[i] != want {
+			t.Errorf("DNSServers[%d] = %q, want %q", i, gw.DNSServers[i], want)
+		}
+	}
+	if gw.DataDir != "/var/lib/fastfarm" {
+		t.Errorf("DataDir = %q, want /var/lib/fastfarm", gw.DataDir)
+	}
+}
+
+// TestLoadConfigDHCPTolerance verifies invalid FF_DHCP_* values never brick
+// startup: a bad lease time or boolean logs a warning (captured by the test
+// logger) and falls back to the documented default; FF_DHCP_ENABLED=0 keeps
+// the gateway off.
+func TestLoadConfigDHCPTolerance(t *testing.T) {
+	env := map[string]string{
+		"FF_DHCP_ENABLED":             "true",
+		"FF_DHCP_LEASE_TIME":          "not-a-duration",
+		"FF_DHCP_NAT":                 "maybe",
+		"FF_DHCP_INTERFACE":           "eth9",
+		"FF_DHCP_ALLOW_DEFAULT_ROUTE": "yes-please",
+	}
+	cfg := LoadConfig(func(k string) string { return env[k] })
+	gw := cfg.DHCP.Gateway
+	if gw.LeaseTime != dhcp.DefaultLeaseTime {
+		t.Errorf("LeaseTime = %v, want default %v after invalid value", gw.LeaseTime, dhcp.DefaultLeaseTime)
+	}
+	if !gw.NAT {
+		t.Error("NAT = false, want default true after invalid value")
+	}
+	if gw.AllowDefaultRoute {
+		t.Error("AllowDefaultRoute = true, want default false after invalid value")
+	}
+	if gw.Interface != "eth9" {
+		t.Errorf("Interface = %q, want eth9 (unrelated valid field)", gw.Interface)
+	}
+
+	off := LoadConfig(func(k string) string {
+		if k == "FF_DHCP_ENABLED" {
+			return "0"
+		}
+		return ""
+	})
+	if off.DHCP.Enabled {
+		t.Error("DHCP.Enabled = true for FF_DHCP_ENABLED=0, want false")
 	}
 }
 

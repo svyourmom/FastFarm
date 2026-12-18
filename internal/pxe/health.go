@@ -86,6 +86,13 @@ type HealthConfig struct {
 	// overwritten from the TFTP listener when one is configured.
 	// Nil → zeros.
 	Counters func() core.PXECounters
+
+	// DHCP is the built-in gateway health provider (Head-Node Mode,
+	// docs/DHCP_GATEWAY.md). Its Health() result is embedded under the
+	// `dhcp` key of the payload. Nil (FF_DHCP_ENABLED=false, the default)
+	// omits the key entirely — the payload stays byte-identical to the
+	// pre-gateway shape.
+	DHCP core.DHCPHealthProvider
 }
 
 // HealthProvider aggregates PXE health into core.PXEHealth.
@@ -163,6 +170,13 @@ func (h *HealthProvider) Health(ctx context.Context) (*core.PXEHealth, error) {
 
 	hp.Counters = h.counters()
 	hp.RecentErrors = h.recentErrors()
+
+	// Head-Node Mode (docs/DHCP_GATEWAY.md): embed the built-in gateway
+	// health under `dhcp` when a provider is configured; the omitempty tag
+	// keeps the payload unchanged when FF_DHCP_ENABLED=false.
+	if h.cfg.DHCP != nil {
+		hp.DHCP = h.cfg.DHCP.Health()
+	}
 	return hp, nil
 }
 
