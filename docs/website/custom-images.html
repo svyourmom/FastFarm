@@ -187,7 +187,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 <h2>Existing recipes to learn from</h2>
 <ul>
   <li><code>packaging/default-image/</code> — the built-in Alpine 3.20 starter image recipe in the main repo.</li>
-  <li><a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> — ready-to-connect Git repo with live-verified recipes: <code>alpine-compute</code>, <strong>Ubuntu 24.04 LTS with real systemd</strong>, and a direct-framebuffer <code>doom</code> image.</li>
+  <li><a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> — ready-to-connect Git repo with live-verified recipes: <code>alpine-compute</code>, <strong>Ubuntu 24.04 LTS with real systemd</strong>, a direct-framebuffer <code>doom</code> image, and the Kubernetes netboot set — <code>k8s-x86_64</code> (Alpine k3s control plane), <code>k8s-nvidia-x86_64</code> (Ubuntu 24.04 NVIDIA CUDA worker), and <code>k8s-rocm-x86_64</code> (Ubuntu 24.04 AMD ROCm worker).</li>
 </ul>
 
 <h2>Common failures</h2>

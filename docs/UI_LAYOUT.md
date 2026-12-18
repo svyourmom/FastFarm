@@ -248,17 +248,19 @@ Build status badges (Image Management):
 
 ---
 
-### 4.5 Clustering (`/clustering`) — Kubernetes (k3s) Bootstrapping
+### 4.5 Clustering (`/clustering`) — Kubernetes (k3s) Bootstrapping + GPU Operators
 
 **Layout**: create form on top, cluster card grid, and an expandable detail panel for the selected cluster. Operator guide: [KUBERNETES.md](./KUBERNETES.md).
 
 - **① Create cluster**: name input + image picker (ready & enabled images; the `#k8s` recipe is the cluster image) → `POST /api/v1/clusters`. The join token is generated server-side — the UI only ever shows its 4-char prefix (D3).
-- **Cluster cards**: name, computed status badge (D6 — `provisioning` amber / `forming` blue pulsing / `ready` green, §3-style tokens; the server computes, the UI only renders), node count, CP online indicator, workers-ready count, kubeconfig ✓ flag. Click to open/close the detail panel.
+- **Cluster cards**: name, computed status badge (D6 — `provisioning` amber / `forming` blue pulsing / `ready` green, §3-style tokens; the server computes, the UI only renders), node count, CP online indicator, workers-ready count, kubeconfig ✓ flag, and a compact **GPU badge** (`N × GPU` or `GPU ops on`) once any operator reports capacity or is enabled (Slice B). Click to open/close the detail panel.
 - **② Detail — status cards**: Status, Control-plane (online / not online yet), Workers joined (`ready / expected`), Join token prefix (copyable).
-- **② Detail — assign members**: MAC input + role select (the `control-plane` option disables once a CP exists — single-CP rule, D4) → `POST .../nodes`; bulk **Add all #k8s nodes** assigns every unassigned `#k8s`-tagged node (first becomes CP when the cluster has none). Assignment pins nodes to the cluster image server-side.
-- **② Detail — members table**: MAC, role badge, node status (`NodeStatusBadge` + hostname), k3s node name, per-row **Remove** (`DELETE .../nodes/{mac}`).
+- **② Detail — hardware-detection banner (Slice B, D4)**: when `#nvidia` / `#amd`-tagged members exist while the matching operator is disabled, a non-intrusive cyan banner offers a one-click **Enable**.
+- **② Detail — GPU Operators (Slice B)**: NVIDIA CUDA & AMD ROCm cards, each with an enable toggle, status pill (disabled/pending/installing/ready/degraded — `AddonStatusPill`), live `N × nvidia.com/gpu` capacity badge, the agent's status message, a **driver-mode** selector (`preinstalled`/`in-tree` recommended vs `operator`/`kmm`), a collapsible `values.yaml` editor (Save/Revert), and an inline warning when enabled while GPU-tagged members boot an image lacking the vendor tag (D5). Patches go to `PUT .../addons/{addon_id}`.
+- **② Detail — assign members**: MAC input + role select (the `control-plane` option disables once a CP exists — single-CP rule, D4) + optional **per-node image override** dropdown (Slice B, D5 — defaults to the cluster image; entering a discovered GPU node's MAC auto-highlights the matching `#k8s` + `#nvidia` / `#amd` recipe) → `POST .../nodes`; bulk **Add all #k8s nodes** assigns every unassigned `#k8s`-tagged node (first becomes CP when the cluster has none). Assignment pins nodes to the chosen image server-side.
+- **② Detail — members table**: MAC, role badge, node status (`NodeStatusBadge` + hostname), k3s node name, effective **Image** (pinned override or cluster image), per-row **Remove** (`DELETE .../nodes/{mac}`).
 - **③ Detail — actions**: **Download kubeconfig** (disabled until `has_kubeconfig`; raw YAML via `GET .../kubeconfig`), **Rotate token** (confirm → `PATCH {rotate_token:true}`), **Delete cluster** (confirm → `DELETE`; members return to the unassigned pool).
-- **Data**: `GET /api/v1/clusters` + `GET /api/v1/clusters/{id}/nodes` polled ~10 s; no cluster events in the Live Feed (`core.EventType` frozen). Node Status (`/`) shows a violet cluster badge (`cluster-id · CP`/`· worker`) on rows with a `cluster_id`.
+- **Data**: `GET /api/v1/clusters` + `GET /api/v1/clusters/{id}/nodes` + (in detail) `GET .../addons` polled ~10 s; no cluster events in the Live Feed (`core.EventType` frozen). Node Status (`/`) shows a violet cluster badge (`cluster-id · CP`/`· worker`) on rows with a `cluster_id`.
 
 ---
 

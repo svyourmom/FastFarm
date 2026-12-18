@@ -259,4 +259,4 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 5. **Image Import/Export & Log Export** — QCOW2/raw ingest, `.tar.zst` bundles, filtered log export/shipping.
 6. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons.
    - **Slice A (k3s MVP)**: [docs/PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) — ✅ merged on `main`; operator guide: [docs/KUBERNETES.md](./KUBERNETES.md); live-hardware verification gate (plan §4) still open.
-   - **Slice B (NVIDIA CUDA & AMD ROCm GPU Operators + Demo GPU Images + Website Sync)**: [docs/PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md) — 📝 planned (Rev 1), awaiting review before implementation.
+   - **Slice B (NVIDIA CUDA & AMD ROCm GPU Operators + Demo GPU Images + Website Sync)**: [docs/PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md) — 🔧 implemented on branch `feat/k8s-gpu-operators` (pending review/merge); operator guide: [docs/KUBERNETES.md §6](./KUBERNETES.md); live-hardware verification gate (plan §4) still open.

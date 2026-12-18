@@ -1,8 +1,8 @@
-# FastFarm — Kubernetes Clustering Guide (k3s, Slice A)
+# FastFarm — Kubernetes Clustering Guide (k3s, Slice A + GPU Operators)
 
-> **Status**: Slice A of [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) is implemented and merged on `main`: cluster persistence, the cluster API + node-facing config endpoints, the join agent (`discovery/k8s-agent.sh`), and the working **Clustering** page. A ready-to-sync `k8s-x86_64` image recipe lives in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) (`x86_64/k8s/`). The live-hardware verification gate (plan §4: 3-node formation, kubeconfig download, CP-late race, late assignment, heartbeat, rotation) is **open** until run on real hardware.
+> **Status**: Slice A of [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) is implemented and merged on `main`: cluster persistence, the cluster API + node-facing config endpoints, the join agent (`discovery/k8s-agent.sh`), and the working **Clustering** page. Slice B of [PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md) — **NVIDIA CUDA & AMD ROCm GPU Operators** — is implemented on the `feat/k8s-gpu-operators` branch (pending review/merge): the add-on catalog + render pipeline, the management/agent API, the CP manifest reconciler, and the GPU Operators UI. Ready-to-sync image recipes live in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images): `x86_64/k8s/` (Alpine CP), `x86_64/k8s-nvidia/`, and `x86_64/k8s-rocm/` (Ubuntu 24.04 GPU workers, §6). The live-hardware verification gates (Slice A plan §4 and Slice B plan §4) are **open** until run on real hardware.
 
-This guide covers the operator workflow: create a cluster → tag/pin nodes → boot them → `kubectl get nodes` → download the kubeconfig. Troubleshooting and airgap mirroring are in §6 and §7.
+This guide covers the operator workflow: create a cluster → tag/pin nodes → boot them → `kubectl get nodes` → download the kubeconfig → enable the GPU operators (§6). Troubleshooting and airgap mirroring are in §7 and §8.
 
 ---
 
@@ -15,7 +15,7 @@ This guide covers the operator workflow: create a cluster → tag/pin nodes → 
 - **Plaintext join token with rotation** (D3): the token lives in SQLite (accepted for MVP, same trust model as `ssh_pubkey`); it is only ever served to assigned-node MACs, and the UI shows only a 4-char prefix. Rotation regenerates it.
 - **Clock-skew & arch guards**: assigning a node verifies its architecture matches the cluster image (`400` on mismatch) and checks its reported clock skew (surfacing a warning toast and amber alert icon on the Clustering page if skew exceeds the threshold, since etcd and TLS degrade with drifted clocks).
 
-**Not in Slice A** (later slices per the plan): high-availability / multi-control-plane, NVIDIA/AMD GPU Operator day-1 add-ons, Talos/kubeadm images, arm64 k3s.
+**Not in Slice A** (later slices per the plan): high-availability / multi-control-plane, Talos/kubeadm images, arm64 k3s. **Slice B added the GPU operators** (§6): NVIDIA CUDA & AMD ROCm operator add-ons with a CP-side manifest reconciler, per-node image overrides, and the GPU Operators UI.
 
 ---
 
@@ -28,6 +28,7 @@ This guide covers the operator workflow: create a cluster → tag/pin nodes → 
 3. On a 200 response the agent dispatches on role:
    - **control-plane**: launches `k3s server`, waits for the kubeconfig k3s writes, then POSTs it to `POST /api/v1/clusters/{id}/kubeconfig?mac={mac}`.
    - **worker**: re-polls until `cp_endpoint` is published (the CP may still be booting — this is the CP-late race, handled natively), then launches `k3s agent --server $cp_endpoint --token $token`. k3s retries from there on.
+   - After uploading the kubeconfig the CP agent keeps running: it reconciles the GPU add-on manifests and reports operator status (§6, Track C).
 4. FastFarm computes cluster status from member heartbeats: no members or CP not online → `provisioning`; CP online and every worker online → `ready`; otherwise → `forming`.
 
 There are **no cluster events in the Live Feed** (`core.EventType` is frozen); node online/offline transitions remain the feed's source of liveness.
@@ -37,7 +38,7 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 ## 3. Prerequisites
 
 - **A custom `k8s` image built and enabled (required — not built-in):** FastFarm's built-in `default` image does **not** include `k3s` or `k8s-agent`. Selecting `default` (or another plain OS image) on the Clustering page will boot the nodes normally, and the cluster will stay `provisioning` forever.
-  - **Fastest path:** connect [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) on the **Images** page → **Sync All**. It includes `x86_64/k8s/` (`k8s-x86_64`), which bakes in the pinned k3s release (`v1.37.3+k3s1`, SHA-256 verified) and `discovery/k8s-agent.sh` (see §7 for airgap mirroring and version bumps).
+  - **Fastest path:** connect [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) on the **Images** page → **Sync All**. It includes `x86_64/k8s/` (`k8s-x86_64`), which bakes in the pinned k3s release (`v1.37.3+k3s1`, SHA-256 verified) and `discovery/k8s-agent.sh` (see §8 for airgap mirroring and version bumps).
   - **Custom recipe:** author your own `image.yaml` + `Containerfile` per [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md), installing `k3s` and embedding `discovery/k8s-agent.sh` alongside `fastfarm-ready`, and register it via Git sync or inline Containerfile.
 - **Matching node architecture (`x86_64` for `k8s-x86_64`):** the backend rejects assigning a node whose architecture does not match the cluster image (`400`). The `k8s-agent.sh` script itself is arch-agnostic, while the ready-to-sync `k8s-x86_64` recipe targets `x86_64`.
 - **`#k8s` tag on candidate nodes** (manual tag): not strictly required to assign, but it drives the Clustering page's bulk "Add all #k8s nodes" action and matches the `k8s-x86_64` image's required-tag convention.
@@ -52,7 +53,7 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
    - type a node MAC + role (**control-plane** first, **worker** for the rest) and hit **Assign**, or
    - hit **Add all #k8s nodes** to bulk-assign every unassigned `#k8s`-tagged node (the first becomes control-plane when the cluster has none yet).
    Assignment **pins** each node to the cluster's image automatically.
-3. **PXE-boot the members.** Order does not matter: workers that boot before the CP re-poll their config until the CP endpoint appears (§6).
+3. **PXE-boot the members.** Order does not matter: workers that boot before the CP re-poll their config until the CP endpoint appears (§7).
 4. **Watch it form** — the cluster card moves `provisioning` → `forming` → `ready`; the detail panel shows CP-online, workers-joined counts, and the members table (MAC, role, node status, k3s node name).
 5. **Use the cluster** — once the CP uploads its kubeconfig (detail panel button enables), download it and point kubectl at the cluster:
 
@@ -80,17 +81,105 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 
 | Route | Purpose |
 | :--- | :--- |
-| `GET /api/v1/clusters` · `POST /api/v1/clusters` | List / create (201; duplicate name → 409) |
+| `GET /api/v1/clusters` · `POST /api/v1/clusters` | List / create (201; duplicate name → 409). List rows carry `nvidia_nodes` / `amd_nodes` (GPU-tagged member counts) and the full `addons` array |
 | `GET /api/v1/clusters/{id}` · `PATCH` · `DELETE` | Read / rename·re-image·rotate / delete (204) |
-| `GET /api/v1/clusters/{id}/nodes` · `POST .../nodes` | Members / assign (pins to cluster image; second CP → 409) |
+| `GET /api/v1/clusters/{id}/nodes` · `POST .../nodes` | Members / assign (pins to cluster image or the request's optional `image_id` override; second CP → 409) |
 | `DELETE /api/v1/clusters/{id}/nodes/{mac}` | Unassign (204) |
 | `GET /api/v1/clusters/{id}/kubeconfig` | Download (409 before CP upload) |
 | `POST /api/v1/clusters/{id}/kubeconfig?mac=` | *Node-facing* — CP agent upload (≤256 KB) |
 | `GET /api/v1/nodes/{mac}/cluster-config` | *Node-facing* — post-boot config fetch (D2) |
+| `GET /api/v1/clusters/{id}/addons` | Add-on catalog state (bare `ClusterAddonDTO[]`; defaults synthesized for add-ons without a config row) |
+| `PUT /api/v1/clusters/{id}/addons/{addon_id}` | Optional patch (`enabled`, `driver_mode`, `chart_version`, `values_yaml`); nil fields unchanged, a real change re-arms status (400 on bad values YAML / >32 KB / invalid driver mode) |
+| `GET /api/v1/clusters/{id}/addons/manifests?mac=` | *Node-facing* — rendered HelmChart bundle with `ETag`; 200 body / 304 unchanged / 204 nothing enabled |
+| `POST /api/v1/clusters/{id}/addons/status?mac=` | *Node-facing* — CP agent report (per-add-on status, message, allocatable GPU capacity) |
 
 ---
 
-## 6. Troubleshooting
+## 6. GPU Operators (NVIDIA CUDA & AMD ROCm) — Slice B
+
+FastFarm ships a typed, curated two-operator add-on catalog for k3s clusters: **NVIDIA CUDA** and **AMD ROCm** GPU operators, delivered as native k3s `HelmChart` CRDs. Operators are **disabled by default** — enabling one never happens silently (D4), so an airgapped or CPU-only cluster never pulls gigabytes of operator containers by accident.
+
+### Why Ubuntu GPU workers + Alpine CP
+
+GPU driver images are heavy (Ubuntu 24.04 + kernel + driver), and real clusters rarely put GPUs on the control plane. Slice B therefore splits roles (D5):
+
+- **Control plane** stays on the tiny Alpine `k8s-x86_64` image (~tens of MB RAM-booted) and runs the add-on reconciler.
+- **Workers** boot `k8s-nvidia-x86_64` or `k8s-rocm-x86_64` (Ubuntu 24.04, pinned k3s, pre-compiled driver modules, `curl` for the reconciler) via the **per-node image override** in the assign form. Assigning still enforces `node.Arch == image.Arch` and pins the node to the chosen image.
+
+Both GPU recipes live in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) (`x86_64/k8s-nvidia/`, `x86_64/k8s-rocm/`) — sync them on the **Images** page like any other recipe.
+
+### Enabling an operator
+
+1. Open the cluster's **Clustering** detail page. GPU-tagged members (`#nvidia` / `#amd`) trigger a one-click **Enable** banner.
+2. In the **GPU Operators** section, toggle **NVIDIA CUDA** and/or **AMD ROCm**. Pick a **driver mode** (below) and optionally expand the `values.yaml` editor for Helm overrides (e.g. MIG / time-slicing). Save.
+3. Within ~30 s the CP `k8s-agent` writes `/var/lib/rancher/k3s/server/manifests/fastfarm-addons.yaml` and k3s's native `helm-controller` reconciles the release. The status pill moves `pending → installing → ready` (or `degraded` with the agent's message), and the card shows allocatable capacity (`N × nvidia.com/gpu`). Disabling removes the manifest and cleans up the release.
+
+### Driver modes (D3)
+
+Stateless RAM-booted nodes should not compile kernel modules in tmpfs on every reboot, so the defaults use **host-provided drivers**:
+
+| Add-on | Mode | What it does |
+| :--- | :--- | :--- |
+| `nvidia-gpu-operator` | `preinstalled` *(default)* | `driver.enabled: false`, `toolkit.enabled: true` — uses the driver baked into the `k8s-nvidia-x86_64` image (Ubuntu 24.04 `nvidia-headless-550-open` / `nvidia-utils-550`, zero runtime DKMS). |
+| `nvidia-gpu-operator` | `operator` | `driver.enabled: true` — the operator compiles/installs its own driver (needs kernel headers; for vanilla Ubuntu nodes). |
+| `amd-gpu-operator` | `in-tree` *(default)* | `deviceConfig.spec.driver.enable: false`, `blacklist: false` — uses Ubuntu's in-tree `amdgpu` + firmware from `k8s-rocm-x86_64`. |
+| `amd-gpu-operator` | `kmm` | `driver.enable: true` — out-of-tree ROCm DKMS build (for Instinct GPUs needing the Kernel Module Middleware). |
+
+The NVIDIA manifest bakes k3s-safe `toolkit.env` defaults (`CONTAINERD_CONFIG=/var/lib/rancher/k3s/agent/etc/containerd/config.toml`, `CONTAINERD_SOCKET=/run/k3s/containerd/containerd.sock`, `CONTAINERD_RUNTIME_CLASS=nvidia`, `CONTAINERD_SET_AS_DEFAULT=true`) so the toolkit patches k3s's containerd instead of the ignored `/etc/containerd/config.toml` (D2). Enabling **AMD** auto-renders a pinned `cert-manager` prerequisite in the same bundle (its webhooks crashloop without it).
+
+### Smoke tests
+
+After the operator reports **ready**, verify GPU scheduling with a copy-pasteable pod:
+
+```yaml
+# CUDA (NVIDIA): requests nvidia.com/gpu
+apiVersion: v1
+kind: Pod
+metadata:
+  name: cuda-smoke
+spec:
+  restartPolicy: Never
+  containers:
+    - name: cuda
+      image: nvidia/cuda:12.4.1-base-ubuntu22.04
+      command: ["nvidia-smi"]
+      resources:
+        limits:
+          nvidia.com/gpu: 1
+---
+# ROCm (AMD): requests amd.com/gpu
+apiVersion: v1
+kind: Pod
+metadata:
+  name: rocm-smoke
+spec:
+  restartPolicy: Never
+  containers:
+    - name: rocm
+      image: rocm/rocm-terminal:6.2.4
+      command: ["rocminfo"]
+      resources:
+        limits:
+          amd.com/gpu: 1
+```
+
+`kubectl apply -f <pod>.yaml && kubectl logs cuda-smoke` (or `rocm-smoke`) should print the GPU. `kubectl get nodes -o custom-columns=NAME:.metadata.name,NVIDIA:.status.allocatable.'nvidia\.com/gpu',AMD:.status.allocatable.'amd\.com/gpu'` shows per-node capacity.
+
+### Airgap Helm mirroring
+
+The chart catalog is pinned (NVIDIA `gpu-operator` **v26.7.3**, AMD `gpu-operator-charts` **v1.5.1**, cert-manager **v1.22.0** — verified against the live Helm indexes). On an airgapped LAN, host the charts on an internal mirror and override the repo URLs at build/render time — the pinned version still applies:
+
+| Env var | Pinned default |
+| :--- | :--- |
+| `FF_HELM_NVIDIA_REPO` | `https://helm.ngc.nvidia.com/nvidia` |
+| `FF_HELM_AMD_REPO` | `https://rocm.github.io/gpu-operator` |
+| `FF_HELM_CERTMANAGER_REPO` | `https://charts.jetstack.io` |
+
+A per-row `chart_version` override (`PUT /api/v1/clusters/{id}/addons/{addon_id}`) pins a different chart release; an empty value means the pinned catalog default.
+
+---
+
+## 7. Troubleshooting
 
 | Symptom | Cause & fix |
 | :--- | :--- |
@@ -102,6 +191,12 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 | `409 cluster already has a control-plane` | Single-CP rule (D4). Remove the existing CP from the cluster first, or pick another cluster. |
 | Node boots a non-k8s image | Its pin was changed or deleted with the cluster. Re-assign it (assignment re-pins) or pin manually in Images. |
 | kubeconfig button disabled | The CP has not uploaded yet (`409` by design). Wait for CP **Online** + k3s start, or check the CP console. |
+| GPU operator stuck `pending`/`installing` | The CP `k8s-agent` reconciler pulls the manifest every `FF_K8S_ADDON_SYNC_SEC` (30 s). Check the CP console for `addon` log lines; if it says `curl not found` the node is booting an image without curl (use `k8s-nvidia-x86_64`/`k8s-rocm-x86_64`, or add curl to a custom image) — the reconciler disables add-ons and warns. |
+| NVIDIA pods `ContainerIllegal` / no `nvidia.com/gpu` capacity | The toolkit patched the wrong containerd config. Ensure `driver_mode=preinstalled` with the `k8s-nvidia-x86_64` image (k3s `toolkit.env` defaults are baked in); a custom image must keep k3s's containerd socket at `/run/k3s/containerd/containerd.sock`. |
+| Worker boots GPU image but `nvidia-smi` missing | The node has a Pascal/Volta GPU — the `550-open` driver only supports Turing and newer. Rebuild `k8s-nvidia-x86_64` with `--build-arg FF_NVIDIA_FLAVOR=550` (see fastfarm-images README). |
+| AMD operator `degraded`, webhooks crashloop | `cert-manager` is still installing — FastFarm auto-renders it as a prerequisite; wait for `fastfarm-cert-manager` to be ready, then AMD reconciles. |
+| AMD pods find no `/dev/kfd` / permission denied | The `amdgpu` module or firmware is missing. Use the `k8s-rocm-x86_64` image (copies `/lib/firmware/amdgpu`); confirm `/dev/kfd` + `/dev/dri/renderD*` exist on the node. |
+| Airgapped cluster: charts fail to pull | Point the Helm repos at an internal mirror via `FF_HELM_*_REPO` (§6) and re-render; the pinned chart versions still apply. |
 
 ### Agent knobs (`discovery/k8s-agent.sh`, env or kernel args)
 
@@ -113,12 +208,15 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 | `FF_CLUSTER_CONFIG_URL` | derived | full cluster-config URL override (tests) |
 | `FF_KUBECONFIG_FILE` | `/etc/rancher/k3s/k3s.yaml` | kubeconfig path the CP waits for |
 | `FF_K3S_BIN` | `k3s` (image installs `/usr/local/bin/k3s`) | k3s binary override |
+| `FF_K8S_ADDON_RUNS` | `0` | CP add-on reconcile iterations; `0` = forever (workers ignore this) |
+| `FF_K8S_ADDON_SYNC_SEC` | `30` | CP add-on manifest poll interval (seconds) |
+| `FF_K3S_MANIFEST_DIR` | `/var/lib/rancher/k3s/server/manifests` | k3s auto-import dir the reconciler writes `fastfarm-addons.yaml` into |
 
 The control-plane kubeconfig wait itself is a hard 300 s budget (not a knob) — k3s server writes the file or the CP tail gives up loudly.
 
 ---
 
-## 7. Airgap Mirroring & Version Bumps (D1)
+## 8. Airgap Mirroring & Version Bumps (D1)
 
 The `x86_64/k8s/Containerfile` recipe in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) pins the exact k3s release and verifies its SHA-256 at build time, so builds are reproducible and drift is impossible without a deliberate edit:
 
@@ -139,9 +237,9 @@ ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec
 
 ---
 
-## 8. Related Docs
+## 9. Related Docs
 
-- Execution plan & decisions D1–D7: [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md)
+- Execution plans & decisions: [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) (Slice A) and [PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md) (Slice B, D1–D7)
 - Clustering page spec: [UI_LAYOUT.md §4.5](./UI_LAYOUT.md)
 - Image contract (build/pin rules): [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)
 - Join agent: `discovery/k8s-agent.sh` (bake into your k8s recipe's Containerfile; see §2)
