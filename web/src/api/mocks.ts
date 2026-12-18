@@ -8,6 +8,8 @@
  *   - all 5 MVP node statuses (discovering/booting/online/offline/disabled),
  *   - all 4 build statuses (pending/building/ready/failed),
  *   - a PXE UDP/69 port-conflict case (URL: ?ff_mock=conflict),
+ *   - Head-Node Mode built-in DHCP/DNS/NAT gateway case (URL: ?ff_mock=dhcp,
+ *     docs/DHCP_GATEWAY.md §6),
  *   - 2 seeded clusters (ready + provisioning) exercising the Clustering
  *     page end-to-end (docs/PLANS/kubernetes-clustering.md Slice A),
  *   - selection-preview rows with Changed true AND false (plus every Reason
@@ -729,6 +731,40 @@ function mkHealth(): PXEHealth {
     h.recent_errors = [
       { time: ago(2 * MIN), message: 'TFTP: failed to bind UDP/69 — port conflict (see service health)' },
     ];
+  }
+  // Optional Head-Node Mode scenario: open the app with ?ff_mock=dhcp to
+  // render the Built-In DHCP & Gateway panel, lease table and laptop access
+  // helper (docs/DHCP_GATEWAY.md §6). Mirrors the real DTO: ip_address stays
+  // the management IP; all cluster info lives under the dhcp key.
+  if (typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('ff_mock') === 'dhcp') {
+    h.dhcp = {
+      enabled: true,
+      status: 'active',
+      interface: 'enp2s0',
+      cidr: '10.77.0.1/24',
+      range_start: '10.77.0.50',
+      range_end: '10.77.0.250',
+      lease_time: '12h',
+      nat_enabled: true,
+      nat_status: 'active',
+      upstream_interface: 'enp3s0',
+      upstream_ip: '192.168.1.50',
+      dns_address: '10.77.0.1:53',
+      lease_count: 2,
+      leases: [
+        {
+          mac: '52:54:00:1a:2b:01',
+          ip: '10.77.0.51',
+          hostname: 'node-01',
+          expires_at: new Date(T0 + 11.5 * HOUR).toISOString(),
+        },
+        {
+          mac: '52:54:00:3c:4d:02',
+          ip: '10.77.0.52',
+          expires_at: new Date(T0 + 6 * HOUR).toISOString(),
+        },
+      ],
+    };
   }
   return h;
 }

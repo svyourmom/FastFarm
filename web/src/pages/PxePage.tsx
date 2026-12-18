@@ -3,6 +3,11 @@
  * Option 67/93 bootfiles + DHCP snippets), bootloaders and live request
  * telemetry (docs/UI_LAYOUT.md §4.4, docs/MIXED_ARCH_PXE.md).
  *
+ * When the built-in gateway is active (health.dhcp.enabled, Head-Node Mode,
+ * FF_DHCP_ENABLED=true) a Built-In DHCP & Gateway panel replaces the need for
+ * router DHCP: network summary, live lease table and a laptop access helper
+ * (docs/DHCP_GATEWAY.md §6). With the gateway off the page is unchanged.
+ *
  * Counters come from GET /api/v1/pxe/health, incremented client-side by the
  * events seen since page mount (tftp→tftp_requests, boot→ipxe_scripts_served,
  * checkin→checkins, online→ready_callbacks).
@@ -11,7 +16,7 @@
 import { useRef, type ReactNode } from 'react';
 import { pxeHealth } from '../api/client';
 import { useEventStream } from '../api/events';
-import type { AssetReadiness, PXECounters } from '../api/types';
+import type { AssetReadiness, PXECounters, ServiceState } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
 import { relTime } from '../lib/format';
 import { CopyButton } from '../components/CopyButton';
@@ -70,6 +75,49 @@ function ArchPills({ byArch, fallback }: { byArch?: Record<string, AssetReadines
   );
 }
 
+// Head-Node Mode gateway status (active|error|disabled) mapped onto the
+// shared ServiceState badge palette (docs/UI_LAYOUT.md §3 tokens).
+const DHCP_STATE: Record<string, ServiceState> = {
+  active: 'listening',
+  error: 'conflict',
+  disabled: 'stopped',
+};
+
+/** "in 11h 42m" / "expired" for the lease table's Expires column. */
+function leaseExpiry(iso: string, now = Date.now()): string {
+  const t = Date.parse(iso);
+  if (Number.isNaN(t)) return iso;
+  const s = Math.floor((t - now) / 1000);
+  if (s <= 0) return 'expired';
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h >= 48) return `in ${Math.floor(h / 24)}d ${h % 24}h`;
+  if (h > 0) return `in ${h}h ${m}m`;
+  return `in ${m}m`;
+}
+
+/** "10.77.0.1/24" → "10.77.0.0/24" — the network address for the
+ *  static-route helper (docs/DHCP_GATEWAY.md §5 Option B). */
+function networkAddress(cidr?: string): string {
+  if (!cidr) return '';
+  const [ipStr, bitsStr] = cidr.split('/');
+  const bits = Number.parseInt(bitsStr ?? '', 10);
+  const octets = ipStr.split('.').map((o) => Number.parseInt(o, 10));
+  if (
+    octets.length !== 4 ||
+    octets.some((o) => Number.isNaN(o) || o < 0 || o > 255) ||
+    Number.isNaN(bits) ||
+    bits < 0 ||
+    bits > 32
+  ) {
+    return cidr;
+  }
+  const ip = ((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3]) >>> 0;
+  const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
+  const net = (ip & mask) >>> 0;
+  return `${net >>> 24}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${bits}`;
+}
+
 export function PxePage() {
   const { data: health, loading } = useQuery(pxeHealth, [], { pollMs: 10_000 });
   const { events } = useEventStream();
@@ -106,6 +154,16 @@ export function PxePage() {
   if (!health) return <div className="p-8 text-center text-sm text-red-400">PXE health unavailable.</div>;
 
   const conflict = health.tftp.state === 'conflict';
+
+  // Head-Node Mode gateway (docs/DHCP_GATEWAY.md §6): present only when
+  // FF_DHCP_ENABLED=true and the server embedded its health DTO.
+  const dhcp = health.dhcp?.enabled ? health.dhcp : undefined;
+  const leases = dhcp?.leases ?? [];
+  // Example node address for the ssh -J helper: first live lease, else the
+  // pool start (a guaranteed-servable address in the cluster subnet).
+  const exampleNode = leases[0]?.ip ?? dhcp?.range_start ?? '';
+  const sshJumpCmd =
+    dhcp?.upstream_ip && exampleNode ? `ssh -J <host-user>@${dhcp.upstream_ip} root@${exampleNode}` : '';
 
   // The HTTP port comes from the live health payload (health.http.addr, e.g.
   // ":9090" when FF_HTTP_PORT=9090) — never hardcoded. An empty addr means
@@ -151,6 +209,78 @@ export function PxePage() {
     '}',
   ].join('\n');
 
+  // Router DHCP option values + mixed-arch snippets. In Head-Node Mode the
+  // built-in gateway replaces the router's DHCP server, so the same block is
+  // collapsed behind a notice instead of being removed (docs/DHCP_GATEWAY.md §6).
+  const routerBody = (
+    <>
+      <div className="mt-3 flex flex-col gap-3">
+        <div>
+          <div className="mb-1 text-slate-500">Option 66 (Next-Server / TFTP)</div>
+          <div className="flex items-center gap-1">
+            <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-sm text-slate-200">
+              {health.option_66}
+            </code>
+            <CopyButton text={health.option_66} title="Copy option 66" />
+          </div>
+        </div>
+        <div>
+          <div className="mb-1 text-slate-500">Option 67 (Bootfile — per client arch, Option 93)</div>
+          <div className="flex flex-col gap-1.5">
+            {(
+              [
+                { label: 'UEFI x86_64 (93 = 7/9)', file: health.option_67_uefi_x86_64 ?? 'ipxe-x86_64.efi' },
+                { label: 'UEFI arm64 (93 = 11)', file: health.option_67_uefi_arm64 ?? 'ipxe-arm64.efi' },
+                { label: 'Legacy BIOS x86_64 (93 = 0)', file: health.option_67_bios },
+              ] as const
+            ).map(({ label, file }) => (
+              <div key={label} className="flex items-center gap-1">
+                <span className="w-44 shrink-0 font-mono text-[11px] leading-tight text-slate-500">{label}</span>
+                <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-sm text-slate-200">
+                  {file}
+                </code>
+                <CopyButton text={file} title={`Copy ${file}`} />
+              </div>
+            ))}
+          </div>
+          <p className="mt-1.5 text-[11px] text-slate-600">
+            <code className="text-slate-500">{health.option_67_uefi}</code> also stays staged
+            as a host-arch alias for single-arch routers.
+          </p>
+        </div>
+      </div>
+
+      {/* Mixed-arch DHCP snippets — collapsible (docs/MIXED_ARCH_PXE.md) */}
+      <details className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60">
+        <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200">
+          Mixed-Arch DHCP Snippets (Option 93)
+        </summary>
+        <div className="flex flex-col gap-3 border-t border-slate-800 px-3 py-3">
+          {(
+            [
+              { name: 'dnsmasq', snippet: dnsmasqSnippet },
+              { name: 'ISC DHCP (dhcpd.conf)', snippet: iscSnippet },
+            ] as const
+          ).map(({ name, snippet }) => (
+            <div key={name}>
+              <div className="mb-1 flex items-center justify-between">
+                <span className="text-slate-500">{name}</span>
+                <CopyButton text={snippet} title={`Copy ${name} snippet`} />
+              </div>
+              <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-300">
+                {snippet}
+              </pre>
+            </div>
+          ))}
+          <p className="text-[11px] text-slate-600">
+            Full guide (Kea, pfSense/OPNsense, UniFi):{' '}
+            <code className="text-slate-500">docs/MIXED_ARCH_PXE.md</code>
+          </p>
+        </div>
+      </details>
+    </>
+  );
+
   return (
     <div className="flex flex-col gap-4">
       <div>
@@ -175,6 +305,157 @@ export function PxePage() {
             </p>
           </div>
         </div>
+      )}
+
+      {/* Built-In DHCP & Gateway — Head-Node Mode (docs/DHCP_GATEWAY.md §6).
+          Rendered only when FF_DHCP_ENABLED=true and the gateway health DTO
+          is embedded in the payload; absent otherwise (page unchanged). */}
+      {dhcp && (
+        <section className={card}>
+          <header className={`${cardHeader} flex items-center justify-between`}>
+            <span>Built-In DHCP &amp; Gateway — Head-Node Mode</span>
+            <ServiceStatusBadge state={DHCP_STATE[dhcp.status] ?? 'stopped'} label={dhcp.status} />
+          </header>
+          <div className="grid gap-x-6 gap-y-2 px-4 py-3 lg:grid-cols-2">
+            {/* Left: network summary */}
+            <div>
+              <Row label="DHCP / DNS Server">
+                <span className="text-xs text-slate-400">
+                  Managed dnsmasq (PXE via embedded TFTP, no ProxyDHCP)
+                </span>
+              </Row>
+              <Row label="Cluster NIC">
+                <span className="font-mono text-xs text-slate-200">
+                  {dhcp.interface ?? '—'}{dhcp.cidr ? ` (${dhcp.cidr})` : ''}
+                </span>
+              </Row>
+              <Row label="Address Pool">
+                <span className="font-mono text-xs text-slate-200">
+                  {dhcp.range_start ?? '—'} – {dhcp.range_end ?? '—'}
+                </span>
+                {dhcp.lease_time && (
+                  <span className="ml-2 text-[11px] text-slate-500">lease {dhcp.lease_time}</span>
+                )}
+              </Row>
+              <Row label="DNS Forwarder">
+                <span className="font-mono text-xs text-slate-200">{dhcp.dns_address ?? '—'}</span>
+                <span className="ml-2 text-[11px] text-slate-500">handed to clients as their DNS server</span>
+              </Row>
+              <Row label="NAT Gateway">
+                {dhcp.nat_enabled ? (
+                  <>
+                    <ServiceStatusBadge
+                      state={dhcp.nat_status === 'active' ? 'listening' : 'conflict'}
+                      label={dhcp.nat_status ?? '—'}
+                    />
+                    {dhcp.interface && dhcp.upstream_interface && (
+                      <span className="ml-2 font-mono text-xs text-slate-300">
+                        {dhcp.interface} → {dhcp.upstream_interface} (MASQUERADE)
+                      </span>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-xs text-slate-400">Disabled (Airgapped)</span>
+                )}
+              </Row>
+              <Row label="Upstream Management">
+                <span className="font-mono text-xs text-slate-200">
+                  {dhcp.upstream_interface ?? '—'}{dhcp.upstream_ip ? ` (${dhcp.upstream_ip})` : ''}
+                </span>
+              </Row>
+              {dhcp.status === 'error' && dhcp.error && (
+                <div className="mt-2 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                  {dhcp.error}
+                </div>
+              )}
+            </div>
+
+            {/* Right: live leases + laptop access helper */}
+            <div className="flex flex-col gap-3">
+              <div>
+                <div className="mb-1.5 flex items-center gap-2">
+                  <span className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
+                    Active DHCP Leases
+                  </span>
+                  <span className="rounded-full border border-slate-700 bg-slate-800/60 px-2 py-0.5 text-[10px] font-medium text-slate-300">
+                    {dhcp.lease_count}
+                  </span>
+                </div>
+                {leases.length === 0 ? (
+                  <p className="text-[11px] text-slate-600">
+                    No leases yet — nodes appear here after their first DHCP request.
+                  </p>
+                ) : (
+                  <table className="w-full text-left text-xs">
+                    <thead>
+                      <tr className="text-[10px] tracking-wide text-slate-600 uppercase">
+                        <th className="pb-1 pr-3 font-medium">MAC</th>
+                        <th className="pb-1 pr-3 font-medium">IP</th>
+                        <th className="pb-1 pr-3 font-medium">Hostname</th>
+                        <th className="pb-1 font-medium">Expires</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {leases.map((l) => (
+                        <tr key={l.mac} className="border-t border-slate-800/60">
+                          <td className="py-1 pr-3 font-mono text-slate-400">{l.mac}</td>
+                          <td className="py-1 pr-3 font-mono text-cyan-300">{l.ip}</td>
+                          <td className="py-1 pr-3 font-mono text-slate-300">{l.hostname || '—'}</td>
+                          <td className="py-1 text-slate-500">{leaseExpiry(l.expires_at)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+
+              {/* Laptop access helper (docs/DHCP_GATEWAY.md §5) */}
+              <div className="rounded-lg border border-slate-800 bg-slate-950/60">
+                <div className="border-b border-slate-800 px-3 py-2 text-[11px] font-semibold tracking-wide text-slate-400 uppercase">
+                  Laptop Access Helper
+                </div>
+                <div className="flex flex-col gap-2.5 px-3 py-2.5 text-[11px] text-slate-400">
+                  {sshJumpCmd && (
+                    <div>
+                      <div className="mb-1 text-slate-500">
+                        Option A — SSH ProxyJump (no router changes)
+                      </div>
+                      <div className="flex items-center gap-1">
+                        <code className="flex-1 overflow-x-auto rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs whitespace-nowrap text-slate-200">
+                          {sshJumpCmd}
+                        </code>
+                        <CopyButton text={sshJumpCmd} title="Copy ssh -J command" />
+                      </div>
+                    </div>
+                  )}
+                  {dhcp.cidr && dhcp.upstream_ip && (
+                    <div>
+                      <div className="mb-1 text-slate-500">
+                        Option B — one static route on your router (seamless LAN access)
+                      </div>
+                      <div className="flex flex-col gap-1">
+                        {(
+                          [
+                            { label: 'Destination', value: networkAddress(dhcp.cidr) },
+                            { label: 'Next-hop', value: dhcp.upstream_ip },
+                          ] as const
+                        ).map(({ label, value }) => (
+                          <div key={label} className="flex items-center gap-1">
+                            <span className="w-24 shrink-0 font-mono text-[11px] text-slate-500">{label}</span>
+                            <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-xs text-slate-200">
+                              {value}
+                            </code>
+                            <CopyButton text={value} title={`Copy ${label.toLowerCase()}`} />
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
       )}
 
       {/* Top two-column grid */}
@@ -228,71 +509,27 @@ export function PxePage() {
         <section className={card}>
           <header className={cardHeader}>Router DHCP Settings</header>
           <div className="px-4 py-3 text-xs text-slate-400">
-            Configure these in your router's DHCP server to enable PXE boot:
-            <div className="mt-3 flex flex-col gap-3">
-              <div>
-                <div className="mb-1 text-slate-500">Option 66 (Next-Server / TFTP)</div>
-                <div className="flex items-center gap-1">
-                  <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-sm text-slate-200">
-                    {health.option_66}
-                  </code>
-                  <CopyButton text={health.option_66} title="Copy option 66" />
+            {dhcp ? (
+              <>
+                <div className="mb-3 rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 text-[11px] text-cyan-200/90">
+                  Not needed — FastFarm's built-in DHCP server is active on{' '}
+                  <code className="text-cyan-300">{dhcp.interface}</code>. These router values only
+                  apply if you turn Head-Node Mode off (
+                  <code className="text-cyan-300">FF_DHCP_ENABLED=false</code>).
                 </div>
-              </div>
-              <div>
-                <div className="mb-1 text-slate-500">Option 67 (Bootfile — per client arch, Option 93)</div>
-                <div className="flex flex-col gap-1.5">
-                  {(
-                    [
-                      { label: 'UEFI x86_64 (93 = 7/9)', file: health.option_67_uefi_x86_64 ?? 'ipxe-x86_64.efi' },
-                      { label: 'UEFI arm64 (93 = 11)', file: health.option_67_uefi_arm64 ?? 'ipxe-arm64.efi' },
-                      { label: 'Legacy BIOS x86_64 (93 = 0)', file: health.option_67_bios },
-                    ] as const
-                  ).map(({ label, file }) => (
-                    <div key={label} className="flex items-center gap-1">
-                      <span className="w-44 shrink-0 font-mono text-[11px] leading-tight text-slate-500">{label}</span>
-                      <code className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 font-mono text-sm text-slate-200">
-                        {file}
-                      </code>
-                      <CopyButton text={file} title={`Copy ${file}`} />
-                    </div>
-                  ))}
-                </div>
-                <p className="mt-1.5 text-[11px] text-slate-600">
-                  <code className="text-slate-500">{health.option_67_uefi}</code> also stays staged
-                  as a host-arch alias for single-arch routers.
-                </p>
-              </div>
-            </div>
-
-            {/* Mixed-arch DHCP snippets — collapsible (docs/MIXED_ARCH_PXE.md) */}
-            <details className="mt-3 rounded-lg border border-slate-800 bg-slate-950/60">
-              <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200">
-                Mixed-Arch DHCP Snippets (Option 93)
-              </summary>
-              <div className="flex flex-col gap-3 border-t border-slate-800 px-3 py-3">
-                {(
-                  [
-                    { name: 'dnsmasq', snippet: dnsmasqSnippet },
-                    { name: 'ISC DHCP (dhcpd.conf)', snippet: iscSnippet },
-                  ] as const
-                ).map(({ name, snippet }) => (
-                  <div key={name}>
-                    <div className="mb-1 flex items-center justify-between">
-                      <span className="text-slate-500">{name}</span>
-                      <CopyButton text={snippet} title={`Copy ${name} snippet`} />
-                    </div>
-                    <pre className="overflow-x-auto rounded-lg border border-slate-800 bg-slate-950 px-2.5 py-2 font-mono text-[11px] leading-relaxed text-slate-300">
-                      {snippet}
-                    </pre>
-                  </div>
-                ))}
-                <p className="text-[11px] text-slate-600">
-                  Full guide (Kea, pfSense/OPNsense, UniFi):{' '}
-                  <code className="text-slate-500">docs/MIXED_ARCH_PXE.md</code>
-                </p>
-              </div>
-            </details>
+                <details className="rounded-lg border border-slate-800 bg-slate-950/60">
+                  <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200">
+                    Router DHCP values (kept for reference)
+                  </summary>
+                  <div className="border-t border-slate-800 px-3 py-3">{routerBody}</div>
+                </details>
+              </>
+            ) : (
+              <>
+                Configure these in your router's DHCP server to enable PXE boot:
+                {routerBody}
+              </>
+            )}
           </div>
         </section>
 
@@ -354,6 +591,17 @@ export function PxePage() {
           </div>
         </section>
       </div>
+
+      {/* Head-Node Mode discoverability footnote (rendered only with the
+          gateway off; the enabled page already carries the full panel). */}
+      {!dhcp && (
+        <p className="text-center text-[11px] text-slate-600">
+          Isolated 2-NIC lab? Head-Node Mode (
+          <code className="text-slate-500">FF_DHCP_ENABLED=true</code>) runs a built-in
+          DHCP/DNS/NAT gateway on the cluster NIC — see{' '}
+          <code className="text-slate-500">docs/DHCP_GATEWAY.md</code>.
+        </p>
+      )}
 
       {/* v2 placeholder footer */}
       <p className="text-center text-[11px] text-slate-600">
