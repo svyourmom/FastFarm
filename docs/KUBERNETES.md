@@ -1,6 +1,6 @@
 # FastFarm — Kubernetes Clustering Guide (k3s, Slice A)
 
-> **Status**: Slice A of [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) is implemented and merged on `main`: cluster persistence, the cluster API + node-facing config endpoints, the `k8s` netboot image recipe with the pinned k3s join agent, and the working **Clustering** page. The live-hardware verification gate (plan §4: 3-node formation, kubeconfig download, CP-late race, late assignment, heartbeat, rotation) is **open** until run on real hardware.
+> **Status**: Slice A of [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) is implemented and merged on `main`: cluster persistence, the cluster API + node-facing config endpoints, the join agent (`discovery/k8s-agent.sh`), and the working **Clustering** page. A ready-to-sync `k8s-x86_64` image recipe lives in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) (`x86_64/k8s/`). The live-hardware verification gate (plan §4: 3-node formation, kubeconfig download, CP-late race, late assignment, heartbeat, rotation) is **open** until run on real hardware.
 
 This guide covers the operator workflow: create a cluster → tag/pin nodes → boot them → `kubectl get nodes` → download the kubeconfig. Troubleshooting and airgap mirroring are in §6 and §7.
 
@@ -8,11 +8,12 @@ This guide covers the operator workflow: create a cluster → tag/pin nodes → 
 
 ## 1. What Slice A Delivers
 
-- **One k3s cluster at a time**: exactly **one control-plane** + **N workers**, formed by PXE-booting bare-metal nodes into a dedicated `k8s` image.
+- **Single-control-plane k3s clusters**: you can define one or more clusters; each cluster has **one control-plane** + **N workers** (and each node belongs to at most one cluster), formed by PXE-booting bare-metal nodes into a **custom** `k8s` netboot image.
 - **Server-computed cluster status** (D6): `provisioning` → `forming` → `ready`, derived from member liveness — never stored, never user-set.
 - **Post-boot cluster config** (D2): assigned nodes fetch `GET /api/v1/nodes/{mac}/cluster-config` after boot; the response carries the role, the full join token, and (once the control-plane heartbeats) the CP endpoint.
 - **CP-uploaded kubeconfig** (D7): the control-plane posts `/etc/rancher/k3s/k3s.yaml` back to FastFarm; the UI serves it for download.
 - **Plaintext join token with rotation** (D3): the token lives in SQLite (accepted for MVP, same trust model as `ssh_pubkey`); it is only ever served to assigned-node MACs, and the UI shows only a 4-char prefix. Rotation regenerates it.
+- **Clock-skew & arch guards**: assigning a node verifies its architecture matches the cluster image (`400` on mismatch) and checks its reported clock skew (surfacing a warning toast and amber alert icon on the Clustering page if skew exceeds the threshold, since etcd and TLS degrade with drifted clocks).
 
 **Not in Slice A** (later slices per the plan): high-availability / multi-control-plane, NVIDIA/AMD GPU Operator day-1 add-ons, Talos/kubeadm images, arm64 k3s.
 
@@ -35,15 +36,18 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 
 ## 3. Prerequisites
 
-- **x86_64 nodes** — Slice A ships an x86_64-only k3s image (the plan pins this scope).
-- **The `k8s` image built and enabled**: author the recipe (`image.yaml` + `Containerfile` per [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)) in a Git repo or paste the Containerfile inline. Register it via the Images page or a synced Git repo. The Containerfile installs the **pinned** k3s release (`v1.37.3+k3s1`, SHA-256 verified at build time) — see §7 for airgap mirroring and version bumps.
-- **`#k8s` tag on candidate nodes** (manual tag): not strictly required to assign, but it drives the Clustering page's bulk "Add all #k8s nodes" action and matches the image's required-tag convention (mirrors `#compute` on alpine-compute).
+- **A custom `k8s` image built and enabled (required — not built-in):** FastFarm's built-in `default` image does **not** include `k3s` or `k8s-agent`. Selecting `default` (or another plain OS image) on the Clustering page will boot the nodes normally, and the cluster will stay `provisioning` forever.
+  - **Fastest path:** connect [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) on the **Images** page → **Sync All**. It includes `x86_64/k8s/` (`k8s-x86_64`), which bakes in the pinned k3s release (`v1.37.3+k3s1`, SHA-256 verified) and `discovery/k8s-agent.sh` (see §7 for airgap mirroring and version bumps).
+  - **Custom recipe:** author your own `image.yaml` + `Containerfile` per [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md), installing `k3s` and embedding `discovery/k8s-agent.sh` alongside `fastfarm-ready`, and register it via Git sync or inline Containerfile.
+- **Matching node architecture (`x86_64` for `k8s-x86_64`):** the backend rejects assigning a node whose architecture does not match the cluster image (`400`). The `k8s-agent.sh` script itself is arch-agnostic, while the ready-to-sync `k8s-x86_64` recipe targets `x86_64`.
+- **`#k8s` tag on candidate nodes** (manual tag): not strictly required to assign, but it drives the Clustering page's bulk "Add all #k8s nodes" action and matches the `k8s-x86_64` image's required-tag convention.
+- **Synchronized clocks (recommended):** etcd quorum and k3s TLS certificates are sensitive to clock skew. Check the **Time** page (`/time`) if the Clustering page flags a member with a clock-skew warning.
 
 ---
 
 ## 4. Workflow: Create → Boot → kubectl
 
-1. **Create the cluster** — Clustering page → enter a name → pick the `k8s` image → **Create cluster**. A join token is generated server-side (only its 4-char prefix is shown).
+1. **Create the cluster** — Clustering page → enter a name → pick your ready `k8s` image (e.g. `k8s-x86_64`, sorted to the top when tagged `#k8s`) → **Create cluster**. A join token is generated server-side (only its 4-char prefix is shown).
 2. **Tag & assign nodes** — either:
    - type a node MAC + role (**control-plane** first, **worker** for the rest) and hit **Assign**, or
    - hit **Add all #k8s nodes** to bulk-assign every unassigned `#k8s`-tagged node (the first becomes control-plane when the cluster has none yet).
@@ -91,7 +95,8 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 | Symptom | Cause & fix |
 | :--- | :--- |
 | Worker boots, console shows config re-polling | Normal CP-late race: the worker waits (bounded by `FF_K8S_CP_WAIT_SEC`, default 600 s) for `cp_endpoint`. When the budget expires the agent exits loudly — the heartbeat agent keeps the node **Online**, so re-boot (or re-assign + reboot) the node once the CP is up. No bootloop, no manual intervention needed in the common case. |
-| Cluster stuck `provisioning` | No members assigned, or the CP is not online yet. Check the members table and Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one. |
+| Cluster stuck `provisioning` | No members assigned, the CP is not online yet, **or the cluster points at a non-k8s image** (like `default`). Check that the cluster image includes `k3s` + `k8s-agent`, and check Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one. |
+| Amber clock-skew alert on a member | The node's reported clock differs significantly from the cluster clock. Open **Time** (`/time`) to inspect skew and enable RTC sync if needed so etcd/TLS do not fail. |
 | Cluster degrades after a node dies | The 90 s offline sweeper flips the node `offline`; status drops `ready` → `forming` (or `provisioning` if the CP was the dead node). Recovers on reboot. |
 | Worker joins with "token rejected" | The join token was rotated after the worker last fetched its config. Re-provision the worker (§5). |
 | `409 cluster already has a control-plane` | Single-CP rule (D4). Remove the existing CP from the cluster first, or pick another cluster. |
@@ -115,7 +120,7 @@ The control-plane kubeconfig wait itself is a hard 300 s budget (not a knob) —
 
 ## 7. Airgap Mirroring & Version Bumps (D1)
 
-The `Containerfile` pins the exact k3s release and verifies its SHA-256 at build time, so builds are reproducible and drift is impossible without a deliberate edit:
+The `x86_64/k8s/Containerfile` recipe in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) pins the exact k3s release and verifies its SHA-256 at build time, so builds are reproducible and drift is impossible without a deliberate edit:
 
 ```dockerfile
 ARG FF_K3S_MIRROR=https://github.com/k3s-io/k3s/releases/download

@@ -37,26 +37,33 @@
 
 <h2>Current scope (what's implemented today)</h2>
 <ul>
-  <li><strong>One k3s cluster at a time:</strong> exactly <strong>one control plane</strong> + <strong>any number of workers</strong>, x86_64 only.</li>
+  <li><strong>Single-control-plane k3s clusters:</strong> you can create one or more clusters; each cluster has <strong>one control plane</strong> + <strong>any number of workers</strong> (and each node belongs to at most one cluster).</li>
+  <li><strong>Requires a custom k3s image:</strong> FastFarm's built-in <code>default</code> image does <em>not</em> include <code>k3s</code> or <code>k8s-agent</code>. Connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> to get the ready-to-build <code>k8s-x86_64</code> recipe (<code>x86_64/k8s/</code>), or author your own.</li>
   <li><strong>Server-computed status:</strong> <code>provisioning</code> → <code>forming</code> → <code>ready</code>, derived from member heartbeats — never stored, never set by hand.</li>
   <li><strong>Join tokens with rotation:</strong> generated server-side per cluster; only a 4-character prefix is shown in the UI; rotation regenerates the token.</li>
-  <li><strong>k3s version pinned</strong> in the image recipe (<code>v1.37.3+k3s1</code>, SHA-256 verified at build time), so builds are reproducible and airgap-mirrorable.</li>
+  <li><strong>Clock-skew &amp; architecture guards:</strong> assigning a node enforces matching architecture with the cluster image and warns if the node's clock is skewed (etcd and TLS are sensitive to clock drift — check the <strong>Time</strong> page if flagged).</li>
 </ul>
 <div class="note">
-<p><strong>Not included yet:</strong> high-availability / multi-control-plane clusters, NVIDIA/AMD GPU operator day-1 add-ons, Talos/kubeadm image flavors, and arm64 k3s. These are planned follow-up slices.</p>
+<p><strong>Not included yet:</strong> high-availability / multi-control-plane clusters, NVIDIA/AMD GPU operator day-1 add-ons, Talos/kubeadm image flavors, and an arm64 k3s recipe. These are planned follow-up slices.</p>
 </div>
 
 <h2>Prerequisites</h2>
 <ul>
-  <li><strong>x86_64 nodes</strong> (the k3s image ships x86_64-only for now).</li>
-  <li><strong>The <code>k8s</code> image built and enabled.</strong> Author the recipe (<code>image.yaml</code> + <code>Containerfile</code> per the <a href="custom-images.html">custom images guide</a>, baking in <code>discovery/k8s-agent.sh</code>) in a Git repo or paste the Containerfile inline via the Images page.</li>
+  <li><strong>A custom <code>k8s</code> image built and enabled (required — not built-in).</strong> Do <em>not</em> pick the built-in <code>default</code> image: it has no <code>k3s</code> binary or <code>k8s-agent</code>, so nodes will boot without ever joining a cluster.
+    <ul>
+      <li><strong>Fastest path:</strong> connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> on the <strong>Images</strong> page and click <strong>Sync All</strong> — it builds <code>k8s-x86_64</code> (pinned k3s <code>v1.37.3+k3s1</code>, SHA-256 verified, with <code>discovery/k8s-agent.sh</code> baked in).</li>
+      <li><strong>DIY path:</strong> author your own <code>image.yaml</code> + <code>Containerfile</code> per the <a href="custom-images.html">custom images guide</a>, baking in <code>k3s</code> and <code>discovery/k8s-agent.sh</code>.</li>
+    </ul>
+  </li>
+  <li><strong>Matching node architecture:</strong> <code>x86_64</code> nodes for <code>k8s-x86_64</code> (assigning a mismatched-architecture node is rejected with HTTP 400).</li>
   <li><strong>Optional:</strong> a manual <span class="tag">#k8s</span> tag on candidate nodes. Not required to assign nodes, but it powers the Clustering page's bulk "Add all #k8s nodes" action and matches the image's required-tag convention.</li>
 </ul>
 
 <h2>Workflow: create → boot → kubectl</h2>
 <ol>
-  <li><strong>Create the cluster.</strong> Clustering page → enter a name → pick the <code>k8s</code> image → <strong>Create cluster</strong>. A join token is generated server-side (only its 4-char prefix is shown).</li>
-  <li><strong>Tag and assign nodes.</strong> Either type a node's MAC + role (<strong>control-plane first</strong>, workers for the rest) and hit <strong>Assign</strong>, or hit <strong>Add all #k8s nodes</strong> to bulk-assign every unassigned <span class="tag">#k8s</span>-tagged node (the first becomes control-plane when the cluster has none yet). Assignment <strong>pins</strong> each node to the cluster's image automatically.</li>
+  <li><strong>Build/sync the custom <code>k8s</code> image first.</strong> Confirm <code>k8s-x86_64</code> (or your custom k3s image) shows <strong>Ready</strong> and enabled on the <strong>Images</strong> page.</li>
+  <li><strong>Create the cluster.</strong> Clustering page → enter a name → pick your <code>k8s</code> image (images tagged <span class="tag">#k8s</span> sort to the top) → <strong>Create cluster</strong>. A join token is generated server-side (only its 4-char prefix is shown).</li>
+  <li><strong>Tag and assign nodes.</strong> Either type a node's MAC + role (<strong>control-plane first</strong>, workers for the rest) and hit <strong>Assign</strong>, or hit <strong>Add all #k8s nodes</strong> to bulk-assign every unassigned <span class="tag">#k8s</span>-tagged node (the first becomes control-plane when the cluster has none yet). Assignment <strong>pins</strong> each node to the cluster's image automatically (and warns if a node has significant clock skew).</li>
   <li><strong>PXE-boot the members.</strong> Order doesn't matter: workers that boot before the control plane keep re-polling for its address until it appears.</li>
   <li><strong>Watch it form.</strong> The cluster card moves <code>provisioning</code> → <code>forming</code> → <code>ready</code>; the detail panel shows control-plane-online and workers-joined counts, plus the members table (MAC, role, node status, k3s node name).</li>
   <li><strong>Use the cluster.</strong> Once the control plane uploads its kubeconfig, the download button enables. Point kubectl at it:</li>
@@ -65,7 +72,7 @@
 NAME        STATUS   ROLES         AGE   VERSION
 node-01     Ready    control-plane 2m    v1.37.3+k3s1
 node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
-<ol start="6">
+<ol start="7">
   <li><strong>Node Status</strong> shows every member with a violet cluster badge (<code>cluster-id · CP</code> / <code>· worker</code>).</li>
 </ol>
 
@@ -106,7 +113,11 @@ node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
   </tr>
   <tr>
     <td>Cluster stuck <code>provisioning</code></td>
-    <td>No members assigned, or the CP isn't online yet. Check the members table and Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one.</td>
+    <td>No members assigned, the CP isn't online yet, <strong>or the cluster points at a non-k8s image</strong> (such as <code>default</code>). Confirm the cluster image includes <code>k3s</code> + <code>k8s-agent</code>, and check Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one.</td>
+  </tr>
+  <tr>
+    <td>Amber clock-skew alert on a member</td>
+    <td>The node's clock differs significantly from the cluster clock. Open the <strong>Time</strong> page (<code>/time</code>) to inspect skew and enable RTC sync if needed so etcd and TLS work cleanly.</td>
   </tr>
   <tr>
     <td>Cluster degrades after a node dies</td>
@@ -144,7 +155,7 @@ node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
 <p>The control-plane kubeconfig wait itself is a hard 300 s budget (not a knob) — k3s server writes the file, or the CP tail gives up loudly.</p>
 
 <h2>Airgapped networks and version bumps</h2>
-<p>The image recipe pins the exact k3s release and verifies its SHA-256 at build time:</p>
+<p>The <code>x86_64/k8s/Containerfile</code> recipe in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> pins the exact k3s release and verifies its SHA-256 at build time:</p>
 <pre><code>ARG FF_K3S_MIRROR=https://github.com/k3s-io/k3s/releases/download
 ARG FF_K3S_VERSION=v1.37.3%2Bk3s1
 ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c</code></pre>

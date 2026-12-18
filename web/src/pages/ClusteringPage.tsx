@@ -85,10 +85,18 @@ function CreateClusterForm({ onCreated }: { onCreated: (id: string) => void }) {
   const [busy, setBusy] = useState(false);
   const images = useQuery(() => listImages(), []);
 
-  // The cluster image: ready + enabled (the seeded #k8s recipe qualifies).
-  const candidates = (images.data?.images ?? []).filter(
-    (i) => i.build_status === 'ready' && i.enabled,
-  );
+  // The cluster image: ready + enabled. Sort #k8s-tagged images first so
+  // operators see k3s recipes before generic OS images.
+  const candidates = (images.data?.images ?? [])
+    .filter((i) => i.build_status === 'ready' && i.enabled)
+    .sort((a, b) => {
+      const ak = a.tags.some((t) => t.tag === '#k8s') ? 0 : 1;
+      const bk = b.tags.some((t) => t.tag === '#k8s') ? 0 : 1;
+      return ak - bk || a.name.localeCompare(b.name);
+    });
+  const selectedImage = candidates.find((i) => i.id === imageId);
+  const selectedMissingK8s =
+    selectedImage !== undefined && !selectedImage.tags.some((t) => t.tag === '#k8s');
 
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -147,9 +155,23 @@ function CreateClusterForm({ onCreated }: { onCreated: (id: string) => void }) {
         </button>
       </div>
       <p className="mt-2 text-[11px] text-slate-500">
-        A join token is generated server-side. Members must be tagged and pinned to the image
-        (assignment pins automatically) before they PXE-boot into the cluster.
+        Requires a custom k3s image (with <code className="text-slate-400">k3s</code> and{' '}
+        <code className="text-slate-400">k8s-agent</code> baked in — e.g.{' '}
+        <code className="text-slate-400">k8s-x86_64</code> from{' '}
+        <code className="text-slate-400">svyourmom/fastfarm-images</code>). The built-in{' '}
+        <code className="text-slate-400">default</code> image will not form a cluster. A join
+        token is generated server-side, and assigning a node pins it to this image automatically.
       </p>
+      {selectedMissingK8s && selectedImage && (
+        <p className="mt-2 inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+          <IconAlert />
+          <span>
+            <strong>{selectedImage.name}</strong> is not tagged{' '}
+            <code className="font-mono">#k8s</code> — make sure it includes k3s and k8s-agent, or
+            assigned nodes will boot without joining the cluster.
+          </span>
+        </p>
+      )}
     </form>
   );
 }
@@ -175,7 +197,11 @@ function ClusterDetail({
   });
   const nodes = useQuery(() => listNodes(), [], { pollMs: 15_000 });
 
-  const hasCp = (members.data?.nodes ?? []).some((m) => m.role === 'control-plane');
+  const memberList = members.data?.nodes ?? [];
+  const hasCp = memberList.some((m) => m.role === 'control-plane');
+  const workerTotal = members.data
+    ? memberList.filter((m) => m.role === 'worker').length
+    : Math.max(cluster.node_count - (cluster.cp_online ? 1 : 0), 0);
 
   const assign = async (m: string, r: ClusterRole) => {
     try {
@@ -301,7 +327,7 @@ function ClusterDetail({
           <div className="text-[10px] font-medium tracking-wide text-slate-500 uppercase">Workers joined</div>
           <div className="mt-1 text-sm font-semibold text-slate-200">
             {cluster.worker_ready}
-            <span className="text-slate-500"> / {Math.max(cluster.node_count - (cluster.cp_online ? 1 : 0), 0)}</span>
+            <span className="text-slate-500"> / {workerTotal}</span>
           </div>
         </div>
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
