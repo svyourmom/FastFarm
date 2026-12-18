@@ -186,6 +186,6 @@ Required before marking Slice A complete (mirrors the WORK_PLAN §5 smoke-gate c
 
 ## 6. Follow-On Slices (Out of Scope for Rev 1)
 
-- **Slice B — Day-1 add-ons & GPU operators**: after cluster `ready`, FastFarm applies the **NVIDIA GPU Operator** or **AMD ROCm Operator** manifest matched to discovered PCI hardware (`scan.sh` already reports vendor IDs; `#nvidia`/`#amd` auto-tags already exist); optional Helm values passthrough; `kubectl` via stored kubeconfig (shell-out; no client-go dependency yet).
+- **Slice B — Day-1 add-ons & GPU operators**: see [docs/PLANS/kubernetes-gpu-operators.md](./kubernetes-gpu-operators.md) (Rev 1) — NVIDIA CUDA & AMD ROCm GPU Operators via k3s native `HelmChart` CRDs, per-node image overrides for heterogeneous CPU CP + GPU workers, Ubuntu 24.04 demo GPU k3s recipes in `svyourmom/fastfarm-images`, Clustering UI controls, and website/doc sync.
 - **Slice C — Lifecycle**: node remove/cordon-and-drain (FastFarm re-provision is the natural drain), cluster teardown, k3s version upgrades via re-provision with a new image, HA control plane exploration, `arm64` k3s image row via the mixed-arch pipeline.
 - **Slice D — Alternative flavors**: Talos-style immutable image or kubeadm-based recipe as drop-in `#k8s` images (the cluster-config contract in D2 is flavor-agnostic by design).

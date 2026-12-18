@@ -257,4 +257,6 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 3. **Node `warning` Flag & Diagnostics Boot** — Force dedicated diagnostics OS on flagged hardware.
 4. **Cross-Image Key Broker & Optional Auth/RBAC** — One-time boot-token secret delivery + optional login/roles.
 5. **Image Import/Export & Log Export** — QCOW2/raw ingest, `.tar.zst` bundles, filtered log export/shipping.
-6. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons. Execution plan: [docs/PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) (Rev 1). **Slice A (k3s MVP) merged on `main`** — operator guide: [docs/KUBERNETES.md](./KUBERNETES.md); live-hardware verification gate (plan §4) still open.
+6. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons.
+   - **Slice A (k3s MVP)**: [docs/PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) — ✅ merged on `main`; operator guide: [docs/KUBERNETES.md](./KUBERNETES.md); live-hardware verification gate (plan §4) still open.
+   - **Slice B (NVIDIA CUDA & AMD ROCm GPU Operators + Demo GPU Images + Website Sync)**: [docs/PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md) — 📝 planned (Rev 1), awaiting review before implementation.
