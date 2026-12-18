@@ -128,7 +128,7 @@ node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
 <p>Stateless RAM-booted nodes shouldn't compile kernel modules in tmpfs on every reboot, so the defaults use host-provided drivers:</p>
 <table>
   <tr><th>Add-on</th><th>Mode</th><th>What it does</th></tr>
-  <tr><td><code>nvidia-gpu-operator</code></td><td><code>preinstalled</code> <em>(default)</em></td><td>Uses the driver baked into <code>k8s-nvidia-x86_64</code> (Ubuntu 24.04 <code>nvidia-headless-550-open</code>), zero runtime DKMS.</td></tr>
+  <tr><td><code>nvidia-gpu-operator</code></td><td><code>preinstalled</code> <em>(default)</em></td><td>Uses the driver baked into <code>k8s-nvidia-x86_64</code> (Ubuntu 24.04 <code>nvidia-headless-no-dkms-580-open</code>, prebuilt kernel modules), zero runtime DKMS.</td></tr>
   <tr><td><code>nvidia-gpu-operator</code></td><td><code>operator</code></td><td>The operator compiles/installs its own driver (needs kernel headers; for vanilla Ubuntu nodes).</td></tr>
   <tr><td><code>amd-gpu-operator</code></td><td><code>in-tree</code> <em>(default)</em></td><td>Uses Ubuntu's in-tree <code>amdgpu</code> + firmware from <code>k8s-rocm-x86_64</code>.</td></tr>
   <tr><td><code>amd-gpu-operator</code></td><td><code>kmm</code></td><td>Out-of-tree ROCm DKMS build (Kernel Module Middleware; for Instinct GPUs).</td></tr>
@@ -215,7 +215,7 @@ kubectl logs rocm-smoke</code></pre>
   </tr>
   <tr>
     <td>Worker boots GPU image but <code>nvidia-smi</code> missing</td>
-    <td>The node has a Pascal/Volta GPU — the <code>550-open</code> driver only supports Turing and newer. Rebuild <code>k8s-nvidia-x86_64</code> with <code>--build-arg FF_NVIDIA_FLAVOR=550</code> (see the fastfarm-images README).</td>
+    <td>The node has a Pascal/Volta GPU — the <code>580-open</code> driver only supports Turing and newer. Rebuild <code>k8s-nvidia-x86_64</code> with <code>--build-arg FF_NVIDIA_FLAVOR=580</code> (see the fastfarm-images README).</td>
   </tr>
   <tr>
     <td>AMD operator <code>degraded</code>, webhooks crashloop</td>

@@ -1,6 +1,6 @@
 # FastFarm — Built-In DHCP, DNS & NAT Gateway (Head-Node Mode)
 
-> **Status**: 📝 **Design Contract (Planned)** — execution plan at [PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md). Not yet implemented in the container image; this document is the normative user-workflow and safety contract for the feature.
+> **Status**: 🔧 **Implemented** on branch `feat/builtin-dhcp-gateway` (pending review/merge) — execution plan at [PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md). Strictly off by default (`FF_DHCP_ENABLED=false`); this document is the normative user-workflow and safety contract for the feature. The end-to-end live verification gates (plan §4) run post-merge on real 2-NIC hardware.
 
 By default, FastFarm **never runs a DHCP server** and assumes your existing router hands out IP addresses and PXE Options `66`/`67`/`93`.
 

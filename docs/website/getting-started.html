@@ -73,6 +73,20 @@ TFTP:        udp://0.0.0.0:69 (next-server: &lt;host-ip&gt;)
 Bootfiles:   undionly.kpxe (BIOS) | ipxe.efi (UEFI)
 Default OS:  ready</code></pre>
 
+<h3>Optional Docker Compose environment variables</h3>
+<p>Everything above works with zero configuration. These variables — set under <code>environment:</code> in your compose file — tune the defaults:</p>
+<table>
+  <tr><th>Variable</th><th>Default</th><th>Purpose</th></tr>
+  <tr><td><code>FF_BIND_INTERFACE</code></td><td><em>auto-detect</em></td><td>Pin FastFarm to a specific LAN NIC (e.g. <code>enp3s0</code>) on multi-homed hosts.</td></tr>
+  <tr><td><code>FF_HTTP_PORT</code></td><td><code>8080</code></td><td>TCP port for the web UI, API, and HTTP boot/asset server.</td></tr>
+  <tr><td><code>FF_SSH_PUBKEY</code></td><td><em>unset</em></td><td>Operator SSH public key, seeded on first boot and injected into nodes booting the default image.</td></tr>
+  <tr><td><code>FF_DATA_DIR</code></td><td><code>/data</code></td><td>Persistent data root inside the container (mounted from <code>./data:/data</code>).</td></tr>
+  <tr><td><code>FF_IPXE_ARCH</code></td><td>host architecture</td><td>Override which architecture the legacy <code>ipxe.efi</code> alias serves (<code>x86_64</code> or <code>aarch64</code>).</td></tr>
+</table>
+<div class="note">
+<p><strong>No router access?</strong> On a 2-NIC host with an isolated cluster switch, FastFarm can run its own DHCP + DNS + NAT gateway instead — see <a href="pxe-setup.html#head-node-mode">Head-Node Mode</a> (<code>FF_DHCP_ENABLED=true</code>, off by default; full <code>FF_DHCP_*</code> reference in the repo's <code>docs/DHCP_GATEWAY.md</code>). For airgapped Kubernetes GPU Operator chart mirrors, see <code>FF_HELM_*_REPO</code> on the <a href="kubernetes.html">Kubernetes</a> page.</p>
+</div>
+
 <h2>Step 2 — Point your router at FastFarm</h2>
 <p>Open <code>http://&lt;host-ip&gt;:8080</code> in your browser (no login). Go to the <strong>PXE</strong> page: it shows a <strong>Router DHCP Settings</strong> card with the exact values to enter in your router:</p>
 <ul>
@@ -154,6 +168,7 @@ Default OS:  ready</code></pre>
   <li><a href="custom-images.html">Custom Images</a> — build and boot your own tagged OS images (GPU drivers, Kubernetes, a specific distro).</li>
   <li><a href="kubernetes.html">Kubernetes</a> — boot nodes straight into a k3s cluster.</li>
   <li><a href="pxe-setup.html">Router &amp; PXE Setup</a> — per-vendor DHCP configuration, including mixed x86_64/arm64 fleets.</li>
+  <li><a href="pxe-setup.html#head-node-mode">Head-Node Mode</a> — skip router DHCP configuration entirely: FastFarm's built-in DHCP + DNS + NAT gateway for isolated 2-NIC setups.</li>
 </ul>
 
 <p class="meta">Adapted for this site from the project's <code>docs/GETTING_STARTED.md</code>, which is the normative user-workflow contract.</p>

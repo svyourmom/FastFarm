@@ -1,6 +1,6 @@
 # Plan: Kubernetes Clustering — Slice B (NVIDIA CUDA & AMD ROCm GPU Operators, Demo GPU Images, and Website Sync)
 
-> **Status**: 🔧 **Implemented (Slice B)** — on branch `feat/k8s-gpu-operators` (Tracks 0, A–E complete; Track F demo GPU images land in `svyourmom/fastfarm-images` on `feat/k8s-gpu-images`), pending review/merge. CI green; live multi-node hardware smoke verification (plan §4) still pending.
+> **Status**: ✅ **Merged (Slice B)** — Tracks 0, A–E merged on `main`; Track F demo GPU images live in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) (`x86_64/k8s-nvidia/`, `x86_64/k8s-rocm/` — NVIDIA 580 / ROCm, prebuilt kernel modules, zero runtime DKMS; the recipe's 580 pin supersedes this plan's original 550 pin, which noble marks transitional). Live multi-node hardware smoke verification (plan §4) still pending.
 > **Scope**: [docs/PLANS/kubernetes-clustering.md §6](./kubernetes-clustering.md#6-follow-on-slices-out-of-scope-for-rev-1) (Slice B) · [docs/DESIGN_SPEC.md §9.2](../DESIGN_SPEC.md#92-kubernetes-k8s-cluster-bootstrapping) · [docs/UI_LAYOUT.md §4.5](../UI_LAYOUT.md#45-clustering-clustering--wip-in-mvp) · [docs/KUBERNETES.md](../KUBERNETES.md) · `docs/website/` · [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images).
 
 ---

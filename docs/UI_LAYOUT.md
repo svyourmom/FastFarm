@@ -57,11 +57,11 @@ Fixed `220px` width on desktop. Items in exact order:
 1. **Node Status** (`/`) — Default landing view. Badge shows count of `Online` / total nodes.
 2. **Images** (`/images`) — Image Management & Git sync.
 3. **Inventory** (`/inventory`) — Detailed hardware inventory & node actions.
-4. **PXE** (`/pxe`) — PXE health, counters, and Router DHCP Settings card.
+4. **PXE** (`/pxe`) — PXE health, counters, Router DHCP Settings card, and the optional Head-Node Mode gateway panel (`FF_DHCP_ENABLED=true`, §4.4).
 5. **Clustering** (`/clustering`) — Kubernetes (k3s) cluster bootstrapping: create clusters, assign control-plane/worker nodes, watch formation, download kubeconfig (Slice A, [KUBERNETES.md](./KUBERNETES.md)).
 6. **Logs** (`/logs`) — Live server-log tail for lightweight troubleshooting & tuning: bounded in-memory ring buffer served via `GET /api/v1/logs`, polled auto-tail with pause/resume, substring filter, and copy/download of the visible lines.
+7. **Time** (`/time`) — Cluster time source of truth, per-node clock skew telemetry, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (DESIGN_SPEC §9.8).
 - *(v2 Roadmap)*: **Log Export Setup** (on the Logs page) — export the server-log buffer as filtered downloads (NDJSON / CSV / plain text) and configure continuous shipping to an external destination (e.g. syslog or HTTP webhook endpoint).
-- *(v2 Roadmap)*: **Time** (`/time`) — Dedicated cluster time management view showing the cluster time source of truth, per-node clock skew, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (see [DESIGN_SPEC.md §9.8](./DESIGN_SPEC.md#98-time-management--cluster-clock-sync)).
 - **Footer Indicator**: Live SSE stream status (`SSE: Live` green dot, or `Reconnecting...` amber dot with auto-backoff).
 
 ---
@@ -245,6 +245,7 @@ Build status badges (Image Management):
 - **Data Source**: `GET /api/v1/pxe/health` + live increments via `GET /api/v1/events`. Per-arch bootfile/readiness rows use the additive mixed-arch health fields (`option_67_uefi_x86_64`, `option_67_uefi_arm64`, `bootloaders_uefi_x86_64`, `bootloaders_uefi_arm64`, `discovery_os_by_arch`, `default_image_by_arch`) and fall back to the aggregate fields (`option_67_uefi`, `bootloaders_uefi`, `discovery_os`, `default_image`) when absent.
 - **Mixed-Arch DHCP Snippets**: collapsible `<details>` block with copyable dnsmasq and ISC dhcpd Option 93 snippets rendered from the live `ip_address`; links to `docs/MIXED_ARCH_PXE.md` for the full guide (Kea, pfSense/OPNsense, UniFi).
 - **v2 Placeholder Footer**: Subtle muted note indicating upcoming v2 vendor router setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and dual-network/ProxyDHCP settings.
+- **Head-Node Mode panel (opt-in, `FF_DHCP_ENABLED=true`)**: When the health payload carries an enabled `dhcp` section, the page gains a **Built-In DHCP & Gateway — Head-Node Mode** card (status badge, cluster NIC + CIDR, address pool + lease time, DNS forwarder, NAT direction `<cluster-iface> → <upstream-iface>` or `Disabled (Airgapped)`, upstream management NIC/IP), an **Active DHCP Leases** table (MAC / IP / hostname / expires, count badge), and a **Laptop Access Helper** card (copyable `ssh -J` jump command + static-route values prefilled from `upstream_ip` and the cluster subnet). The Router DHCP Settings card is annotated ("Not needed — FastFarm's built-in DHCP server is active on `<iface>`") with its Option 66/67/93 values collapsed into a reference `<details>`. With the gateway off the layout is unchanged except a one-line footnote mentioning Head-Node Mode. Data: the additive `dhcp` object on `GET /api/v1/pxe/health` (frozen DTO contract: [DHCP_GATEWAY.md §6](./DHCP_GATEWAY.md#6-web-ui-integration-pxe)); mock scenario `?ff_mock=dhcp`.
 
 ---
 

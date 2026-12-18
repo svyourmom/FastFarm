@@ -1,6 +1,6 @@
 # Plan: Built-In DHCP, DNS & NAT Gateway (2-NIC Head-Node Mode)
 
-> **Status**: 📝 **Planned (Rev 1)** — awaiting review before implementation on branch `feat/builtin-dhcp-gateway`.
+> **Status**: 🔧 **Implemented (Rev 1)** — Tracks 0, A–D complete on branch `feat/builtin-dhcp-gateway` (pending review/merge); the §4 end-to-end live verification gates run post-merge on real 2-NIC hardware.
 > **Normative User Guide**: [docs/DHCP_GATEWAY.md](../DHCP_GATEWAY.md)
 > **Scope**: [docs/DESIGN_SPEC.md §9.1](../DESIGN_SPEC.md#91-dual-network-support--built-in-dhcpnat-gateway) · [docs/WORK_PLAN.md §6](../WORK_PLAN.md#6-post-mvp-execution-queue) · [docs/UI_LAYOUT.md §4.4](../UI_LAYOUT.md#44-pxe-management-pxe) · `docs/website/`.
 

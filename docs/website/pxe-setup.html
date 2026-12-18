@@ -30,7 +30,7 @@
 <main class="container">
 
 <h1>Router &amp; PXE Setup</h1>
-<p class="lede">How to tell your network that PXE-booting machines should come to FastFarm — from the simplest single-firmware setup to mixed x86_64 + arm64 fleets.</p>
+<p class="lede">How to tell your network that PXE-booting machines should come to FastFarm — from the simplest single-firmware setup to mixed x86_64 + arm64 fleets, or skipping the router entirely with Head-Node Mode.</p>
 
 <h2>Why configuration is needed</h2>
 <p>When a machine network-boots, its firmware knows almost nothing: it broadcasts a DHCP request and waits for instructions. Two DHCP options tell it what to do:</p>
@@ -44,6 +44,17 @@
 </ul>
 <div class="note">
 <p>The FastFarm <strong>PXE page</strong> in the web UI shows your host IP live and renders ready-to-paste dnsmasq and ISC dhcpd snippets (with your IP baked in) under <em>Router DHCP Settings</em>.</p>
+</div>
+
+<h2 id="head-node-mode">No router access? Head-Node Mode (built-in DHCP + NAT)</h2>
+<p>Everything on this page assumes you can edit your router's DHCP settings. If you can't — or your compute nodes sit on an isolated switch with no router at all — FastFarm can play that role itself. <strong>Head-Node Mode</strong> (<code>FF_DHCP_ENABLED=true</code>, off by default) turns a two-NIC Linux host into a self-contained cluster head node:</p>
+<ul>
+  <li><strong>NIC 1 (management)</strong> stays on your LAN/internet — web UI, Git/OCI pulls, outbound NAT.</li>
+  <li><strong>NIC 2 (cluster)</strong> plugs into an isolated switch (or a direct cable) serving only compute nodes. FastFarm runs a managed <code>dnsmasq</code> there: DHCPv4 with a private address pool, mixed-arch PXE via Option 93 (<code>undionly.kpxe</code>, <code>ipxe-x86_64.efi</code>, <code>ipxe-arm64.efi</code> — zero router configuration), DNS forwarding so booted nodes can reach the internet and each other, and optional NAT masquerade for node egress.</li>
+</ul>
+<p>Enable it in your compose file with <code>FF_DHCP_ENABLED=true</code> plus <code>FF_DHCP_INTERFACE</code> (the cluster NIC — never auto-detected); the full <code>FF_DHCP_*</code> reference, an airgapped no-NAT variant, and laptop SSH instructions for reaching nodes live in the repository's normative guide, <code>docs/DHCP_GATEWAY.md</code>. When enabled, the web UI's <strong>PXE page</strong> grows a Head-Node Mode panel with live DHCP leases and a laptop-access helper, and the Router DHCP Settings card is marked "not needed".</p>
+<div class="warn">
+<p><strong>A misconfigured DHCP server can take down an entire LAN.</strong> Only point <code>FF_DHCP_INTERFACE</code> at a physically isolated switch, VLAN, or direct link dedicated to FastFarm nodes — never a network that already has a router or corporate DHCP server. As a second layer of defense, FastFarm refuses to start unless five fail-closed guardrails pass: DHCP is explicitly enabled; the cluster interface is named explicitly; the interface does not carry the host's default route; a pre-flight probe finds no competing DHCP server on the wire; and the cluster subnet does not overlap the upstream subnet. Each guardrail has a documented (and strongly discouraged) override for true single-NIC airgapped labs.</p>
 </div>
 
 <h2>Boot files: which one for which machine</h2>
