@@ -36,15 +36,15 @@ type recordedPost struct {
 // §9.8 boot-time time config fetch) are recorded separately and answered from
 // pubkey / timeResp, so the scripted statuses keep indexing POSTs only.
 type postServer struct {
-	mu         sync.Mutex
-	posts      []recordedPost
-	gets       []recordedPost
-	timeGets   []recordedPost
-	pubkey     string   // served at GET /boot/ssh_pubkey; empty → 404
-	timeResp   string   // served at GET */time-config; empty → default empty config
-	statuses   []int    // per-POST response codes; last value repeats
-	bodies     []string // per-POST response bodies; last value repeats; empty → defaultCheckinBody
-	srv        *httptest.Server
+	mu       sync.Mutex
+	posts    []recordedPost
+	gets     []recordedPost
+	timeGets []recordedPost
+	pubkey   string   // served at GET /boot/ssh_pubkey; empty → 404
+	timeResp string   // served at GET */time-config; empty → default empty config
+	statuses []int    // per-POST response codes; last value repeats
+	bodies   []string // per-POST response bodies; last value repeats; empty → defaultCheckinBody
+	srv      *httptest.Server
 }
 
 func newPostServer(t *testing.T, statuses ...int) *postServer {
