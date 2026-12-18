@@ -133,13 +133,13 @@ func TestMigrationsIdempotentAcrossSequentialOpens(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if n := queryInt(t, s2, `SELECT COUNT(*) FROM schema_migrations`); n != 2 {
-		t.Errorf("schema_migrations rows = %d, want 2", n)
+	if n := queryInt(t, s2, `SELECT COUNT(*) FROM schema_migrations`); n != 3 {
+		t.Errorf("schema_migrations rows = %d, want 3", n)
 	}
 	for _, want := range []struct {
 		version  int
 		filename string
-	}{{1, "001_init.sql"}, {2, "002_clusters.sql"}} {
+	}{{1, "001_init.sql"}, {2, "002_clusters.sql"}, {3, "003_time.sql"}} {
 		var filename string
 		if err := s2.db.QueryRow(`SELECT filename FROM schema_migrations WHERE version = ?`, want.version).Scan(&filename); err != nil {
 			t.Fatalf("read schema_migrations version %d: %v", want.version, err)
@@ -194,8 +194,8 @@ func TestConcurrentOpensOnFreshDatabase(t *testing.T) {
 		}
 	}()
 
-	if n := queryInt(t, stores[0], `SELECT COUNT(*) FROM schema_migrations`); n != 2 {
-		t.Errorf("schema_migrations rows = %d, want 2", n)
+	if n := queryInt(t, stores[0], `SELECT COUNT(*) FROM schema_migrations`); n != 3 {
+		t.Errorf("schema_migrations rows = %d, want 3", n)
 	}
 }
 

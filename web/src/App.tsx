@@ -18,6 +18,7 @@ import { ImagesPage } from './pages/ImagesPage';
 import { InventoryPage } from './pages/InventoryPage';
 import { LogsPage } from './pages/LogsPage';
 import { PxePage } from './pages/PxePage';
+import { TimePage } from './pages/TimePage';
 
 export default function App() {
   // Keep the SSE/event store warm for the app's lifetime (idempotent).
@@ -38,6 +39,7 @@ export default function App() {
             <Route path="/pxe" element={<PxePage />} />
             <Route path="/clustering" element={<ClusteringPage />} />
             <Route path="/logs" element={<LogsPage />} />
+            <Route path="/time" element={<TimePage />} />
             <Route path="*" element={<DashboardPage />} />
           </Routes>
         </main>

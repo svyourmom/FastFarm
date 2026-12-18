@@ -89,9 +89,12 @@ COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh discovery/defa
 # Alpine's busybox is dynamically linked (PT_INTERP
 # /lib/ld-musl-<arch>.so.1), so the musl loader must be staged next to it or
 # no applet can exec; udhcpc's event script needs the route applet, and the
-# ready agent needs mkdir/chmod/touch. init's best-effort driver-loading
-# loop needs modprobe/insmod. The applet list must cover every external
-# command used by init, scan.sh, fastfarm-ready.sh and default.script.
+# ready agent needs mkdir/chmod/touch. The §9.8 time-management code needs
+# date (clock telemetry), ntpd (the one-shot upstream NTP step), hwclock
+# (the opt-in RTC sync) and timeout (bounding that step). init's best-effort
+# driver-loading loop needs modprobe/insmod. The applet list must cover every
+# external command used by init, scan.sh, fastfarm-ready.sh and
+# default.script.
 RUN set -eux; \
     mkdir -p /initramfs/bin /initramfs/lib /initramfs/etc /initramfs/proc \
         /initramfs/sys /initramfs/dev /initramfs/tmp \
@@ -100,7 +103,8 @@ RUN set -eux; \
     cd /initramfs/bin; \
     for applet in sh mount umount hostname ifconfig ip udhcpc wget sleep sync \
         reboot dirname basename readlink cat grep sed tr awk cut head tail \
-        uname mknod modprobe insmod poweroff route mkdir chmod touch rm; do \
+        uname mknod modprobe insmod poweroff route mkdir chmod touch rm \
+        date hwclock ntpd timeout; do \
         ln -s busybox "$applet"; \
     done; \
     n=0; \
@@ -197,13 +201,18 @@ FROM public.ecr.aws/docker/library/alpine:3.20
 #   squashfs-tools  — mksquashfs -comp zstd (zstd support is built in)
 #   git             — internal/gitsync shells out to the git binary
 #   ca-certificates — TLS for registry/API calls
+#   tzdata          — IANA zone database; alpine:3.20 ships without it, and
+#                     the Time page validates configured timezones with
+#                     time.LoadLocation (docs/DESIGN_SPEC.md §9.8), which
+#                     reads /usr/share/zoneinfo
 RUN apk add --no-cache \
         ca-certificates \
         buildah \
         git \
         netavark \
         skopeo \
-        squashfs-tools
+        squashfs-tools \
+        tzdata
 
 # buildah storage: the FastFarm container's own rootfs is typically
 # overlayfs, and nested overlayfs mounts are not permitted, so pin the

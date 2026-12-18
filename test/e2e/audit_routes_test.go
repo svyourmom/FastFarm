@@ -35,18 +35,18 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-17 (dead-code sweep): client −1 — the unused
-	// getCluster detail route was removed from client.ts (the UI refreshes
-	// cluster state via list + PATCH); see serverOnly below for the server
-	// route it leaves behind. Server unchanged at 37.
-	if len(clientRoutes) != 27 {
-		t.Fatalf("parsed %d client request() routes, want 27 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-17 (time management, §9.8): client +2 —
+	// getTime/updateTime on the Time page; server +3 — GET/PATCH
+	// /api/v1/time plus the node-facing GET /api/v1/nodes/{mac}/time-config
+	// (agents fetch it at boot, see nodeFacing below).
+	if len(clientRoutes) != 29 {
+		t.Fatalf("parsed %d client request() routes, want 29 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 37 {
-		t.Fatalf("parsed %d server routes, want 37 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 40 {
+		t.Fatalf("parsed %d server routes, want 40 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -83,6 +83,7 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 		"POST /api/v1/checkin":                true,
 		"POST /api/v1/nodes/{}/ready":         true,
 		"GET /api/v1/nodes/{}/cluster-config": true, // k8s agent post-boot fetch (clustering Slice A, D2)
+		"GET /api/v1/nodes/{}/time-config":    true, // node agent boot-time time config fetch (§9.8)
 		"POST /api/v1/clusters/{}/kubeconfig": true, // CP agent kubeconfig upload (clustering Slice A, D7)
 		"GET /assets/{}/{}":                   true,
 		"GET /{}":                             true, // SPA fallback

@@ -1,10 +1,11 @@
 #!/bin/sh
 # scan.sh — FastFarm Discovery OS hardware scanner.
 #
-# Collects CPU, RAM, PCI/GPU, NIC, block-device and DMI/SMBIOS inventory from
-# standard Linux interfaces and prints ONE JSON object on stdout that
-# unmarshals into core.CheckinRequest (internal/core/dto.go + types.go — the
-# embedded HardwareReport fields are emitted at the top level).
+# Collects CPU, RAM, PCI/GPU, NIC, block-device, DMI/SMBIOS and clock
+# telemetry (docs/DESIGN_SPEC.md §9.8) from standard Linux interfaces and
+# prints ONE JSON object on stdout that unmarshals into core.CheckinRequest
+# (internal/core/dto.go + types.go — the embedded HardwareReport fields are
+# emitted at the top level).
 #
 # Constraints:
 #   - POSIX sh only (runs under BusyBox ash in the initramfs; no bashisms).
@@ -12,9 +13,9 @@
 #     its zero value, so discovery works on minimal/VM hardware.
 #
 # Test hook:
-#   FIXTURE_ROOT=/path  redirects every /proc and /sys read to
-#                       $FIXTURE_ROOT/proc and $FIXTURE_ROOT/sys (used by the
-#                       Go contract tests in this directory with mock trees).
+#   FIXTURE_ROOT=/path  redirects every /proc, /sys and /etc read to
+#                       $FIXTURE_ROOT/{proc,sys,etc} (used by the Go contract
+#                       tests in this directory with mock trees).
 #
 # Env overrides:
 #   FF_BOOT_MAC   force the primary boot MAC (skips BOOTIF/NIC auto-detect)
@@ -24,6 +25,7 @@ set -u
 ROOT="${FIXTURE_ROOT:-}"
 PROC_ROOT="$ROOT/proc"
 SYS_ROOT="$ROOT/sys"
+ETC_ROOT="$ROOT/etc"
 
 # ---------------------------------------------------------------- utilities
 
@@ -75,6 +77,64 @@ normalize_mac() {
 cmdline_arg() {
     tr ' ' '\n' <"$PROC_ROOT/cmdline" 2>/dev/null |
         grep "^$1=" | tail -n 1 | cut -d= -f2-
+}
+
+# ----------------------------------------------------------------- clock
+
+# now_ms — epoch milliseconds on stdout; "0" when the clock is unusable
+# (docs/DESIGN_SPEC.md §9.8). BusyBox date has no %N support (it prints
+# nothing for %3N), so try the millisecond format first and verify a 13-digit
+# result, then fall back to whole seconds padded with "000". The server
+# treats 0 as "not reported" and never computes a skew from it.
+now_ms() {
+    t=$(date +%s%3N 2>/dev/null)
+    case "$t" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+            printf '%s' "$t"
+            return
+            ;;
+    esac
+    s=$(date +%s 2>/dev/null)
+    case "$s" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+            printf '%s000' "$s"
+            return
+            ;;
+    esac
+    printf '0'
+}
+
+# detect_tz — the node's IANA timezone on stdout ("" = unknown): the
+# Debian-style /etc/timezone first, else the zoneinfo suffix of the
+# /etc/localtime symlink. Read through FIXTURE_ROOT like /proc and /sys.
+detect_tz() {
+    tz=""
+    if [ -r "$ETC_ROOT/timezone" ]; then
+        tz=$(read_first_line "$ETC_ROOT/timezone")
+    fi
+    if [ -z "$tz" ] && [ -L "$ETC_ROOT/localtime" ]; then
+        link=$(readlink "$ETC_ROOT/localtime" 2>/dev/null)
+        case "$link" in
+            */zoneinfo/*) tz=${link##*/zoneinfo/} ;;
+        esac
+    fi
+    printf '%s' "$tz"
+}
+
+# rtc_utc_json — "true"/"false" when /etc/adjtime declares the hardware RTC
+# mode (its last line is UTC or LOCAL), "" (unknown → the rtc_utc field is
+# omitted) when the file is missing or declares neither.
+rtc_utc_json() {
+    [ -r "$ETC_ROOT/adjtime" ] || {
+        printf ''
+        return
+    }
+    mode=$(tail -n 1 "$ETC_ROOT/adjtime" 2>/dev/null | tr -d ' \t\r')
+    case "$mode" in
+        UTC) printf 'true' ;;
+        LOCAL) printf 'false' ;;
+        *) printf '' ;;
+    esac
 }
 
 # ------------------------------------------------------------- NIC inventory
@@ -261,6 +321,17 @@ out="$out,\"cpu_model\":\"$(json_escape "$cpu_model")\""
 out="$out,\"cpu_cores\":$cpu_cores,\"cpu_threads\":$cpu_threads,\"memory_mib\":$memory_mib"
 out="$out,\"nics\":[$nics_json]"
 out="$out,\"pci_devices\":[$pci_json]"
-out="$out,\"block_devices\":[$block_json]}"
+out="$out,\"block_devices\":[$block_json]"
+
+# Clock telemetry (docs/DESIGN_SPEC.md §9.8): epoch-ms timestamp (0 =
+# unknown), IANA timezone and the hardware-RTC mode — all additive, all
+# omitted-or-zero when the initramfs cannot determine them.
+out="$out,\"node_time_ms\":$(now_ms)"
+node_tz=$(sanitize "$(detect_tz)")
+[ -n "$node_tz" ] && out="$out,\"clock_tz\":\"$(json_escape "$node_tz")\""
+rtc_json=$(rtc_utc_json)
+[ -n "$rtc_json" ] && out="$out,\"rtc_utc\":$rtc_json"
+
+out="$out}"
 
 printf '%s\n' "$out"

@@ -30,9 +30,12 @@ import type {
   PXEHealth,
   SelectionPreviewDTO,
   SettingsDTO,
+  TimeDTO,
+  TimeSettingsDTO,
   UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
+  UpdateTimeSettingsRequest,
 } from './types';
 
 const API_BASE = '/api/v1';
@@ -231,6 +234,20 @@ export async function updateSettings(req: UpdateSettingsRequest): Promise<Settin
   return USE_MOCKS
     ? mockApi.updateSettings(req)
     : request<SettingsDTO>('/settings', jsonPatch(req));
+}
+
+// --- Time management (docs/DESIGN_SPEC.md §9.8) --------------------------------
+
+/** GET /api/v1/time — cluster time source of truth, upstream NTP status, settings, per-node clock table. */
+export async function getTime(): Promise<TimeDTO> {
+  return USE_MOCKS ? mockApi.getTime() : request<TimeDTO>('/time');
+}
+
+/** PATCH /api/v1/time — stateless NTP settings + global opt-in RTC sync switch. */
+export async function updateTime(req: UpdateTimeSettingsRequest): Promise<TimeSettingsDTO> {
+  return USE_MOCKS
+    ? mockApi.updateTime(req)
+    : request<TimeSettingsDTO>('/time', jsonPatch(req));
 }
 
 // --- Server logs ----------------------------------------------------------------

@@ -30,7 +30,7 @@ import {
 } from '../api/client';
 import type { ClusterDTO, ClusterNodeDTO, ClusterRole, ClusterStatus } from '../api/types';
 import { CopyButton } from '../components/CopyButton';
-import { IconGit, IconPlus, IconRefresh, IconTrash } from '../components/Icons';
+import { IconAlert, IconGit, IconPlus, IconRefresh, IconTrash } from '../components/Icons';
 import { toast } from '../components/Toast';
 import { NodeStatusBadge } from '../components/StatusBadge';
 import { useQuery } from '../hooks/useQuery';
@@ -179,8 +179,13 @@ function ClusterDetail({
 
   const assign = async (m: string, r: ClusterRole) => {
     try {
-      await assignClusterNode(cluster.id, { mac: m.trim(), role: r });
+      const res = await assignClusterNode(cluster.id, { mac: m.trim(), role: r });
       toast(`Assigned ${m.trim()} as ${r}`, 'success');
+      // K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2): significant
+      // drift on a member warns the operator before k3s bootstraps —
+      // etcd quorum and TLS certificate validation degrade well before a
+      // full second of skew. The assignment itself succeeded either way.
+      if (res.clock_warning) toast(res.clock_warning, 'error');
       members.refresh();
       onChanged();
       return true;
@@ -406,6 +411,15 @@ function ClusterDetail({
                     <span className="inline-flex items-center gap-1.5">
                       <NodeStatusBadge status={m.node.status} />
                       <span className="text-slate-400">{m.node.hostname}</span>
+                      {m.clock_warning && (
+                        <span
+                          title={m.clock_warning}
+                          aria-label="clock skew warning"
+                          className="inline-flex text-amber-400"
+                        >
+                          <IconAlert />
+                        </span>
+                      )}
                     </span>
                   ) : (
                     <span className="text-slate-600">—</span>

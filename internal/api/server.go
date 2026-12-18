@@ -26,6 +26,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -65,6 +66,12 @@ type Server struct {
 	ipxeServed     atomic.Int64
 	checkins       atomic.Int64
 	readyCallbacks atomic.Int64
+
+	// ntpCache memoizes upstream SNTP probe results per server name
+	// (docs/DESIGN_SPEC.md §9.8); ntpCacheTTL bounds the probe rate so UI
+	// polling never blocks on a dead NTP host. Guarded by ntpMu.
+	ntpMu    sync.Mutex
+	ntpCache map[string]core.UpstreamNTPDTO
 }
 
 // Option configures optional Server dependencies.
@@ -165,6 +172,13 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/selection/preview", s.handleSelectionPreview)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH /api/v1/settings", s.handleUpdateSettings)
+
+	// Time management (docs/DESIGN_SPEC.md §9.8): cluster time source of
+	// truth, upstream NTP status, stateless NTP/RTC-sync settings, plus the
+	// node-facing time-config fetch agents apply on boot.
+	mux.HandleFunc("GET /api/v1/time", s.handleGetTime)
+	mux.HandleFunc("PATCH /api/v1/time", s.handleUpdateTime)
+	mux.HandleFunc("GET /api/v1/nodes/{mac}/time-config", s.handleNodeTimeConfig)
 
 	// Clustering (docs/PLANS/kubernetes-clustering.md Slice A): management
 	// API for the Web UI, plus the node-facing cluster-config fetch.

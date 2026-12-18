@@ -80,6 +80,11 @@ func writeFixture(t *testing.T, root string) {
 	mustSymlink(t, filepath.Join(root, "sys/block/sda/device"),
 		filepath.Join(root, "sys/ata1/host0/target0:0:0/0:0:0:0/block/sda"))
 	w("sys/block/loop0/size", "0\n")
+
+	// --- Clock telemetry (§9.8): /etc through the FIXTURE_ROOT hook —
+	// Debian-style timezone file + an adjtime declaring a UTC RTC.
+	w("etc/timezone", "Etc/UTC\n")
+	w("etc/adjtime", "0.0 0 0.0\n0\nUTC\n")
 }
 
 func mustSymlink(t *testing.T, link, target string) {
@@ -190,6 +195,19 @@ func TestScanShFixture(t *testing.T) {
 	if !reflect.DeepEqual(req.BlockDevices, wantBlocks) {
 		t.Errorf("BlockDevices = %+v, want %+v", req.BlockDevices, wantBlocks)
 	}
+
+	// Clock telemetry (§9.8): the fixture declares Etc/UTC via
+	// /etc/timezone and a UTC RTC via /etc/adjtime; NodeTimeMS comes from
+	// the host clock and must be usable on any Linux test host.
+	if req.ClockTZ != "Etc/UTC" {
+		t.Errorf("ClockTZ = %q, want Etc/UTC", req.ClockTZ)
+	}
+	if req.RTCUtc == nil || !*req.RTCUtc {
+		t.Errorf("RTCUtc = %v, want true (adjtime UTC)", req.RTCUtc)
+	}
+	if req.NodeTimeMS <= 0 {
+		t.Errorf("NodeTimeMS = %d, want > 0", req.NodeTimeMS)
+	}
 }
 
 func TestScanShFixtureOverrides(t *testing.T) {
@@ -222,6 +240,41 @@ func TestScanShEmptyFixtureDegrades(t *testing.T) {
 	if req.MAC != "" || len(req.NICs) != 0 || len(req.PCIDevices) != 0 ||
 		len(req.BlockDevices) != 0 || req.MemoryMiB != 0 || req.CPUThreads != 0 {
 		t.Errorf("expected zero-valued report, got %+v", req)
+	}
+	// No /etc at all: timezone and RTC mode stay unknown (fields omitted).
+	if req.ClockTZ != "" || req.RTCUtc != nil {
+		t.Errorf("ClockTZ/RTCUtc = %q/%v, want \"\"/nil", req.ClockTZ, req.RTCUtc)
+	}
+}
+
+// TestScanShClockTelemetrySources exercises the §9.8 telemetry fallbacks:
+// the /etc/localtime symlink when /etc/timezone is absent, a LOCAL adjtime,
+// and the unknown (omitted) fields when no /etc data exists at all.
+func TestScanShClockTelemetrySources(t *testing.T) {
+	requireLinux(t)
+
+	// localtime symlink fallback + LOCAL RTC.
+	root := t.TempDir()
+	writeFixture(t, root)
+	if err := os.Remove(filepath.Join(root, "etc/timezone")); err != nil {
+		t.Fatal(err)
+	}
+	mustSymlink(t, filepath.Join(root, "etc/localtime"),
+		filepath.Join(root, "usr/share/zoneinfo/Europe/Berlin"))
+	if err := os.WriteFile(filepath.Join(root, "etc/adjtime"),
+		[]byte("0.0 0 0.0\n0\nLOCAL\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := runScan(t, "FIXTURE_ROOT="+root)
+	var req core.CheckinRequest
+	if err := json.Unmarshal(out, &req); err != nil {
+		t.Fatalf("output does not unmarshal: %v\n%s", err, out)
+	}
+	if req.ClockTZ != "Europe/Berlin" {
+		t.Errorf("ClockTZ = %q, want Europe/Berlin (localtime symlink)", req.ClockTZ)
+	}
+	if req.RTCUtc == nil || *req.RTCUtc {
+		t.Errorf("RTCUtc = %v, want false (adjtime LOCAL)", req.RTCUtc)
 	}
 }
 

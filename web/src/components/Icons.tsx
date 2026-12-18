@@ -146,3 +146,10 @@ export const IconTerminal = ({ className }: IconProps) => (
     <path d="m4.5 6 2 2-2 2M8.5 10h3" />
   </svg>
 );
+
+export const IconClock = ({ className }: IconProps) => (
+  <svg {...base} className={className} aria-hidden>
+    <circle cx="8" cy="8" r="6.2" />
+    <path d="M8 4.5V8l2.5 1.8" />
+  </svg>
+);

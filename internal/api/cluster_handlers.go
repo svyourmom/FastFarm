@@ -210,7 +210,12 @@ func (s *Server) handleListClusterNodes(w http.ResponseWriter, r *http.Request) 
 			writeError(w, http.StatusInternalServerError, "%v", err)
 			return
 		}
-		dtos = append(dtos, core.ClusterNodeDTO{MAC: m.Node.MAC, Role: m.Role, Node: &nodeDTO})
+		dtos = append(dtos, core.ClusterNodeDTO{
+			MAC:          m.Node.MAC,
+			Role:         m.Role,
+			Node:         &nodeDTO,
+			ClockWarning: core.ClockSkewWarning(m.Node.ClockOffsetMS),
+		})
 	}
 	writeJSON(w, http.StatusOK, core.ClusterNodesResponse{Nodes: dtos})
 }
@@ -300,7 +305,21 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	writeJSON(w, http.StatusOK, core.ClusterNodeDTO{MAC: node.MAC, Role: node.ClusterRole, Node: &nodeDTO})
+	// K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2): warn the
+	// operator when the member's reported clock drifts significantly —
+	// etcd quorum and TLS certificate validation degrade well before a
+	// full second of drift. Surfaced in the response and the server log;
+	// the assignment itself is never blocked on it.
+	clockWarning := core.ClockSkewWarning(node.ClockOffsetMS)
+	if clockWarning != "" {
+		log.Printf("cluster: clock-skew preflight %s: %v", node.MAC, clockWarning)
+	}
+	writeJSON(w, http.StatusOK, core.ClusterNodeDTO{
+		MAC:          node.MAC,
+		Role:         node.ClusterRole,
+		Node:         &nodeDTO,
+		ClockWarning: clockWarning,
+	})
 }
 
 // handleUnassignClusterNode answers DELETE /api/v1/clusters/{id}/nodes/{mac}:

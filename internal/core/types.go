@@ -114,7 +114,31 @@ const (
 	// SettingSSHPubkey holds the default SSH public key injected into nodes
 	// booting the default starter image. Falls back to FF_SSH_PUBKEY env var.
 	SettingSSHPubkey = "ssh_pubkey"
+
+	// SettingTimeNtpServers holds the cluster's upstream NTP sources as a
+	// comma-separated list (docs/DESIGN_SPEC.md §9.8). Empty (the default):
+	// no upstream is configured and the FastFarm host acts as the local NTP
+	// relay / time source for isolated LANs.
+	SettingTimeNtpServers = "time_ntp_servers"
+	// SettingTimeDefaultTz holds the optional default IANA timezone applied
+	// ephemerally in RAM when stateless OS images boot ("" = leave the
+	// node's timezone untouched — the non-destructive default; the hardware
+	// RTC is never written by this setting).
+	SettingTimeDefaultTz = "time_default_tz"
+	// SettingTimeRtcSync holds the opt-in hardware RTC sync switch: "on"
+	// enables writing synchronized UTC time back to node BIOS/UEFI RTCs
+	// (hwclock --systohc --utc) during Discovery/boot. Default "off" —
+	// FastFarm never touches node hardware clocks without explicit opt-in.
+	// Nodes carrying the #rtc-sync tag opt in individually even while the
+	// global setting is off (tag scope, see RtcSyncTag).
+	SettingTimeRtcSync = "time_rtc_sync"
 )
+
+// RtcSyncTag opts an individual node into hardware RTC sync while the global
+// time_rtc_sync setting is off (docs/DESIGN_SPEC.md §9.8 "scoped per
+// node/#tag"). Operators attach it as a manual tag on the node; the
+// node-facing time-config endpoint resolves global-OR-tag per MAC.
+const RtcSyncTag = "#rtc-sync"
 
 // --- Clustering (docs/PLANS/kubernetes-clustering.md, migration 002) ----------------
 
@@ -278,6 +302,16 @@ type Node struct {
 	K8sNode  string `json:"k8s_node,omitempty"`
 	K8sReady bool   `json:"k8s_ready,omitempty"`
 
+	// Clock telemetry (migration 003, docs/DESIGN_SPEC.md §9.8): the
+	// server-computed offset between the node's clock and FastFarm's UTC
+	// reference clock (node − server, milliseconds) from the most recent
+	// report, plus the node's IANA timezone and whether its hardware RTC is
+	// kept in UTC. All nil/empty until the node first reports (Discovery
+	// checkin or ready heartbeat).
+	ClockOffsetMS *int64 `json:"clock_offset_ms,omitempty"`
+	ClockTZ       string `json:"clock_tz,omitempty"`
+	RTCUtc        *bool  `json:"rtc_utc,omitempty"`
+
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
 }
@@ -317,6 +351,18 @@ type HardwareReport struct {
 	NICs         []NICReport   `json:"nics"`
 	PCIDevices   []PCIDevice   `json:"pci_devices"`
 	BlockDevices []BlockDevice `json:"block_devices"`
+
+	// Clock telemetry reported during Discovery (docs/DESIGN_SPEC.md §9.8,
+	// additive + omitempty so pre-time-management Discovery ISOs are
+	// unaffected): NodeTimeMS is the node's epoch milliseconds when the
+	// scan ran (0 = unknown — BusyBox date without %3N support still reports
+	// whole seconds), ClockTZ the IANA timezone ("" = unknown), RTCUtc
+	// whether the hardware RTC is kept in UTC (nil = unknown). The server
+	// computes the skew against its own clock; the report is also stored
+	// verbatim in node_reports.hardware_json.
+	NodeTimeMS int64  `json:"node_time_ms,omitempty"`
+	ClockTZ    string `json:"clock_tz,omitempty"`
+	RTCUtc     *bool  `json:"rtc_utc,omitempty"`
 }
 
 // NICReport describes one network interface found during discovery.

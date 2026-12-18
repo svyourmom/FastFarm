@@ -72,6 +72,9 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	// Clock telemetry (docs/DESIGN_SPEC.md §9.8): Discovery reports its own
+	// epoch time + tz + RTC mode; best effort, never fails the boot flow.
+	s.captureClock(ctx, mac, req.NodeTimeMS, req.ClockTZ, req.RTCUtc)
 	autoTags := core.ExtractTags(req.HardwareReport)
 	if err := s.st.ReplaceAutoTags(ctx, node.ID, autoTags); err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
@@ -208,6 +211,12 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 		node.K8sNode = req.K8sNode
 		node.K8sReady = req.K8sReady
 	}
+
+	// Clock telemetry (docs/DESIGN_SPEC.md §9.8): additive optional
+	// ReadyRequest fields — old agents omit all three and keep the
+	// pre-time-management behavior. Best effort, same posture as the k8s
+	// state above.
+	s.captureClock(ctx, mac, req.NodeTimeMS, req.ClockTZ, req.RTCUtc)
 
 	s.readyCallbacks.Add(1)
 	if prev.Status != core.StatusOnline || prev.IPAddress != req.IP || node.LastBootedImageID != prev.LastBootedImageID {
