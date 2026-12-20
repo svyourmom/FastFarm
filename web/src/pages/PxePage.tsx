@@ -180,13 +180,16 @@ export function PxePage() {
   // the wire (00:07), never a bare integer.
   const dnsmasqSnippet = [
     '# /etc/dnsmasq.d/fastfarm-pxe.conf — FastFarm mixed-arch PXE',
+    '# Option 175 breaks the Legacy BIOS undionly.kpxe chainload loop.',
     '# Option 93 (client-arch): 7/9 = UEFI x86_64, 11 = UEFI arm64, else BIOS.',
+    'dhcp-match=set:ipxe,175',
     'dhcp-match=set:efi-x86-64,option:client-arch,7',
     'dhcp-match=set:efi-x86-64,option:client-arch,9',
     'dhcp-match=set:efi-arm64,option:client-arch,11',
     '',
-    `dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,${health.ip_address}`,
-    `dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,${health.ip_address}`,
+    `dhcp-boot=tag:ipxe,autoexec.ipxe,,${health.ip_address}`,
+    `dhcp-boot=tag:!ipxe,tag:efi-x86-64,ipxe-x86_64.efi,,${health.ip_address}`,
+    `dhcp-boot=tag:!ipxe,tag:efi-arm64,ipxe-arm64.efi,,${health.ip_address}`,
     `dhcp-boot=undionly.kpxe,,${health.ip_address}`,
   ].join('\n');
 
@@ -199,7 +202,9 @@ export function PxePage() {
     '  range 192.168.1.100 192.168.1.200;',
     `  next-server ${health.ip_address};`,
     '',
-    '  if option arch = 00:07 or option arch = 00:09 {',
+    '  if exists user-class and option user-class = "iPXE" {',
+    '    filename "autoexec.ipxe";',
+    '  } elsif option arch = 00:07 or option arch = 00:09 {',
     '    filename "ipxe-x86_64.efi";',
     '  } elsif option arch = 00:0b {',
     '    filename "ipxe-arm64.efi";',

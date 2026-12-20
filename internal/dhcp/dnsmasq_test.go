@@ -52,11 +52,13 @@ dhcp-option=option:dns-server,10.77.0.1
 
 dhcp-leasefile=/data/dhcp/dnsmasq.leases
 
+dhcp-match=set:ipxe,175
 dhcp-match=set:efi-x86-64,option:client-arch,7
 dhcp-match=set:efi-x86-64,option:client-arch,9
 dhcp-match=set:efi-arm64,option:client-arch,11
-dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,10.77.0.1
-dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,10.77.0.1
+dhcp-boot=tag:ipxe,autoexec.ipxe,,10.77.0.1
+dhcp-boot=tag:!ipxe,tag:efi-x86-64,ipxe-x86_64.efi,,10.77.0.1
+dhcp-boot=tag:!ipxe,tag:efi-arm64,ipxe-arm64.efi,,10.77.0.1
 dhcp-boot=undionly.kpxe,,10.77.0.1
 `
 	if got != want {

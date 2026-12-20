@@ -481,8 +481,10 @@ func TestServiceWritesConf(t *testing.T) {
 		"interface=enp2s0\n",
 		"listen-address=10.77.0.1\n",
 		"dhcp-range=10.77.0.50,10.77.0.250,255.255.255.0,12h\n",
-		"dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,10.77.0.1\n",
-		"dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,10.77.0.1\n",
+		"dhcp-match=set:ipxe,175\n",
+		"dhcp-boot=tag:ipxe,autoexec.ipxe,,10.77.0.1\n",
+		"dhcp-boot=tag:!ipxe,tag:efi-x86-64,ipxe-x86_64.efi,,10.77.0.1\n",
+		"dhcp-boot=tag:!ipxe,tag:efi-arm64,ipxe-arm64.efi,,10.77.0.1\n",
 		"dhcp-boot=undionly.kpxe,,10.77.0.1\n",
 		"dhcp-leasefile=" + filepath.Join(svc.confDir(), LeaseFileName) + "\n",
 	} {

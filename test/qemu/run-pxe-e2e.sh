@@ -398,7 +398,7 @@ fi
 
 HEALTH_FINAL="$(ns_exec curl -sf http://10.77.0.1:8080/api/v1/pxe/health)"
 TFTP_REQS="$(printf '%s' "$HEALTH_FINAL" | jq -r '.counters.tftp_requests // 0')"
-IPXE_REQS="$(printf '%s' "$HEALTH_FINAL" | jq -r '.counters.ipxe_served // 0')"
+IPXE_REQS="$(printf '%s' "$HEALTH_FINAL" | jq -r '.counters.ipxe_scripts_served // 0')"
 DHCP_LEASES="$(printf '%s' "$HEALTH_FINAL" | jq -r '.dhcp.lease_count // 0')"
 
 log "final telemetry: tftp_requests=$TFTP_REQS ipxe_served=$IPXE_REQS dhcp_leases=$DHCP_LEASES"

@@ -81,14 +81,20 @@ func RenderConf(res *Resolved, leaseTime time.Duration, leaseFile string) string
 	fmt.Fprintf(&b, "dhcp-leasefile=%s\n", leaseFile)
 	b.WriteString("\n")
 
-	// RFC 4578 Option 93 mixed-arch PXE (docs/MIXED_ARCH_PXE.md §3). The
+	// RFC 4578 Option 93 mixed-arch PXE + Option 175 iPXE loop-breaker
+	// (docs/MIXED_ARCH_PXE.md §3). Legacy BIOS undionly.kpxe does NOT auto-load
+	// autoexec.ipxe from TFTP the way UEFI ipxe.efi does; handing autoexec.ipxe
+	// to any client carrying Option 175 breaks the infinite chainload loop on
+	// Legacy BIOS while keeping the tagged rules mutually exclusive. The
 	// dhcp-boot server address (4th field) is the cluster NIC IP so PXE
 	// clients TFTP to the head node, never the upstream NIC (decision D4).
+	b.WriteString("dhcp-match=set:ipxe,175\n")
 	b.WriteString("dhcp-match=set:efi-x86-64,option:client-arch,7\n")
 	b.WriteString("dhcp-match=set:efi-x86-64,option:client-arch,9\n")
 	b.WriteString("dhcp-match=set:efi-arm64,option:client-arch,11\n")
-	fmt.Fprintf(&b, "dhcp-boot=tag:efi-x86-64,%s,,%s\n", BootfileUEFIX86, res.GatewayIP)
-	fmt.Fprintf(&b, "dhcp-boot=tag:efi-arm64,%s,,%s\n", BootfileUEFIARM, res.GatewayIP)
+	fmt.Fprintf(&b, "dhcp-boot=tag:ipxe,%s,,%s\n", BootfileAutoexec, res.GatewayIP)
+	fmt.Fprintf(&b, "dhcp-boot=tag:!ipxe,tag:efi-x86-64,%s,,%s\n", BootfileUEFIX86, res.GatewayIP)
+	fmt.Fprintf(&b, "dhcp-boot=tag:!ipxe,tag:efi-arm64,%s,,%s\n", BootfileUEFIARM, res.GatewayIP)
 	fmt.Fprintf(&b, "dhcp-boot=%s,,%s\n", BootfileBIOS, res.GatewayIP)
 	return b.String()
 }

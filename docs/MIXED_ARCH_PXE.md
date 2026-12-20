@@ -80,14 +80,18 @@ flat: bootfiles are referenced by bare filename.
 
 ```text
 # /etc/dnsmasq.d/fastfarm-pxe.conf
-# Tag clients by their Option 93 client-arch report
+# Break the Legacy BIOS undionly.kpxe chainload loop once iPXE is running
+dhcp-match=set:ipxe,175
+
+# Tag non-iPXE PXE firmware by its Option 93 client-arch report
 dhcp-match=set:efi-x86-64,option:client-arch,7
 dhcp-match=set:efi-x86-64,option:client-arch,9
 dhcp-match=set:efi-arm64,option:client-arch,11
 
 # Per-arch bootfiles + FastFarm host IP (sets BOOTP siaddr / Option 66)
-dhcp-boot=tag:efi-x86-64,ipxe-x86_64.efi,,192.168.1.50
-dhcp-boot=tag:efi-arm64,ipxe-arm64.efi,,192.168.1.50
+dhcp-boot=tag:ipxe,autoexec.ipxe,,192.168.1.50
+dhcp-boot=tag:!ipxe,tag:efi-x86-64,ipxe-x86_64.efi,,192.168.1.50
+dhcp-boot=tag:!ipxe,tag:efi-arm64,ipxe-arm64.efi,,192.168.1.50
 dhcp-boot=undionly.kpxe,,192.168.1.50
 ```
 
@@ -103,7 +107,9 @@ subnet 192.168.1.0 netmask 255.255.255.0 {
   range 192.168.1.100 192.168.1.200;
   next-server 192.168.1.50;                  # Option 66
 
-  if option arch = 00:07 or option arch = 00:09 {
+  if exists user-class and option user-class = "iPXE" {
+    filename "autoexec.ipxe";
+  } elsif option arch = 00:07 or option arch = 00:09 {
     filename "ipxe-x86_64.efi";
   } elsif option arch = 00:0b {
     filename "ipxe-arm64.efi";
@@ -125,20 +131,26 @@ subnet 192.168.1.0 netmask 255.255.255.0 {
   "Dhcp4": {
     "client-classes": [
       {
+        "name": "pxe-ipxe",
+        "test": "option[77].hex == 'iPXE' or option[175].exists",
+        "next-server": "192.168.1.50",
+        "boot-file-name": "autoexec.ipxe"
+      },
+      {
         "name": "pxe-uefi-x86_64",
-        "test": "option[93].hex == 0x0007 or option[93].hex == 0x0009",
+        "test": "not member('pxe-ipxe') and (option[93].hex == 0x0007 or option[93].hex == 0x0009)",
         "next-server": "192.168.1.50",
         "boot-file-name": "ipxe-x86_64.efi"
       },
       {
         "name": "pxe-uefi-arm64",
-        "test": "option[93].hex == 0x000b",
+        "test": "not member('pxe-ipxe') and option[93].hex == 0x000b",
         "next-server": "192.168.1.50",
         "boot-file-name": "ipxe-arm64.efi"
       },
       {
         "name": "pxe-bios",
-        "test": "option[93].hex == 0x0000",
+        "test": "not member('pxe-ipxe') and option[93].hex == 0x0000",
         "next-server": "192.168.1.50",
         "boot-file-name": "undionly.kpxe"
       }

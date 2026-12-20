@@ -116,27 +116,27 @@ test.describe('FastFarm Web UI smoke suite', () => {
     });
     expect(checkin.ok()).toBeTruthy();
 
-    // Dashboard shows the checked-in node with derived #nvidia tag.
+    // Dashboard shows the checked-in node by MAC with derived #nvidia tag.
     await page.goto('/');
-    await expect(page.getByText('gpu-smoke-01').first()).toBeVisible();
+    await expect(page.getByText('52:54:00:aa:bb:01').first()).toBeVisible();
     await expect(page.getByText('#nvidia').first()).toBeVisible();
 
     // Inventory shows the node and opens its hardware inspector.
     await page.goto('/inventory');
-    await expect(page.getByText('gpu-smoke-01').first()).toBeVisible();
-    await page.getByText('gpu-smoke-01').first().click();
+    await expect(page.getByText('52:54:00:aa:bb:01').first()).toBeVisible();
+    await page.getByText('52:54:00:aa:bb:01').first().click();
     await expect(page.getByText('Standard PC (Q35)').first()).toBeVisible();
 
     // Images page shows seeded default-x86_64 and opens Preview Selection.
     await page.goto('/images');
     await expect(page.getByText('default-x86_64').first()).toBeVisible();
     await page.getByRole('button', { name: /Preview Selection/ }).click();
-    await expect(page.getByText('gpu-smoke-01').first()).toBeVisible();
+    await expect(page.getByText('52:54:00:aa:bb:01').first()).toBeVisible();
 
     // Time page lists the node under Node clocks.
     await page.goto('/time');
     await expect(page.getByRole('heading', { name: 'Node clocks' })).toBeVisible();
-    await expect(page.getByText('gpu-smoke-01').first()).toBeVisible();
+    await expect(page.getByText('52:54:00:aa:bb:01').first()).toBeVisible();
 
     errs.assertClean();
   });

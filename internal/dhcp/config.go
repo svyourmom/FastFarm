@@ -71,12 +71,14 @@ const ConfFileName = "dnsmasq.conf"
 // (docs/DHCP_GATEWAY.md §4: /data/dhcp/dnsmasq.leases).
 const LeaseFileName = "dnsmasq.leases"
 
-// Bootfile names served via RFC 4578 Option 93 tagging (must stay in sync
-// with internal/pxe/health.go and docs/MIXED_ARCH_PXE.md §3).
+// Bootfile names served via RFC 4578 Option 93 tagging + Option 175 iPXE
+// loop-breaking (must stay in sync with internal/pxe/health.go,
+// internal/pxe/autoexec.go, and docs/MIXED_ARCH_PXE.md §3).
 const (
-	BootfileBIOS    = "undionly.kpxe"
-	BootfileUEFIX86 = "ipxe-x86_64.efi" // Option 93 client-arch 7 or 9
-	BootfileUEFIARM = "ipxe-arm64.efi"  // Option 93 client-arch 11
+	BootfileAutoexec = "autoexec.ipxe" // Option 175 (already in iPXE; breaks BIOS chainload loop)
+	BootfileBIOS     = "undionly.kpxe"
+	BootfileUEFIX86  = "ipxe-x86_64.efi" // Option 93 client-arch 7 or 9
+	BootfileUEFIARM  = "ipxe-arm64.efi"  // Option 93 client-arch 11
 )
 
 // validate checks the config fields that can be validated without touching

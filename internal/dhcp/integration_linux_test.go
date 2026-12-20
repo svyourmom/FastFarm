@@ -101,10 +101,11 @@ func TestNetns_HeadNodeLifecycle_UnconfiguredNIC(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var logs bytes.Buffer
+	var logs syncBuffer
 	svc := New(Config{
 		Interface: "cl0",
 		CIDR:      "10.77.0.1/24",
+		LeaseTime: DefaultLeaseTime,
 		NAT:       true,
 		DataDir:   t.TempDir(),
 	}, Deps{Logs: &logs})
@@ -179,7 +180,7 @@ func TestNetns_RogueDHCPConflictAborts(t *testing.T) {
 		"--pid-file=",
 		"--log-facility=-",
 	)
-	var rogueLogs bytes.Buffer
+	var rogueLogs syncBuffer
 	rogueCmd.Stdout = &rogueLogs
 	rogueCmd.Stderr = &rogueLogs
 	if err := rogueCmd.Start(); err != nil {
@@ -197,10 +198,11 @@ func TestNetns_RogueDHCPConflictAborts(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	var logs bytes.Buffer
+	var logs syncBuffer
 	svc := New(Config{
 		Interface: "cl0",
 		CIDR:      "10.77.0.1/24",
+		LeaseTime: DefaultLeaseTime,
 		NAT:       true,
 		DataDir:   t.TempDir(),
 	}, Deps{Logs: &logs})
@@ -232,10 +234,11 @@ func TestNetns_AirgappedMode_NoDefaultRoute(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
-	var logs bytes.Buffer
+	var logs syncBuffer
 	svc := New(Config{
 		Interface: "cl0",
 		CIDR:      "10.77.0.1/24",
+		LeaseTime: DefaultLeaseTime,
 		NAT:       false,
 		DataDir:   t.TempDir(),
 	}, Deps{Logs: &logs})
@@ -267,6 +270,7 @@ func TestNetns_DefaultRouteRefusal(t *testing.T) {
 	svc := New(Config{
 		Interface: "wan0",
 		CIDR:      "10.77.0.1/24",
+		LeaseTime: DefaultLeaseTime,
 		NAT:       false,
 		DataDir:   t.TempDir(),
 	}, Deps{})
@@ -292,10 +296,11 @@ func TestNetns_DnsmasqOption93Bootfiles(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	var logs bytes.Buffer
+	var logs syncBuffer
 	svc := New(Config{
 		Interface:         "cl0",
 		CIDR:              "10.77.0.1/24",
+		LeaseTime:         DefaultLeaseTime,
 		NAT:               false,
 		SkipConflictCheck: true,
 		DataDir:           t.TempDir(),
@@ -312,31 +317,35 @@ func TestNetns_DnsmasqOption93Bootfiles(t *testing.T) {
 	cases := []struct {
 		name     string
 		archCode uint16
+		withIPXE bool
 		wantFile string
 	}{
-		{name: "x86_64_EFI_BC_7", archCode: 7, wantFile: "ipxe-x86_64.efi"},
-		{name: "x86_64_EFI_9", archCode: 9, wantFile: "ipxe-x86_64.efi"},
-		{name: "arm64_EFI_11", archCode: 11, wantFile: "ipxe-arm64.efi"},
-		{name: "legacy_BIOS_0", archCode: 0, wantFile: "undionly.kpxe"},
+		{name: "x86_64_EFI_BC_7", archCode: 7, withIPXE: false, wantFile: "ipxe-x86_64.efi"},
+		{name: "x86_64_EFI_9", archCode: 9, withIPXE: false, wantFile: "ipxe-x86_64.efi"},
+		{name: "arm64_EFI_11", archCode: 11, withIPXE: false, wantFile: "ipxe-arm64.efi"},
+		{name: "legacy_BIOS_0", archCode: 0, withIPXE: false, wantFile: "undionly.kpxe"},
+		{name: "legacy_BIOS_in_iPXE_opt175", archCode: 0, withIPXE: true, wantFile: "autoexec.ipxe"},
+		{name: "x86_64_EFI_in_iPXE_opt175", archCode: 7, withIPXE: true, wantFile: "autoexec.ipxe"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			bootfile, siaddr := probeOption93Offer(t, "cl1", tc.archCode)
+			bootfile, siaddr := probeOption93Offer(t, "cl1", tc.archCode, tc.withIPXE)
 			if bootfile != tc.wantFile {
-				t.Fatalf("arch %d: got bootfile %q, want %q (dnsmasq logs:\n%s)", tc.archCode, bootfile, tc.wantFile, logs.String())
+				t.Fatalf("arch=%d ipxe=%t: got bootfile %q, want %q (dnsmasq logs:\n%s)",
+					tc.archCode, tc.withIPXE, bootfile, tc.wantFile, logs.String())
 			}
 			if siaddr != "10.77.0.1" {
-				t.Fatalf("arch %d: got siaddr %q, want 10.77.0.1", tc.archCode, siaddr)
+				t.Fatalf("arch=%d ipxe=%t: got siaddr %q, want 10.77.0.1", tc.archCode, tc.withIPXE, siaddr)
 			}
 		})
 	}
 }
 
 // probeOption93Offer sends one DHCPDISCOVER carrying RFC 4578 Option 93
-// (Client System Architecture Type) out iface and parses the bootfile and
-// siaddr from dnsmasq's DHCPOFFER.
-func probeOption93Offer(t *testing.T, iface string, archCode uint16) (bootfile, siaddr string) {
+// (Client System Architecture Type) and optionally Option 175 (iPXE) out iface
+// and parses the bootfile and siaddr from dnsmasq's DHCPOFFER.
+func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bool) (bootfile, siaddr string) {
 	t.Helper()
 
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 68})
@@ -370,6 +379,7 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16) (bootfile, 
 	// Options starting at 240:
 	//   53 (Message Type) = 1 (DISCOVER)
 	//   93 (Client System Arch, RFC 4578) = big-endian uint16(archCode)
+	//   175 (iPXE encapsulated options, when withIPXE) = suboption 19 (HTTP=1)
 	//   55 (Parameter Request List) = 66, 67
 	//   255 (END)
 	o := 240
@@ -378,19 +388,24 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16) (bootfile, 
 	pkt[o], pkt[o+1] = 93, 2
 	binary.BigEndian.PutUint16(pkt[o+2:o+4], archCode)
 	o += 4
+	if withIPXE {
+		// Option 175 len 3: sub-option 19 (http), len 1, value 1.
+		pkt[o], pkt[o+1], pkt[o+2], pkt[o+3], pkt[o+4] = 175, 3, 19, 1, 1
+		o += 5
+	}
 	pkt[o], pkt[o+1], pkt[o+2], pkt[o+3] = 55, 2, 66, 67
 	o += 4
 	pkt[o] = 255
 
 	if _, err := conn.WriteTo(pkt, &net.UDPAddr{IP: net.IPv4bcast, Port: 67}); err != nil {
-		t.Fatalf("send DHCPDISCOVER (arch=%d): %v", archCode, err)
+		t.Fatalf("send DHCPDISCOVER (arch=%d ipxe=%t): %v", archCode, withIPXE, err)
 	}
 
 	buf := make([]byte, 1500)
 	for {
 		n, _, err := conn.ReadFrom(buf)
 		if err != nil {
-			t.Fatalf("waiting for DHCPOFFER (arch=%d): %v", archCode, err)
+			t.Fatalf("waiting for DHCPOFFER (arch=%d ipxe=%t): %v", archCode, withIPXE, err)
 		}
 		if n < 240 || buf[0] != 2 || !bytes.Equal(buf[4:8], xid[:]) {
 			continue
