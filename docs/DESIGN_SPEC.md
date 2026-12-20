@@ -380,7 +380,6 @@ services:
 - `/data/images/<image_id>/` — Built `vmlinuz`, `initrd.img`, and `rootfs.squashfs` (plus `.source-sha256` on `default`)
 - `/data/sources/<image_id>/` — Staged inline Web UI `Containerfile`s (persisted outside `/data/images/<id>/` so rebuilds survive atomic swaps)
 - `/data/gitsync/` — Cloned Git image-definition repositories
-- `/data/keys/` — *(v2)* Encrypted key vault storage
 
 ---
 
@@ -414,6 +413,14 @@ services:
 
 - **Non-Destructive by Default**: FastFarm does not modify node BIOS/UEFI hardware clocks or timezone settings unless explicitly opted in on the **Time** page.
 - **Stateless OS Time Sync & Opt-In Hardware RTC Sync**: Operators can configure an upstream NTP source (or local relay) applied ephemerally in RAM, or explicitly opt in to syncing UTC time back to node BIOS/UEFI RTCs ahead of Kubernetes clustering.
+
+### 9.6 Companion Plugin System (Stateless External Executors)
+
+> **Status**: 📝 **Planned** — normative architecture & wire contract at [PLUGINS.md](./PLUGINS.md); not yet implemented.
+
+- Decoupled companion containers (e.g., Redfish/IPMI power control, switch automation, BlueField DPU configuration) register via push-based heartbeats (`POST /api/v1/plugins/register`, `30s` heartbeat / `90s` TTL) with **zero standalone impact** when no plugins are running.
+- FastFarm stays authoritative (optional `bmc_ip`, `bmc_user`, and write-only `bmc_password` live on `nodes`), so plugins run completely statelessly anywhere they can reach the target OOB/IPMI network without holding secret files.
+- Structured capability descriptors (`id`, `label`, `scope`, `confirm`, `danger`, `requires_tags`) let the Web UI render actions and offline states dynamically with zero plugin-specific code in FastFarm.
 
 ---
 
