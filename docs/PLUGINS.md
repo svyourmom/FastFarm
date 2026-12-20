@@ -72,7 +72,7 @@ The Web UI (or API caller) invokes an action with a lightweight body:
 - **Preflight errors (before contacting plugin):**
   - `404 Not Found` — unknown plugin, capability, or `node_id`.
   - `409 Conflict` — plugin is currently `offline`.
-  - `400 Bad Request` — plugin declared `needs_bmc_creds: true` on a node-scoped action, but the target node has no `bmc_ip` configured.
+  - `400 Bad Request` — plugin declared `needs_bmc_creds: true` on a node-scoped action but the target node has no `bmc_ip` configured, **or** a declared capability parameter in `params` is missing (`required: true`) or fails type/options validation.
 - **Proxy timeout:** `30s` (accommodates slow iDRAC/iLO/Redfish calls). Plugin HTTP status (`200` / `4xx` / `5xx`) and JSON response body are relayed back to the caller; network/timeout errors return `502 Bad Gateway` / `504 Gateway Timeout` with `{"error": "..."}`.
 
 ---
@@ -107,6 +107,30 @@ On startup, and every **30 seconds** thereafter, the plugin sends `POST {FASTFAR
       "confirm": false,
       "danger": false,
       "requires_tags": []
+    },
+    {
+      "id": "image.mount",
+      "label": "Mount Remote Image",
+      "scope": "node",
+      "confirm": true,
+      "danger": false,
+      "requires_tags": [],
+      "params": [
+        {
+          "name": "url",
+          "label": "Image URL",
+          "type": "url",
+          "required": true,
+          "placeholder": "http://192.168.1.50:8080/isos/ubuntu.iso"
+        },
+        {
+          "name": "name",
+          "label": "Media Name",
+          "type": "string",
+          "required": false,
+          "placeholder": "ubuntu.iso"
+        }
+      ]
     }
   ],
   "hooks": [
@@ -137,6 +161,24 @@ On startup, and every **30 seconds** thereafter, the plugin sends `POST {FASTFAR
 | `confirm` | `bool` | No | Default `false`. When `true`, the UI prompts via `ConfirmDialog` before executing. |
 | `danger` | `bool` | No | Default `false`. When `true`, styles the action button as destructive (amber/red). |
 | `requires_tags` | `string[]` | No | Optional `#tag` filter (e.g. `["#bluefield"]`). Capability is only shown on nodes carrying every listed tag. |
+| `params` | `CapabilityParam[]` | No | Optional user-supplied inputs rendered in a modal when triggered from the Web UI and forwarded inside `NodeContext.extra` (`extra[param.name]`). Omit or pass `[]` for zero-input actions. |
+
+#### Capability Parameter Fields (`CapabilityParam`)
+
+| Field | Type | Required | Validation / Description |
+| :--- | :--- | :--- | :--- |
+| `name` | `string` | Yes | Key placed in `extra` (`^[a-z0-9][a-z0-9_-]*$`, unique within the capability). |
+| `label` | `string` | Yes | Human-readable form label rendered in the Web UI modal. |
+| `type` | `string` | Yes | One of `"string"`, `"url"` (`http://` or `https://`), `"number"`, `"boolean"`, or `"select"`. |
+| `required` | `bool` | No | Default `false`. When `true`, UI disables submit until non-empty and FastFarm's action proxy rejects missing/empty values with `400 Bad Request`. |
+| `default` | `any` | No | Initial value pre-filled by the Web UI (type must match `type`). |
+| `placeholder` | `string` | No | Optional input hint shown in text/url/number fields. |
+| `options` | `string[]` | Conditional | Required (non-empty) when `type` is `"select"`; FastFarm validates submitted values belong to this list. |
+
+**UI & proxy behavior for `params`:**
+- When `params` is empty or omitted, clicking the capability runs immediately (or prompts via `ConfirmDialog` if `confirm: true`) with `extra: {}`.
+- When `params` is non-empty, clicking the capability opens a single modal containing those fields (serving as the confirmation step, with destructive styling if `danger: true`) and submits `POST /api/v1/plugins/{name}/actions/{capability}` with `extra` populated by `{ [param.name]: value }` (blank optional fields are omitted).
+- Plugins may still accept additional keys in `extra` from direct API callers; FastFarm validates only the parameters declared in `params` and passes any remaining `extra` keys through unchanged.
 
 ### 5.2 `NodeContext` Payload
 
@@ -166,6 +208,7 @@ Every node-scoped action and node lifecycle hook sent by FastFarm uses this stan
 
 - `bmc` is **omitted** unless the target plugin registered with `"needs_bmc_creds": true` and `bmc_ip` is set on the node.
 - `cluster_id`, `cluster_role`, `pinned_image`, `last_booted_image`, `hostname`, and `ip` are omitted when unset.
+- **Forward compatibility:** Plugins **should ignore unknown JSON fields** when decoding `NodeContext` (avoid strict `DisallowUnknownFields`) so additive fields in future FastFarm releases never break existing plugins.
 
 ### 5.3 Action Endpoints (Required per Capability)
 
