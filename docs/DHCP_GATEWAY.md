@@ -24,7 +24,7 @@ Because FastFarm runs with `network_mode: host` and `privileged: true`, it enfor
 1. **Off by default**: `FF_DHCP_ENABLED` defaults to `false`. Leaving it unset or `false` guarantees zero DHCP, DNS, or firewall changes.
 2. **Explicit interface required (no auto-detection)**: When `FF_DHCP_ENABLED=true`, you **must** specify `FF_DHCP_INTERFACE` (e.g. `enp2s0`). FastFarm will **never** auto-detect or guess a DHCP interface; an empty value fails startup immediately.
 3. **Default-route interface refusal**: FastFarm checks the host's routing table. If `FF_DHCP_INTERFACE` is the same interface carrying the host's default route (`0.0.0.0/0`), FastFarm **refuses to start** — protecting your home/office/corporate LAN from accidental rogue DHCP. *(Only overrideable via `FF_DHCP_ALLOW_DEFAULT_ROUTE=true` for truly isolated single-NIC lab switches with no upstream router.)*
-4. **Pre-flight rogue DHCP conflict probe**: Before binding `dnsmasq`, FastFarm transmits a 2-second `DHCPDISCOVER` probe strictly out `FF_DHCP_INTERFACE` (`SO_BINDTODEVICE`). If **any** existing DHCP server responds with a `DHCPOFFER` on that wire, FastFarm **aborts startup** and logs the conflicting server's IP and MAC address. *(Bypassable only with `FF_DHCP_SKIP_CONFLICT_CHECK=true` — strongly discouraged.)*
+4. **Pre-flight rogue DHCP conflict probe**: Before binding `dnsmasq`, FastFarm transmits a 5-second `DHCPDISCOVER` probe strictly out `FF_DHCP_INTERFACE` over an `AF_PACKET` socket (works even before an IPv4 address is assigned, and clears routers that run a 3-second ping-conflict check before offering). If **any** existing DHCP server responds with a `DHCPOFFER` on that wire, FastFarm **aborts startup** and logs the conflicting server's IP and MAC address. *(Bypassable only with `FF_DHCP_SKIP_CONFLICT_CHECK=true` — strongly discouraged.)*
 5. **Subnet overlap & strict interface binding**:
    - FastFarm refuses to start if the cluster subnet (`FF_DHCP_CIDR` or host IP on `FF_DHCP_INTERFACE`) overlaps with the upstream interface's subnet.
    - `dnsmasq` runs with `--interface=<FF_DHCP_INTERFACE> --bind-interfaces --except-interface=lo`, ensuring DHCP (`UDP/67`) and DNS (`UDP+TCP/53`) sockets never bind to your management/upstream NIC or conflict with host `systemd-resolved` (`127.0.0.53:53`).
@@ -148,7 +148,7 @@ To boot nodes on an isolated lab network with **zero** routing to the upstream L
 | `FF_DHCP_UPSTREAM` | *(auto: default-route NIC)* | Upstream interface used for NAT masquerade (e.g. `enp1s0`). Must differ from `FF_DHCP_INTERFACE`. |
 | `FF_DHCP_DNS` | *(host `/etc/resolv.conf`)* | Comma-separated upstream DNS resolvers for `dnsmasq` forwarding (e.g. `1.1.1.1,8.8.8.8`). |
 | `FF_DHCP_ALLOW_DEFAULT_ROUTE` | `false` | **Danger override:** allows running DHCP on the default-route interface (for single-NIC truly airgapped switches with no router). |
-| `FF_DHCP_SKIP_CONFLICT_CHECK` | `false` | **Danger override:** skips the 2-second pre-flight `DHCPDISCOVER` rogue-DHCP check. |
+| `FF_DHCP_SKIP_CONFLICT_CHECK` | `false` | **Danger override:** skips the 5-second pre-flight `DHCPDISCOVER` rogue-DHCP check. |
 
 ### Startup Banner (Head-Node Mode)
 

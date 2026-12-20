@@ -424,7 +424,7 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bo
 		t.Fatalf("send DHCPDISCOVER (arch=%d ipxe=%t): %v", archCode, withIPXE, err)
 	}
 
-	deadline := time.Now().Add(4 * time.Second)
+	deadline := time.Now().Add(6 * time.Second)
 	buf := make([]byte, 2048)
 	for time.Now().Before(deadline) {
 		n, from, err := syscall.Recvfrom(fd, buf, 0)
@@ -466,7 +466,7 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bo
 					break
 				}
 				if code == 67 && l > 0 {
-					bootfile = string(udpPayload[i+2 : i+2+l])
+					bootfile = strings.TrimRight(string(udpPayload[i+2:i+2+l]), "\x00")
 				}
 				i += 2 + l
 			}

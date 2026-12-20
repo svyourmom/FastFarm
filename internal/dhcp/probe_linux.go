@@ -24,9 +24,11 @@ import (
 	"time"
 )
 
-// probeTimeout is the guardrail-4 window: "FastFarm transmits a 2-second
-// DHCPDISCOVER probe" (docs/DHCP_GATEWAY.md §1.4).
-const probeTimeout = 2 * time.Second
+// probeTimeout is the guardrail-4 window (docs/DHCP_GATEWAY.md §1.4).
+// 5 seconds clears dnsmasq's default 3-second ICMP ping-before-offer check
+// (PING_WAIT=3) and UniFi/ISC DHCP "Ping Conflict Detection" with headroom,
+// while still exiting immediately the millisecond a DHCPOFFER arrives.
+const probeTimeout = 5 * time.Second
 
 // socketProbe is the production ConflictProber.
 type socketProbe struct{}

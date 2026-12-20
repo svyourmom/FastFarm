@@ -22,13 +22,14 @@ type ConflictServer struct {
 	MAC string // client hardware address echo, when present in the offer
 }
 
-// ConflictProber is the injectable surface for the 2-second pre-flight
+// ConflictProber is the injectable surface for the 5-second pre-flight
 // rogue-DHCP check (guardrail 4). The production implementation (probe_linux.go)
-// opens a raw UDP socket bound to :68 with SO_BINDTODEVICE; tests substitute
-// fakes. Non-Linux builds fail closed (probe_stub.go).
+// opens an AF_PACKET SOCK_DGRAM socket bound strictly to iface so it works
+// even on an unconfigured NIC; tests substitute fakes. Non-Linux builds fail
+// closed (probe_stub.go).
 type ConflictProber interface {
 	// ProbeConflict sends one DHCPDISCOVER strictly out iface and waits up
-	// to 2 seconds for a DHCPOFFER. It returns (nil, nil) when the wire is
+	// to 5 seconds for a DHCPOFFER. It returns (nil, nil) when the wire is
 	// quiet, the answering server when one responded, and an error when the
 	// probe itself could not run (missing privileges, socket failure).
 	ProbeConflict(ctx context.Context, iface string) (*ConflictServer, error)
@@ -133,7 +134,7 @@ type Resolved struct {
 //  5. subnet overlap refusal (cluster subnet vs every upstream IPv4)
 //  6. range validation (defaults .50–.250 for /24; bounds inside subnet,
 //     ordered, ≠ gateway)
-//  7. conflict probe (2 s DHCPDISCOVER, unless FF_DHCP_SKIP_CONFLICT_CHECK)
+//  7. conflict probe (5 s DHCPDISCOVER, unless FF_DHCP_SKIP_CONFLICT_CHECK)
 //
 // The exact error strings for 1, 2, 5 and 7 are user-facing (they appear in
 // docs/DHCP_GATEWAY.md §7 troubleshooting) and must not change.
