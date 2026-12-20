@@ -182,7 +182,7 @@ func validateParamValue(t core.PluginParamType, value any, options []string) err
 			return fmt.Errorf("must be a URL string")
 		}
 		u, err := url.Parse(s)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 			return fmt.Errorf("must be an http or https URL with a host")
 		}
 	case core.PluginParamNumber:

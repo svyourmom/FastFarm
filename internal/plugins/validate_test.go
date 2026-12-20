@@ -126,6 +126,7 @@ func TestValidateActionParams(t *testing.T) {
 		{"wrong string type", map[string]any{"text": 1}, true},
 		{"invalid URL", map[string]any{"text": "hello", "url": "ftp://example.test/image"}, true},
 		{"URL without host", map[string]any{"text": "hello", "url": "https:///image"}, true},
+		{"URL with port but no hostname", map[string]any{"text": "hello", "url": "https://:443/image"}, true},
 		{"wrong number type", map[string]any{"text": "hello", "count": "2"}, true},
 		{"NaN number", map[string]any{"text": "hello", "count": math.NaN()}, true},
 		{"wrong boolean type", map[string]any{"text": "hello", "enabled": "false"}, true},
