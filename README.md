@@ -1,22 +1,39 @@
 # FastFarm
 
 [![CI](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml/badge.svg)](https://github.com/svyourmom/FastFarm/actions/workflows/ci.yml)
+[![Container Image](https://img.shields.io/badge/ghcr.io-svyourmom%2Ffastfarm-blue?logo=docker)](https://github.com/svyourmom/FastFarm/pkgs/container/fastfarm)
+[![Example Images](https://img.shields.io/badge/images-svyourmom%2Ffastfarm--images-brightgreen?logo=github)](https://github.com/svyourmom/fastfarm-images)
 
-> **🚀 Alpha / Early Testing — End-to-End Netboot & Custom Git Images Verified (`x86_64` UEFI)**
-> All MVP waves (0–3 + real-boot hardening, live Logs page, and end-to-end custom images) are merged on `main`, and CI publishes multi-arch container images to `ghcr.io/svyourmom/fastfarm:latest`. Verified live on `x86_64` UEFI infrastructure: PXE → Discovery OS → built-in `default` image → SSH key injection (`Online` + `ssh root@<ip>`), inline Web UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, full **Ubuntu 24.04 LTS + `systemd`**, and direct-framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).
+**FastFarm** is a standalone, single-container bare-metal cluster manager and PXE boot server built for homelabs, small offices, and compact research environments (from 1 node to a few racks).
+
+Deploy one container via Docker Compose (`network_mode: host`), PXE-boot your machines, and go from bare metal to SSH-ready compute or a GPU-accelerated Kubernetes cluster in minutes—with zero-friction defaults and no login required.
+
+> **🚀 Status — Alpha / Active Hardware Testing (`x86_64` + `arm64`)**
+> Multi-arch container images publish to `ghcr.io/svyourmom/fastfarm:latest`. Verified live on `x86_64` UEFI hardware: PXE → Discovery OS → built-in `default` image → SSH key injection (`Online` + `ssh root@<ip>`), inline Web UI `Containerfile` builds, and Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).
 >
-> **Current scope & caveats**: PXE booting supports **mixed architectures** (`x86_64` + `arm64` target nodes from either host architecture, via CI-prebuilt dual-arch Discovery/default bundles) — merged on `main` with CI green. Legacy BIOS (`undionly.kpxe`) and `arm64` UEFI bare-metal netboot are implemented and unit/E2E-tested, pending live-hardware verification. Follow [docs/WORK_PLAN.md](docs/WORK_PLAN.md) for current milestone status and the post-MVP queue.
+> Mixed-arch PXE (`x86_64` + `arm64`), Time Management (`/time`), Kubernetes clustering with NVIDIA CUDA & AMD ROCm GPU operators, and opt-in 2-NIC Head-Node DHCP/NAT Mode are all merged on `main` with CI green; remaining live-hardware smoke gates are tracked in [docs/WORK_PLAN.md](docs/WORK_PLAN.md).
 
-**FastFarm** is a standalone, containerized HPC cluster manager and PXE boot server distributed as a single container image via Docker Compose (`network_mode: host`).
+---
 
-Built for homelabs, small offices, and compact research environments (from 1 node to a few racks), FastFarm turns bare-metal hardware into a functional compute cluster as rapidly and effortlessly as possible—with zero-friction defaults and no login required out of the box.
+## Key Capabilities
+
+- **Zero-Friction PXE & Hardware Discovery** — Embedded TFTP (`UDP/69`, RFC 2347 OACK) + dynamic HTTP iPXE server boots unknown machines into a lightweight in-RAM Discovery OS that scans CPU, RAM, GPUs, NICs, and disks, then auto-tags nodes (`#nvidia`, `#amd`, `#infiniband`, `#nvme`, `#x86_64`, `#arm64`, `#mem-64g+`).
+- **Mixed-Arch PXE (`x86_64` + `arm64`)** — Serve both architectures from a single FastFarm host via CI-prebuilt dual-arch Discovery & `default` bundles and arch-aware iPXE chainloading.
+- **Custom OCI & Git-Synced OS Images** — Build bootable SquashFS netboot images directly from OCI references, inline Web UI `Containerfile`s, or declarative Git repositories (`image.yaml` + `Containerfile`). Ready-to-sync examples live in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images).
+- **Turnkey Kubernetes + GPU Operators (`/clustering`)** — Bootstrap single-node or multi-node k3s clusters with automatic join tokens, kubeconfig download, per-node image overrides, and one-click **NVIDIA CUDA** & **AMD ROCm** GPU Operator add-ons.
+- **Opt-In 2-NIC Head-Node Mode (`FF_DHCP_ENABLED=true`)** — Keep your existing router DHCP by default, or attach a dedicated isolated cluster switch and let FastFarm run managed `dnsmasq` DHCPv4/Option-93/DNS + scoped IPv4 NAT with five fail-closed rogue-DHCP guardrails.
+- **Time Management & Live Logs (`/time`, `/logs`)** — Monitor per-node clock skew with non-destructive stateless NTP (plus opt-in BIOS/UEFI RTC sync) and tail live TFTP, HTTP, and `buildah` logs directly in the Web UI.
+
+---
 
 ## How It Works
 
-1. Point your router's DHCP PXE options (`66` / `67`) at your FastFarm host IP.
-2. Boot any unknown bare-metal node over PXE—FastFarm serves a lightweight **Discovery OS** that scans CPU, RAM, PCI/GPUs, NICs, and disks.
-3. FastFarm registers the node, derives hardware `#tags` (e.g., `#nvidia`, `#amd`, `#infiniband`, `#nvme`), and selects the best matching boot image.
-4. The node reboots into the **default starter image** (or a matching custom `#tag` OCI image) and reports back as **Online** with its live IP and SSH access in the Web UI.
+1. Point your router's DHCP PXE options (`66` / `67` / `93`) at your FastFarm host IP — or enable opt-in **Head-Node Mode** on a dedicated second NIC.
+2. Boot any unknown bare-metal node over PXE — FastFarm serves **Discovery OS** in RAM to scan its hardware.
+3. FastFarm registers the node, derives hardware `#tags`, and scores eligible images (or honors a manual node pin).
+4. The node reboots into its assigned image (starting with the built-in `default` image) and reports back **Online** with its live IP and copyable `ssh root@<ip>` command.
+
+---
 
 ## Quickstart
 
@@ -25,41 +42,62 @@ docker compose up -d
 docker compose logs -f fastfarm
 ```
 
-Open `http://<host-ip>:8080` in your browser, check the **PXE** page for health and your router's Option `66`/`67` values, watch the **Logs** page on first launch while the built-in `default` image builds (~1–2 min), and PXE-boot your first node.
+1. Open `http://<host-ip>:8080` in your browser.
+2. Check the **PXE** page for health and your copy-ready router Option `66`/`67`/`93` settings (or `dnsmasq` / ISC DHCP snippets).
+3. Paste an SSH public key in the top bar (or set `FF_SSH_PUBKEY` in `docker-compose.yml`).
+4. PXE-boot your first node and watch it come online on the **Nodes** dashboard and **Logs** page.
 
 *(Note: `docker-compose.yml` sets `privileged: true` so the bundled `buildah` image builder can assemble rootfs images inside the container.)*
 
-See [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) for the step-by-step first-boot workflow, [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md) for authoring and booting custom images, and [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) for the architecture, API, data model, and roadmap. Ready-to-sync example images (`alpine-compute`, `ubuntu-24.04` LTS + `systemd`, and `doom`) are available in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images).
+---
 
-## Documentation-Driven Development
+## Documentation
 
-`docs/GETTING_STARTED.md` (first-boot workflow) and `docs/CUSTOM_IMAGES.md` (custom image rules) are the normative contracts for FastFarm. Code, defaults, API responses, Web UI states, and community image recipes are built to conform to them.
+| Guide | What It Covers |
+| :--- | :--- |
+| [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) | Step-by-step first-boot workflow & full Docker Compose `FF_*` config table |
+| [docs/CUSTOM_IMAGES.md](docs/CUSTOM_IMAGES.md) | Authoring, building, and Git-syncing custom OCI/`Containerfile` netboot images |
+| [docs/MIXED_ARCH_PXE.md](docs/MIXED_ARCH_PXE.md) | Serving `x86_64` and `arm64` nodes from a single host + Option 93 DHCP snippets |
+| [docs/DHCP_GATEWAY.md](docs/DHCP_GATEWAY.md) | Opt-in 2-NIC Head-Node Mode (built-in DHCP, DNS, NAT & safety guardrails) |
+| [docs/KUBERNETES.md](docs/KUBERNETES.md) | Bootstrapping k3s clusters with NVIDIA CUDA & AMD ROCm GPU Operators |
+| [docs/DESIGN_SPEC.md](docs/DESIGN_SPEC.md) | System architecture, API, SQLite schema, and roadmap |
+| [docs/WORK_PLAN.md](docs/WORK_PLAN.md) | Milestone status, live-hardware smoke gates, and execution queue |
+
+Ready-to-sync example images (`alpine-compute`, `ubuntu-24.04` LTS + `systemd`, `doom`, `k8s-x86_64`, `k8s-nvidia`, `k8s-rocm`) are published in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images).
+
+---
 
 ## Architecture
 
-FastFarm follows a **Modular Monolith (Ports & Adapters)** architecture with an internal event bus:
+FastFarm is a **Modular Monolith (Ports & Adapters)** in Go with an in-process event bus and an embedded React/TypeScript Web UI:
 
-- `cmd/fastfarm/` — Entrypoint, configuration, and dependency wiring
+- `cmd/fastfarm/` — Entrypoint, configuration, startup seeding/migrations, and dependency wiring
 - `internal/core/` — Node lifecycle state machine, hardware tagger, deterministic tag-scoring engine
+- `internal/pxe/` — Embedded TFTP (`UDP/69`, RFC 2347 OACK), arch-aware `autoexec.ipxe` + iPXE renderer, PXE health diagnostics
+- `internal/dhcp/` — Opt-in Head-Node Mode: rogue-DHCP probe, fail-closed guardrails, managed `dnsmasq`, and scoped IPv4 NAT
+- `internal/builder/` — `ImageBuilder` interface + OCI/`Containerfile`-to-SquashFS pipeline + prebuilt bundle seeding
+- `internal/gitsync/` — Git repository sync for declarative `image.yaml` + `Containerfile` definitions
+- `internal/k8saddons/` — Kubernetes GPU operator catalog and k3s `HelmChart` CRD rendering
+- `internal/ntp/` — Cluster time source of truth, clock skew tracking, and RTC sync settings
 - `internal/events/` — In-process pub/sub bus feeding the Live PXE Activity Feed (SSE)
 - `internal/logring/` — Bounded in-memory server log ring backing `GET /api/v1/logs` and the Logs view
-- `internal/pxe/` — Embedded TFTP (`UDP/69`, RFC 2347 OACK), `autoexec.ipxe` + dynamic iPXE renderer, PXE health diagnostics
-- `internal/builder/` — `ImageBuilder` interface + OCI/Containerfile-to-SquashFS pipeline + built-in `default` starter image prep
-- `internal/gitsync/` — Git repository sync for declarative `image.yaml` + `Containerfile` definitions
 - `internal/store/` — SQLite (WAL) persistence and migrations
-- `internal/api/` — Management REST API, node boot/checkin/ready endpoints, and embedded Web UI server
-- `discovery/` — Reproducible Discovery OS `initramfs` build
-- `packaging/` — Container entrypoint, built-in `default` starter image `Containerfile`, and Discovery recipe drift check
-- `web/` — Embedded single-page Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering, Logs)
+- `internal/api/` — Management REST API, node boot/checkin/ready/cluster endpoints, and embedded Web UI server
+- `discovery/` — Reproducible Discovery OS `initramfs` and k3s join/reconcile agent
+- `packaging/` — Container entrypoint, built-in `default` starter image `Containerfile`, and CI bundle scripts
+- `web/` — Embedded single-page Web UI (Nodes, Images, Inventory, PXE, Clustering, Logs, Time)
 
-## Roadmap Highlights (Next Up & v2+)
+---
 
-- **Kubernetes (K8s) Clustering**: Slice A (k3s MVP — control-plane/worker roles, server-computed status, join tokens, kubeconfig download, and the working Clustering page) is merged on `main`; next up are the live-hardware verification gate and turnkey **NVIDIA GPU Operator** / **AMD ROCm GPU Operator** options.
-- **Dual-Network & Router Helpers**: Separate management and provisioning networks, optional built-in DHCP/ProxyDHCP, and guided/automated router DHCP Option `66`/`67` setup.
-- **Image Import & Export**: QCOW2/raw disk image ingest and portable `.tar.zst` bundles.
-- **Node `warning` Diagnostics Mode**: Flag any node in Node Inventory to force a dedicated diagnostics OS on next boot.
-- **Cross-Image Key Broker & Multi-User Auth**: Stateless secret/key delivery across images and optional RBAC/OIDC.
-- **Time Management & Clock Sync**: Dedicated **Time** page surfacing the cluster's time source of truth and per-node clock skew, leaving node clocks/configs untouched by default with an opt-in menu control to sync BIOS/UEFI RTCs ahead of Kubernetes clustering.
+## Roadmap (Next Up & v2+)
+
+- **Live Hardware Verification Gates**: Close out remaining real-hardware checks for Legacy BIOS (`undionly.kpxe`), `arm64` UEFI, Time Management, K8s GPU operators, and 2-NIC Head-Node Mode.
+- **Kubernetes Lifecycle & Scale (Slices C & D)**: Cordon/drain, cluster upgrades via re-provision, HA multi-control-plane, `arm64` k3s image, InfiniBand/RDMA network operator, and a generic Helm add-on catalog.
+- **Image Import/Export & Auto-Netboot Injection**: QCOW2/raw disk ingest, portable `.tar.zst` bundles, automatic initramfs/agent injection for standard distro `Containerfile`s, and filtered log export/shipping.
+- **Custom Discovery Probes**: Drop-in `/data/probes/` scripts executed during Discovery OS boot for custom hardware/environment tags.
+- **Router Setup Helpers**: Interactive vendor setup guides and optional API integrations (UniFi, pfSense/OPNsense, MikroTik) for DHCP Options `66`/`67`/`93`.
+
+---
 
 ## Contributing
 

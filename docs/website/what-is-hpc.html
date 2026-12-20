@@ -94,11 +94,11 @@
 
 <h2>What FastFarm does <em>not</em> do (yet)</h2>
 <ul>
-  <li><strong>Single network only.</strong> FastFarm assumes the machines and the host are on the same local network segment (VLAN/subnet). Split management/provisioning networks are on the roadmap.</li>
+  <li><strong>2-NIC Head-Node Mode is opt-in.</strong> By default FastFarm assumes your nodes and host share one LAN with your existing router handling DHCP. For a dedicated isolated cluster switch, enable opt-in <strong>Head-Node Mode</strong> (<code>FF_DHCP_ENABLED=true</code>) — see <a href="pxe-setup.html">Router &amp; PXE Setup</a>.</li>
   <li><strong>64-bit architectures only.</strong> x86_64 and arm64 are served; truly 32-bit machines get a clear diagnostic instead of a confusing hang.</li>
-  <li><strong>No authentication by default.</strong> The web UI is open on your LAN. That's a deliberate choice for isolated lab networks — don't expose it to the internet. Login and roles are on the roadmap.</li>
+  <li><strong>No authentication.</strong> The web UI is open on your LAN by design for homelab and isolated cluster networks — don't expose it to the internet.</li>
   <li><strong>Custom images must follow a small contract.</strong> Your OS image needs a network-boot-capable ramdisk and a tiny "I'm up" callback so FastFarm can see it. Details in <a href="custom-images.html">Custom Images</a>.</li>
-  <li><strong>Kubernetes support is early.</strong> Currently: one control plane + any number of workers, x86_64 only, using k3s. See the <a href="kubernetes.html">Kubernetes guide</a> for exact scope.</li>
+  <li><strong>Kubernetes support is single control-plane.</strong> Currently: one control plane + any number of workers, x86_64, using k3s (with optional NVIDIA CUDA and AMD ROCm GPU operators). See the <a href="kubernetes.html">Kubernetes guide</a> for exact scope.</li>
 </ul>
 
 <h2>Glossary</h2>

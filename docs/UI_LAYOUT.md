@@ -60,7 +60,7 @@ Fixed `220px` width on desktop. Items in exact order:
 4. **PXE** (`/pxe`) — PXE health, counters, Router DHCP Settings card, and the optional Head-Node Mode gateway panel (`FF_DHCP_ENABLED=true`, §4.4).
 5. **Clustering** (`/clustering`) — Kubernetes (k3s) cluster bootstrapping: create clusters, assign control-plane/worker nodes, watch formation, download kubeconfig (Slice A, [KUBERNETES.md](./KUBERNETES.md)).
 6. **Logs** (`/logs`) — Live server-log tail for lightweight troubleshooting & tuning: bounded in-memory ring buffer served via `GET /api/v1/logs`, polled auto-tail with pause/resume, substring filter, and copy/download of the visible lines.
-7. **Time** (`/time`) — Cluster time source of truth, per-node clock skew telemetry, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (DESIGN_SPEC §9.8).
+7. **Time** (`/time`) — Cluster time source of truth, per-node clock skew telemetry, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (DESIGN_SPEC §9.5).
 - *(v2 Roadmap)*: **Log Export Setup** (on the Logs page) — export the server-log buffer as filtered downloads (NDJSON / CSV / plain text) and configure continuous shipping to an external destination (e.g. syslog or HTTP webhook endpoint).
 - **Footer Indicator**: Live SSE stream status (`SSE: Live` green dot, or `Reconnecting...` amber dot with auto-backoff).
 
@@ -77,7 +77,6 @@ Used consistently across all views so operators can scan cluster state at a glan
 | `online` | Green (`#16A34A`) | `Online` | Called `/ready` and sending 30s heartbeats |
 | `offline` | Gray (`#6B7280`) | `Offline` | Missed heartbeats > 90s |
 | `disabled` | Slate (`#475569`) | `Disabled` | Exits iPXE to local disk on boot |
-| `warning` *(v2)* | Red/Orange (`#DC2626`) | `Warning` | Flagged for Diagnostics OS next boot |
 
 Build status badges (Image Management):
 - `pending` (Gray), `building` (Blue + spinner), `ready` (Green), `failed` (Red).
@@ -191,7 +190,6 @@ Build status badges (Image Management):
 |                                               |                              |
 |                                               | ── Danger Zone ───────────── |
 |                                               | [Delete Node (Re-discover)]  |
-|                                               | (v2: Diagnostics Boot Flag)  |
 +-----------------------------------------------+------------------------------+
 ```
 

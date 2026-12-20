@@ -28,16 +28,16 @@ It automates bare-metal node onboarding and stateless OS provisioning with a **z
 
 | Area | MVP (v1) | Future (v2+) |
 | :--- | :--- | :--- |
-| **Deployment & Networking** | Single container via `docker compose` (`network_mode: host`), single LAN assumed with router DHCP pointing to FastFarm | **Dual-network support** (management + isolated compute/PXE network) & optional built-in DHCP/ProxyDHCP |
-| **PXE / Boot** | Embedded TFTP (`UDP/69`, RFC 2347 OACK) + `autoexec.ipxe` chainload + HTTP iPXE server (`TCP/8080`) + live PXE activity feed; **mixed-arch PXE (`x86_64` + `arm64` from any host)** | Router DHCP/PXE setup helpers & auto-config integrations, Secure Boot / HTTPS boot |
+| **Deployment & Networking** | Single container via `docker compose` (`network_mode: host`); works on an existing LAN with router DHCP or in opt-in 2-NIC **Head-Node Mode** (`FF_DHCP_ENABLED=true`: managed `dnsmasq` DHCPv4/Option-93/DNS + scoped IPv4 NAT, [DHCP_GATEWAY.md](./DHCP_GATEWAY.md)) | Interactive router DHCP/PXE setup helpers & vendor API integrations |
+| **PXE / Boot** | Embedded TFTP (`UDP/69`, RFC 2347 OACK) + `autoexec.ipxe` chainload + HTTP iPXE server (`TCP/8080`) + live PXE activity feed; **mixed-arch PXE (`x86_64` + `arm64` from any host)** | Router auto-config integrations, Secure Boot / HTTPS boot |
 | **Discovery** | Bundled minimal Linux initramfs gathering core hardware basics | Pluggable custom metric probes & benchmarks |
-| **Images** | Auto-prepared default image + Web UI & Git-defined OCI (`Containerfile` / registry) → `squashfs` pipeline | Image import/export (QCOW2, offline `.tar.zst` bundles) & registry caching |
+| **Images** | Auto-prepared default image + Web UI & Git-defined OCI (`Containerfile` / registry) → `squashfs` pipeline | Automatic netboot initramfs/agent injection, image import/export (QCOW2, offline `.tar.zst` bundles) & registry caching |
 | **Scheduling** | Web UI-managed tag-weighted image selection + manual node pinning | Policy rules, cluster pools, quota limits |
-| **Web UI & Auth** | Embedded Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering, Logs) with **no login/auth by default** | Multi-user management, authentication & RBAC, Log Export / Shipping |
-| **Clustering** | Working **Clustering** page (Slice A + B): k3s clusters — control-plane/worker roles, server-computed status, join tokens with rotation, kubeconfig upload/download, plus **NVIDIA CUDA & AMD ROCm GPU operator** add-ons with per-node image overrides ([KUBERNETES.md](./KUBERNETES.md)) | High-availability multi-CP clusters, Talos/kubeadm images, generic Helm marketplace / arbitrary third-party chart catalog |
-| **Node Health** | `discovering` / `booting` / `online` / `offline` / `disabled` states; delete node to force re-discovery | `warning` flag in Node Inventory forcing dedicated **Diagnostics Image** boot |
-| **Secrets** | Optional default SSH public key injected via Web UI or `FF_SSH_PUBKEY` | Cross-image **Key Broker** (SSH, Munge, WireGuard, K8s join tokens, API tokens) |
-| **Time & Clocks** | Non-intrusive default (node BIOS/UEFI clocks and timezones left untouched) | Dedicated **Time** page showing cluster time source of truth, per-node clock skew, stateless NTP config, and opt-in hardware RTC sync (key for K8s) |
+| **Web UI** | Embedded Web UI (Node Status, Image Management, Node Inventory, PXE Management, Clustering, Logs, Time) with **no login/auth** (intentional for homelab/isolated LANs) | Log Export / external log shipping (NDJSON/CSV, syslog/webhook) |
+| **Clustering** | Working **Clustering** page (Slice A + B): k3s clusters — control-plane/worker roles, server-computed status, join tokens with rotation, kubeconfig upload/download, plus **NVIDIA CUDA & AMD ROCm GPU operator** add-ons with per-node image overrides ([KUBERNETES.md](./KUBERNETES.md)) | High-availability multi-CP clusters, `arm64` k3s, Talos/kubeadm images, InfiniBand/RDMA operator, generic Helm catalog |
+| **Node Health** | `discovering` / `booting` / `online` / `offline` / `disabled` states; delete node to force re-discovery | Hardware health probes via custom discovery metrics (§9.4) |
+| **Secrets** | Optional default SSH public key injected via Web UI or `FF_SSH_PUBKEY`; per-cluster `K3S_TOKEN` with rotation | *(Out of scope for homelab/fast-boot design)* |
+| **Time & Clocks** | Dedicated **Time** page (`/time`): cluster time source of truth, per-node clock skew, stateless NTP config, and opt-in (off by default) hardware RTC sync | Clock-skew preflight warnings integrated into cluster bootstrap |
 
 ---
 
@@ -202,7 +202,6 @@ FastFarm maps raw hardware attributes into normalized lowercase `#tags` stored o
 When `/boot/{mac}.ipxe` is requested for a registered node:
 1. **State Override**:
    - If `status == disabled` → exit iPXE (`#!ipxe\nexit`) to fall through to local disk.
-   - *(v2)* If `status == warning` → force-select the configured `#diagnostics` image.
 2. **Manual Pin**:
    - If `pinned_image_id` is set and `build_status == ready` → serve that image directly.
 3. **Tag Scoring**:
@@ -219,15 +218,16 @@ When `/boot/{mac}.ipxe` is requested for a registered node:
 
 FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`. See [UI_LAYOUT.md](./UI_LAYOUT.md) for detailed page wireframes, status tokens, component hierarchy, API/SSE bindings, and the `web/` file layout.
 
-- **Zero-Friction Default**: **No login or authentication** is required by default in MVP—`docker compose up` auto-detects the LAN interface/IP, prepares the default image, and immediately exposes a working UI on the LAN. Multi-user accounts and auth are deferred to v2+.
+- **Zero-Friction Default**: **No login or authentication**—`docker compose up` auto-detects the LAN interface/IP, prepares the default image, and immediately exposes a working UI on the LAN (intentional for homelab and isolated cluster networks).
 - **System Health & Preflight Bar**: Always-visible top strip summarizing TFTP/HTTP readiness, detected interface/IP, Discovery OS & Default Image status, and optional one-paste default SSH public key (linking into the **PXE Management** page for full details).
 - **Core Views**:
-  1. **Node Status Dashboard**: Live overview of all cluster nodes showing hostname/MAC, explicit lifecycle badge (`Discovering` / `Booting` / `Online` / `Offline` / `Disabled`, plus `Warning` in v2), live IP address with copyable `ssh root@<ip>` command, derived `#tags`, active image, and a **Live PXE Activity Feed** streaming boot transitions in real time.
+  1. **Node Status Dashboard**: Live overview of all cluster nodes showing hostname/MAC, explicit lifecycle badge (`Discovering` / `Booting` / `Online` / `Offline` / `Disabled`), live IP address with copyable `ssh root@<ip>` command, derived `#tags`, active image, and a **Live PXE Activity Feed** streaming boot transitions in real time.
   2. **Image Management**: Create, edit, enable/disable, and delete custom images; configure OCI refs or Git repositories (`image.yaml` + `Containerfile`); edit `#tags`, `required_tags`, priority, and default image; trigger builds and view build logs; run the live tag-selection preview against discovered nodes.
-  3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot. *(v2 Roadmap: this view will also expose the **Flag Warning / Diagnostics Next Boot** control.)*
-  4. **PXE Management**: Detailed PXE service health panel showing TFTP (`UDP/69`) and HTTP (`TCP/8080`) listener status, detected interface/IP, staged bootloaders (`undionly.kpxe`, `ipxe.efi`), Discovery OS & Default Image readiness, live TFTP/iPXE request counters & recent errors, and a copy-ready **Router DHCP Settings** card (Options `66` & `67`). *(v2 Roadmap: interactive router DHCP/PXE setup guides, router auto-config integrations, and dual-network / built-in DHCP controls.)*
-  5. **Clustering**: Dedicated top-level page for **Kubernetes (k3s) cluster bootstrapping** (Slice A): create clusters, assign nodes to `control-plane`/`worker` roles (bulk `#k8s` add), watch server-computed formation status, download the CP-uploaded kubeconfig, and rotate join tokens — see [KUBERNETES.md](./KUBERNETES.md) and [UI_LAYOUT.md §4.5](./UI_LAYOUT.md).
+  3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot.
+  4. **PXE Management**: Detailed PXE service health panel showing TFTP (`UDP/69`) and HTTP (`TCP/8080`) listener status, detected interface/IP, staged bootloaders (`undionly.kpxe`, `ipxe-x86_64.efi`, `ipxe-arm64.efi`), Discovery OS & Default Image readiness, live TFTP/iPXE request counters & recent errors, a copy-ready **Router DHCP Settings** card (Options `66`, `67`, `93`), and the optional **Head-Node Mode** gateway panel when `FF_DHCP_ENABLED=true`. *(v2 Roadmap: interactive router DHCP/PXE setup guides and vendor API integrations.)*
+  5. **Clustering**: Dedicated top-level page for **Kubernetes (k3s) cluster bootstrapping** (Slices A + B): create clusters, assign nodes to `control-plane`/`worker` roles (bulk `#k8s` add), enable NVIDIA CUDA / AMD ROCm GPU Operator add-ons, watch server-computed formation status, download the CP-uploaded kubeconfig, and rotate join tokens — see [KUBERNETES.md](./KUBERNETES.md) and [UI_LAYOUT.md §4.5](./UI_LAYOUT.md).
   6. **Logs (`/logs`)**: Live server-log tail backed by a bounded in-memory log ring (`GET /api/v1/logs`), surfacing TFTP `RRQ`/`OACK`, HTTP boot/checkin/ready events, and `buildah`/`skopeo` image-build output with pause/resume, substring filter, and copy/download controls.
+  7. **Time (`/time`)**: Cluster time source of truth, per-node clock skew telemetry, stateless NTP config, and opt-in (off by default) hardware RTC sync.
 
 ---
 
@@ -240,7 +240,7 @@ CREATE TABLE nodes (
     system_uuid TEXT,
     hostname TEXT,
     arch TEXT NOT NULL,
-    status TEXT NOT NULL DEFAULT 'discovering', -- discovering | booting | online | offline | disabled (warning reserved for v2)
+    status TEXT NOT NULL DEFAULT 'discovering', -- discovering | booting | online | offline | disabled
     ip_address TEXT,
     pinned_image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
     last_booted_image_id TEXT REFERENCES images(id) ON DELETE SET NULL,
@@ -278,7 +278,7 @@ CREATE TABLE images (
     kernel_args TEXT,
     priority INTEGER NOT NULL DEFAULT 0,
     is_default BOOLEAN NOT NULL DEFAULT 0,
-    is_diagnostics BOOLEAN NOT NULL DEFAULT 0, -- Reserved for v2 warning mode
+    is_diagnostics BOOLEAN NOT NULL DEFAULT 0, -- Legacy schema column (unused)
     enabled BOOLEAN NOT NULL DEFAULT 1,
     source TEXT NOT NULL DEFAULT 'ui', -- ui | git | builtin
     git_repo_url TEXT,
@@ -386,51 +386,34 @@ services:
 
 ## 9. Future Roadmap (v2+)
 
-### 9.1 Dual-Network Support & Built-In DHCP/NAT Gateway
-- **Head-Node Mode (Opt-In Built-In DHCP + DNS + NAT)**: Support separating a management/upstream LAN interface (Web UI, Git/OCI pulls, outbound NAT) from an isolated cluster/provisioning interface (`FF_DHCP_INTERFACE`, never auto-detected) running a managed `dnsmasq` DHCPv4/Option-93/DNS server plus scoped IPv4 NAT masquerade — strictly off by default with five fail-closed safety guardrails. Design contract: [DHCP_GATEWAY.md](./DHCP_GATEWAY.md); execution plan: [PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md) (Rev 1 — 🔧 implemented on branch `feat/builtin-dhcp-gateway`, pending review/merge; live 2-NIC hardware verification gates open).
+### 9.1 Dual-Network Support, Built-In DHCP/NAT Gateway & Router Helpers
+- **Head-Node Mode (Opt-In Built-In DHCP + DNS + NAT)**: ✅ **Merged on `main`**. Separates a management/upstream LAN interface (Web UI, Git/OCI pulls, outbound NAT) from an isolated cluster/provisioning interface (`FF_DHCP_INTERFACE`, never auto-detected) running a managed `dnsmasq` DHCPv4/Option-93/DNS server plus scoped IPv4 NAT masquerade — strictly off by default with five fail-closed safety guardrails. Design contract: [DHCP_GATEWAY.md](./DHCP_GATEWAY.md); execution plan: [PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md) (live 2-NIC hardware verification gates open).
 - **Router Setup Assistance (PXE Page)**: Interactive vendor-specific setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and optional router API integrations to configure DHCP Options `66`/`67`/`93` directly from the **PXE Management** page.
 
 ### 9.2 Kubernetes (K8s) Cluster Bootstrapping
 
-> **Status (Slice A + B)**: The k3s MVP has landed per [PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) — cluster persistence, the cluster API + node-facing `cluster-config`/kubeconfig endpoints, the pinned-k3s `k8s` image recipe with its join agent, and the working Clustering page (single control-plane + N workers, x86_64-only, plaintext join token with rotation). **Slice B** ([PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md), branch `feat/k8s-gpu-operators`) adds **NVIDIA CUDA & AMD ROCm GPU Operators**: a typed two-operator add-on catalog rendered into native k3s `HelmChart` CRDs, a CP-side manifest reconciler in `k8s-agent.sh`, per-node image overrides (heterogeneous Alpine-CP + Ubuntu-GPU-worker clusters), and the GPU Operators UI. Operator guide: [KUBERNETES.md](./KUBERNETES.md). The bullets below describe the full v2 vision beyond Slices A/B.
+> **Status (Slice A + B)**: ✅ **Merged on `main`** (live-hardware verification gates open). The k3s MVP ([PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md)) delivers cluster persistence, the cluster API + node-facing `cluster-config`/kubeconfig endpoints, the pinned-k3s `k8s` image recipe with its join agent, and the working Clustering page (single control-plane + N workers, `x86_64`, join token with rotation). **Slice B** ([PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md)) adds **NVIDIA CUDA & AMD ROCm GPU Operators**: a typed two-operator add-on catalog rendered into native k3s `HelmChart` CRDs, a CP-side manifest reconciler in `k8s-agent.sh`, per-node image overrides (heterogeneous Alpine-CP + Ubuntu-GPU-worker clusters), and the GPU Operators UI. Operator guide: [KUBERNETES.md](./KUBERNETES.md). The bullets below describe the remaining v2 work beyond Slices A/B.
 
-- Managed from the **Clustering** page in the Web UI: define a cluster, assign nodes (manually or via `#tags`) to `control-plane` and `worker` roles (e.g., `#nvidia` and `#amd` nodes auto-labeled as GPU workers), and select a K8s-ready netboot image (such as k3s, Talos-style, or kubeadm-based OCI image).
-- On boot, FastFarm delivers role config and join tokens via the Key Broker so bare-metal nodes automatically initialize or join the Kubernetes cluster and expose a downloadable `kubeconfig` in the UI.
-- **Day-1 Add-ons**: Clusters bootstrap ready for benchmarking and standard Helm-based installs, with opt-in Day-1 deployment of the **NVIDIA GPU Operator** and/or **AMD ROCm GPU Operator** matched to discovered cluster hardware. *(Slice B ships the curated NVIDIA/AMD pair with pinned charts, host-driver defaults, and automatic `cert-manager` for AMD; a generic Helm marketplace / arbitrary third-party catalog remains v2.)*
-- **Clock-Skew Preflight**: Integrates with **Time Management** (§9.8) to warn operators before bootstrapping if target nodes have significant clock drift that could disrupt `etcd` quorum or TLS certificate validation.
+- **Slice C (Lifecycle & Scale)**: Cordon/drain, cluster teardown and upgrades via re-provision, HA multi-control-plane, and `arm64` k3s image support.
+- **Slice D (Additional Flavors & Operators)**: Alternative `#k8s` netboot recipes (Talos-style immutable, kubeadm), InfiniBand/RDMA network operator, and a generic Helm add-on catalog.
+- **Clock-Skew Preflight**: Integrates with **Time Management** (§9.5) to warn operators before bootstrapping if target nodes have significant clock drift that could disrupt `etcd` quorum or TLS certificate validation.
 
-### 9.3 Multi-User Management & Authentication
-- Optional opt-in authentication (local users + OIDC/SSO) with role-based access control (Admin, Operator, Read-Only Viewer) and API tokens, while preserving single-user/no-auth mode as an easy default for isolated lab clusters.
-
-### 9.4 Image Import, Export & Automatic Netboot Injection
+### 9.3 Image Import, Export & Automatic Netboot Injection
 - **Automatic Netboot Initramfs & Agent Injection**: Automatically assemble a FastFarm netboot initramfs from an arbitrary distro image's `/lib/modules/<kver>` and inject `fastfarm-ready` so standard distro Containerfiles (without custom initramfs steps) netboot out of the box.
 - **Import**: Upload or point to external **QCOW2 / raw disk images** (e.g., upstream cloud images or Packer outputs) or pre-built FastFarm `.tar.zst` bundles; run an ingest pipeline to extract kernel/initrd and convert the root partition into `rootfs.squashfs`.
 - **Export**: Export any built FastFarm image (including `image.yaml` metadata, `vmlinuz`, `initrd`, and `rootfs.squashfs`) as a portable `.tar.zst` archive for air-gapped clusters, backups, or migration between FastFarm instances.
 
-### 9.5 Custom Discovery Metrics
+### 9.4 Custom Discovery Metrics
 - Allow users to drop executable probe scripts into `/data/probes/` (e.g., `10-gpu-health.sh`, `20-ib-link.sh`).
 - Discovery OS fetches `/api/v1/probes` at boot, executes them with timeouts, and attaches their JSON output to `custom_metrics_json`.
 - Tag extraction rules can match on custom metrics (e.g., `#gpu-healthy`, `#ib-100g`).
 
-### 9.6 Node `warning` Flag & Diagnostics Boot
-- Exposed directly in the **Node Inventory** UI (or via API/automated health trigger): flagging a node as `warning` overrides all normal image pins and tag scores.
-- On next boot, `/boot/{mac}.ipxe` serves the image flagged `is_diagnostics = 1` (a specialized diagnostics OS running RAM, GPU, storage, and NIC tests).
-- The diagnostics OS posts test results to `POST /api/v1/diagnostics/{mac}` and holds the node in `warning` until an operator (or passing threshold) transitions it back to `ready`.
+### 9.5 Time Management & Cluster Clock Sync
 
-### 9.7 Cross-Image Key & Secret Sharing
-- Introduce a **Key Vault** table (`keys` + `key_bindings` scoped to `global`, `#tag`, or specific `node_id`) storing encrypted secrets (SSH host/authorized keys, Slurm/Munge keys, WireGuard keys, K8s join tokens, API tokens).
-- On boot, FastFarm mints a short-lived, single-use **boot token** embedded in the iPXE script / kernel cmdline (or fetched via initrd).
-- A tiny boot agent present in any compatible image calls `GET /api/v1/keys/bundle` with that one-time token (validated against source IP/MAC and TTL) to materialize keys into `/etc/` or `/run/secrets/` in RAM—keeping OS images completely stateless and free of baked-in secrets.
+> **Status**: ✅ **Merged on `main` (PR #23)** — dedicated `/time` page, cluster time source of truth, per-node clock skew telemetry, stateless NTP config, and opt-in hardware RTC sync. Live-hardware verification gate open.
 
-### 9.8 Time Management & Cluster Clock Sync
-- **Motivation (Fast Path to Clustering)**: Because FastFarm rapidly boots heterogeneous bare-metal hardware out of the box, incoming nodes commonly have drifted BIOS/UEFI clocks, dead CMOS batteries, or mismatched UTC vs. local-time RTC assumptions. While unimportant for early single-node MVP bring-up, accurate and consistent time becomes critical approaching the **Kubernetes (K8s) clustering** milestone (`etcd` consensus, TLS certificate validity, auth tokens, and distributed log/metric correlation).
-- **Dedicated Web UI Page (`Time`)**:
-  - Makes the cluster's **time source of truth** immediately visible at a glance (e.g., upstream NTP servers such as `pool.ntp.org`, local router NTP, or the FastFarm host acting as a local NTP relay for isolated/air-gapped LANs) alongside FastFarm's current UTC reference clock and upstream sync status.
-  - Shows a per-node clock table displaying each node's observed time offset/skew (reported during Discovery OS check-in and heartbeats), sync status, and detected timezone/RTC discrepancies so operators can spot skewed nodes before adding them to a cluster.
-- **Non-Destructive by Default (Opt-In Controls)**:
-  - **Default Behavior**: FastFarm **does not modify** a node's hardware clock (BIOS/UEFI RTC) or override existing timezone configurations by default, keeping hardware safe for homelabs, shared labs, or dual-boot machines.
-  - **Stateless OS Time Sync (Optional)**: Operators can configure the cluster NTP source and optional default timezone on the **Time** page to be applied ephemerally in RAM when stateless OS images boot (leaving hardware RTC untouched).
-  - **Opt-In Hardware RTC Sync (Menu Option)**: An explicit, off-by-default menu setting (global or scoped per node/`#tag`, with a clear warning) enables writing synchronized UTC time back to node BIOS/UEFI RTCs during Discovery or boot (e.g., `hwclock --systohc --utc`) so bare-metal nodes maintain consistent clocks across reboots and are ready for Kubernetes bootstrapping.
+- **Non-Destructive by Default**: FastFarm does not modify node BIOS/UEFI hardware clocks or timezone settings unless explicitly opted in on the **Time** page.
+- **Stateless OS Time Sync & Opt-In Hardware RTC Sync**: Operators can configure an upstream NTP source (or local relay) applied ephemerally in RAM, or explicitly opt in to syncing UTC time back to node BIOS/UEFI RTCs ahead of Kubernetes clustering.
 
 ---
 
