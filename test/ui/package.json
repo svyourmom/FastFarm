@@ -1,0 +1,12 @@
+{
+  "name": "fastfarm-ui-e2e",
+  "private": true,
+  "version": "0.1.0",
+  "description": "Standalone Playwright Web UI smoke tests against the compiled FastFarm server",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "^1.52.0"
+  }
+}

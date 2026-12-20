@@ -1,0 +1,211 @@
+name: Heavy E2E (QEMU PXE + Netns DHCP/NAT + Playwright UI)
+
+# Runs on integration/test branches (staging, e2e/**) and on manual dispatch so
+# everyday PRs on ci.yml stay fast while batches of bugfixes get full real-boot,
+# real-network, and real-browser verification before merging to main.
+# See docs/PLANS/ci-heavy-e2e.md.
+on:
+  push:
+    branches:
+      - staging
+      - "e2e/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-heavy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Track A: real Linux kernel + iproute2 + iptables + dnsmasq integration tests
+  # inside a disposable `unshare -n` network namespace.
+  dhcp-netns:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - name: Install networking binaries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends dnsmasq-base iptables iproute2
+      - name: Run Linux netns DHCP/NAT/rogue-DHCP integration tests
+        run: |
+          GO_BIN="$(command -v go)"
+          sudo unshare -n env \
+            "PATH=$(dirname "$GO_BIN"):/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" \
+            "GOPATH=$(go env GOPATH)" \
+            "GOCACHE=$(go env GOCACHE)" \
+            "GOMODCACHE=$(go env GOMODCACHE)" \
+            FF_RUN_NETNS_TESTS=1 \
+            "$GO_BIN" test -v -race -count=1 -tags=integration ./internal/dhcp/...
+
+  # Track C: headless Chromium Playwright smoke suite against the real compiled
+  # FastFarm binary (embedded production web/dist, mocks stripped).
+  ui-playwright:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.23"
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: web/.nvmrc
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Build production Web UI
+        working-directory: web
+        env:
+          VITE_USE_MOCKS: "false"
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+      - name: Build FastFarm server binary
+        env:
+          CGO_ENABLED: "0"
+        run: go build -trimpath -o /tmp/fastfarm-ui-bin ./cmd/fastfarm
+      - name: Install Playwright & Chromium
+        working-directory: test/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npx playwright install --with-deps chromium
+      - name: Run Web UI smoke suite
+        run: bash test/ui/run-ui-smoke.sh /tmp/fastfarm-ui-bin
+      - name: Upload Playwright report on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-playwright-report
+          path: |
+            test/ui/playwright-report
+            test/ui/test-results
+          if-no-files-found: ignore
+
+  # Reuses the exact `bundles-v1-*` cache key from ci.yml so Go/UI/dhcp/script
+  # iterations on test branches hit main's prebuilt dual-arch bundles in seconds.
+  bundles:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Restore bundle cache
+        id: bundles-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            bundles/discovery/${{ matrix.arch }}
+            bundles/default/${{ matrix.arch }}
+          key: bundles-v1-${{ matrix.arch }}-${{ hashFiles('discovery/Dockerfile.discovery', 'discovery/init', 'discovery/scan.sh', 'discovery/fastfarm-ready.sh', 'discovery/default.script', 'packaging/default-image/**', 'packaging/build-discovery.sh', 'packaging/build-default.sh') }}
+      - name: Ensure squashfs-tools installed
+        if: steps.bundles-cache.outputs.cache-hit != 'true'
+        run: |
+          if ! command -v mksquashfs >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends squashfs-tools
+          fi
+      - name: Build Discovery bundle (${{ matrix.arch }})
+        if: steps.bundles-cache.outputs.cache-hit != 'true'
+        run: sh packaging/build-discovery.sh ${{ matrix.arch }} bundles/discovery/${{ matrix.arch }}
+      - name: Build default-image bundle (${{ matrix.arch }})
+        if: steps.bundles-cache.outputs.cache-hit != 'true'
+        run: |
+          sudo sh packaging/build-default.sh ${{ matrix.arch }} bundles/default/${{ matrix.arch }}
+          sudo chown -R "$(id -u):$(id -g)" bundles/default/${{ matrix.arch }}
+      - name: Verify bundle artifacts
+        run: |
+          set -eu
+          for f in \
+            bundles/discovery/${{ matrix.arch }}/vmlinuz \
+            bundles/discovery/${{ matrix.arch }}/initrd.img \
+            bundles/default/${{ matrix.arch }}/vmlinuz \
+            bundles/default/${{ matrix.arch }}/initrd.img \
+            bundles/default/${{ matrix.arch }}/rootfs.squashfs; do
+            test -s "$f" || { echo "missing or empty: $f" >&2; exit 1; }
+          done
+      - name: Upload bundle artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bundles-${{ matrix.arch }}
+          path: |
+            bundles/discovery/${{ matrix.arch }}
+            bundles/default/${{ matrix.arch }}
+          if-no-files-found: error
+
+  # Track B: boot real diskless QEMU VMs against the actual built FastFarm
+  # container in 2-NIC Head-Node Mode across x86_64 UEFI, x86_64 Legacy BIOS,
+  # and native arm64 UEFI.
+  qemu-pxe:
+    needs: [bundles]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - mode: x86_64-uefi
+            runner: ubuntu-24.04
+            pkgs: "qemu-system-x86 ovmf ipxe-qemu iproute2 jq openssh-client"
+          - mode: x86_64-bios
+            runner: ubuntu-24.04
+            pkgs: "qemu-system-x86 ipxe-qemu iproute2 jq openssh-client"
+          - mode: arm64-uefi
+            runner: ubuntu-24.04-arm
+            pkgs: "qemu-system-arm qemu-efi-aarch64 ipxe-qemu iproute2 jq openssh-client"
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download dual-arch bundles
+        uses: actions/download-artifact@v4
+        with:
+          pattern: bundles-*
+          merge-multiple: true
+          path: bundles
+      - name: Verify merged dual-arch bundles
+        run: |
+          set -eu
+          for arch in x86_64 arm64; do
+            for f in \
+              "bundles/discovery/$arch/vmlinuz" \
+              "bundles/discovery/$arch/initrd.img" \
+              "bundles/default/$arch/vmlinuz" \
+              "bundles/default/$arch/initrd.img" \
+              "bundles/default/$arch/rootfs.squashfs"; do
+              test -s "$f" || { echo "missing or empty: $f" >&2; exit 1; }
+            done
+          done
+      - name: Build native FastFarm container image
+        run: docker build -t fastfarm:e2e .
+      - name: Install QEMU and PXE firmware packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ${{ matrix.pkgs }}
+      - name: Check KVM availability
+        run: ls -la /dev/kvm 2>&1 || echo "no /dev/kvm on this runner — harness will use TCG"
+      - name: Run QEMU PXE E2E (${{ matrix.mode }})
+        run: |
+          sudo ART_DIR="${{ github.workspace }}/artifacts-${{ matrix.mode }}" \
+            FF_IMAGE=fastfarm:e2e \
+            bash test/qemu/run-pxe-e2e.sh "${{ matrix.mode }}"
+      - name: Make diagnostic artifacts readable
+        if: always()
+        run: sudo chmod -R a+rX "${{ github.workspace }}/artifacts-${{ matrix.mode }}" 2>/dev/null || true
+      - name: Upload QEMU & FastFarm diagnostics
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: qemu-e2e-${{ matrix.mode }}
+          path: artifacts-${{ matrix.mode }}
+          if-no-files-found: ignore

@@ -1,6 +1,6 @@
 # Plan: Heavy CI E2E Suite (QEMU PXE + Real Linux `netns` DHCP/NAT + Playwright UI)
 
-> **Status**: 📝 **Planned** — branch `e2e/heavy-ci`; not yet implemented.
+> **Status**: 🔧 **Implemented** — Tracks A–D implemented on branch `e2e/heavy-ci`; pushing to trigger `.github/workflows/e2e-heavy.yml` and batch any exposed fixes before merging to `main`.
 > **Scope**: [docs/WORK_PLAN.md §5–6](../WORK_PLAN.md#5-how-to-execute-changes-modern-agent-workflow) · [docs/MIXED_ARCH_PXE.md](../MIXED_ARCH_PXE.md) · [docs/DHCP_GATEWAY.md](../DHCP_GATEWAY.md) · [.github/workflows/ci.yml](../../.github/workflows/ci.yml)
 
 ---

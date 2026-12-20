@@ -23,6 +23,12 @@ web/node_modules/
 web/dist/*
 !web/dist/index.html
 
+# Heavy E2E test outputs (Playwright + QEMU artifacts)
+test/ui/node_modules/
+test/ui/playwright-report/
+test/ui/test-results/
+/artifacts-*/
+
 # Mixed-arch CI bundle outputs (docs/PLANS/mixed-arch-pxe.md Track 0):
 # populated by packaging/build-{discovery,default}.sh / the CI `bundles`
 # job; only the .keep placeholder is tracked so `COPY bundles/` works on a
