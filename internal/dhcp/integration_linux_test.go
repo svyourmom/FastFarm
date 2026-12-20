@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"net"
 	"os"
 	"os/exec"
@@ -15,7 +16,6 @@ import (
 	"syscall"
 	"testing"
 	"time"
-	"unsafe"
 )
 
 // integration_linux_test.go exercises Head-Node Mode against the real Linux
@@ -163,12 +163,29 @@ func TestNetns_HeadNodeLifecycle_UnconfiguredNIC(t *testing.T) {
 func TestNetns_RogueDHCPConflictAborts(t *testing.T) {
 	requireNetnsEnv(t)
 	setupUpstream(t)
-	setupVeth(t, "cl0", "cl1")
 
-	// Start a real competing DHCP server on the peer end of the cluster link.
-	mustRunCmd(t, "ip", "addr", "replace", "10.77.0.254/24", "dev", "cl1")
+	// Place the peer NIC (cl1) + rogue dnsmasq in a SEPARATE network namespace
+	// so cl0 (FastFarm, completely unconfigured — zero IPv4 addresses!) and
+	// cl1 (rogue router at 10.77.0.254/24) behave as two independent physical
+	// hosts connected by a patch cable.
+	const peerNS = "ff-rogue-peer"
+	bestEffortCmd("ip", "netns", "del", peerNS)
+	bestEffortCmd("ip", "link", "del", "cl0")
+	mustRunCmd(t, "ip", "netns", "add", peerNS)
+	t.Cleanup(func() {
+		bestEffortCmd("ip", "netns", "del", peerNS)
+		bestEffortCmd("ip", "link", "del", "cl0")
+	})
+
+	mustRunCmd(t, "ip", "link", "add", "cl0", "type", "veth", "peer", "name", "cl1")
+	mustRunCmd(t, "ip", "link", "set", "cl0", "up")
+	mustRunCmd(t, "ip", "link", "set", "cl1", "netns", peerNS)
+	mustRunCmd(t, "ip", "netns", "exec", peerNS, "ip", "link", "set", "lo", "up")
+	mustRunCmd(t, "ip", "netns", "exec", peerNS, "ip", "addr", "replace", "10.77.0.254/24", "dev", "cl1")
+	mustRunCmd(t, "ip", "netns", "exec", peerNS, "ip", "link", "set", "cl1", "up")
+
 	rogueDir := t.TempDir()
-	rogueCmd := exec.Command("dnsmasq",
+	rogueCmd := exec.Command("ip", "netns", "exec", peerNS, "dnsmasq",
 		"--keep-in-foreground",
 		"--no-daemon",
 		"--conf-file=/dev/null",
@@ -178,6 +195,7 @@ func TestNetns_RogueDHCPConflictAborts(t *testing.T) {
 		"--dhcp-range=10.77.0.100,10.77.0.150,12h",
 		"--dhcp-leasefile="+filepath.Join(rogueDir, "rogue.leases"),
 		"--pid-file=",
+		"--log-dhcp",
 		"--log-facility=-",
 	)
 	var rogueLogs syncBuffer
@@ -289,9 +307,6 @@ func TestNetns_DnsmasqOption93Bootfiles(t *testing.T) {
 	requireNetnsEnv(t)
 	bestEffortCmd("ip", "route", "del", "default")
 	setupVeth(t, "cl0", "cl1")
-	// Give cl1 a non-pool peer address so UDP broadcast socket sendto works
-	// reliably on the client side of the test veth.
-	mustRunCmd(t, "ip", "addr", "replace", "10.77.0.2/24", "dev", "cl1")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
@@ -342,23 +357,30 @@ func TestNetns_DnsmasqOption93Bootfiles(t *testing.T) {
 	}
 }
 
-// probeOption93Offer sends one DHCPDISCOVER carrying RFC 4578 Option 93
-// (Client System Architecture Type) and optionally Option 175 (iPXE) out iface
-// and parses the bootfile and siaddr from dnsmasq's DHCPOFFER.
+// probeOption93Offer sends one 0.0.0.0:68 -> 255.255.255.255:67 DHCPDISCOVER
+// carrying RFC 4578 Option 93 (and optionally Option 175) via AF_PACKET on
+// iface (bypassing IPv4 martian filtering on same-netns veth pairs) and parses
+// the bootfile and siaddr from dnsmasq's DHCPOFFER.
 func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bool) (bootfile, siaddr string) {
 	t.Helper()
 
-	conn, err := net.ListenUDP("udp4", &net.UDPAddr{Port: 68})
+	ifi, err := net.InterfaceByName(iface)
 	if err != nil {
-		t.Fatalf("listen UDP/68 on %s: %v", iface, err)
+		t.Fatalf("InterfaceByName(%s): %v", iface, err)
 	}
-	defer conn.Close()
+	proto := htons(syscall.ETH_P_IP)
+	fd, err := syscall.Socket(syscall.AF_PACKET, syscall.SOCK_DGRAM, int(proto))
+	if err != nil {
+		t.Fatalf("AF_PACKET socket: %v", err)
+	}
+	defer syscall.Close(fd)
 
-	if err := bindToDeviceTest(conn, iface); err != nil {
-		t.Fatalf("bindToDevice %s: %v", iface, err)
+	if err := syscall.Bind(fd, &syscall.SockaddrLinklayer{Protocol: proto, Ifindex: ifi.Index}); err != nil {
+		t.Fatalf("bind AF_PACKET to %s: %v", iface, err)
 	}
-	if err := conn.SetReadDeadline(time.Now().Add(4 * time.Second)); err != nil {
-		t.Fatalf("SetReadDeadline: %v", err)
+	tv := syscall.Timeval{Usec: 200_000}
+	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &tv); err != nil {
+		t.Fatalf("SO_RCVTIMEO: %v", err)
 	}
 
 	var xid [4]byte
@@ -367,21 +389,15 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bo
 	_, _ = rand.Read(mac[:])
 	mac[0] = (mac[0] | 0x02) & 0xfe // locally-administered unicast
 
-	pkt := make([]byte, 300)
+	pkt := make([]byte, minDHCPPacketLen)
 	pkt[0] = 1 // BOOTREQUEST
 	pkt[1] = 1 // Ethernet
 	pkt[2] = 6 // MAC length
 	copy(pkt[4:8], xid[:])
 	pkt[10] = 0x80 // BROADCAST flag so dnsmasq replies to 255.255.255.255:68
 	copy(pkt[28:34], mac[:])
-	// RFC 2131 magic cookie at 236..239.
-	pkt[236], pkt[237], pkt[238], pkt[239] = 99, 130, 83, 99
-	// Options starting at 240:
-	//   53 (Message Type) = 1 (DISCOVER)
-	//   93 (Client System Arch, RFC 4578) = big-endian uint16(archCode)
-	//   175 (iPXE encapsulated options, when withIPXE) = suboption 19 (HTTP=1)
-	//   55 (Parameter Request List) = 66, 67
-	//   255 (END)
+	binary.BigEndian.PutUint32(pkt[236:240], dhcpMagicCookie)
+
 	o := 240
 	pkt[o], pkt[o+1], pkt[o+2] = 53, 1, 1
 	o += 3
@@ -397,31 +413,44 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bo
 	o += 4
 	pkt[o] = 255
 
-	if _, err := conn.WriteTo(pkt, &net.UDPAddr{IP: net.IPv4bcast, Port: 67}); err != nil {
+	ipPkt := wrapIPv4UDP([4]byte{0, 0, 0, 0}, [4]byte{255, 255, 255, 255}, 68, 67, pkt)
+	dst := &syscall.SockaddrLinklayer{
+		Protocol: proto,
+		Ifindex:  ifi.Index,
+		Halen:    6,
+		Addr:     [8]byte{0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+	}
+	if err := syscall.Sendto(fd, ipPkt, 0, dst); err != nil {
 		t.Fatalf("send DHCPDISCOVER (arch=%d ipxe=%t): %v", archCode, withIPXE, err)
 	}
 
-	buf := make([]byte, 1500)
-	for {
-		n, _, err := conn.ReadFrom(buf)
+	deadline := time.Now().Add(4 * time.Second)
+	buf := make([]byte, 2048)
+	for time.Now().Before(deadline) {
+		n, from, err := syscall.Recvfrom(fd, buf, 0)
 		if err != nil {
-			t.Fatalf("waiting for DHCPOFFER (arch=%d ipxe=%t): %v", archCode, withIPXE, err)
+			if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EINTR) {
+				continue
+			}
+			t.Fatalf("recv AF_PACKET (arch=%d ipxe=%t): %v", archCode, withIPXE, err)
 		}
-		if n < 240 || buf[0] != 2 || !bytes.Equal(buf[4:8], xid[:]) {
+		if sll, ok := from.(*syscall.SockaddrLinklayer); ok && sll.Pkttype == syscall.PACKET_OUTGOING {
 			continue
 		}
-		siaddr = net.IPv4(buf[20], buf[21], buf[22], buf[23]).String()
-		// Legacy BOOTP file field is bytes 108..235 (NUL-terminated).
-		fileField := buf[108:236]
+		udpPayload, ok := extractDHCPFromIPv4UDP(buf[:n])
+		if !ok || len(udpPayload) < 240 || udpPayload[0] != 2 || !bytes.Equal(udpPayload[4:8], xid[:]) {
+			continue
+		}
+		siaddr = net.IPv4(udpPayload[20], udpPayload[21], udpPayload[22], udpPayload[23]).String()
+		fileField := udpPayload[108:236]
 		if idx := bytes.IndexByte(fileField, 0); idx >= 0 {
 			fileField = fileField[:idx]
 		}
 		bootfile = string(fileField)
 
-		// Also check DHCP Option 67 (Bootfile Name) in case dnsmasq uses it.
-		if bytes.Equal(buf[236:240], []byte{99, 130, 83, 99}) {
-			for i := 240; i < n; {
-				code := buf[i]
+		if binary.BigEndian.Uint32(udpPayload[236:240]) == dhcpMagicCookie {
+			for i := 240; i < len(udpPayload); {
+				code := udpPayload[i]
 				if code == 255 {
 					break
 				}
@@ -429,41 +458,21 @@ func probeOption93Offer(t *testing.T, iface string, archCode uint16, withIPXE bo
 					i++
 					continue
 				}
-				if i+1 >= n {
+				if i+1 >= len(udpPayload) {
 					break
 				}
-				l := int(buf[i+1])
-				if i+2+l > n {
+				l := int(udpPayload[i+1])
+				if i+2+l > len(udpPayload) {
 					break
 				}
 				if code == 67 && l > 0 {
-					bootfile = string(buf[i+2 : i+2+l])
+					bootfile = string(udpPayload[i+2 : i+2+l])
 				}
 				i += 2 + l
 			}
 		}
 		return bootfile, siaddr
 	}
-}
-
-func bindToDeviceTest(conn *net.UDPConn, iface string) error {
-	name := append([]byte(iface), 0)
-	var errno error
-	sc, err := conn.SyscallConn()
-	if err != nil {
-		return err
-	}
-	if err := sc.Control(func(fd uintptr) {
-		_, _, sysErr := syscall.Syscall6(syscall.SYS_SETSOCKOPT,
-			fd, syscall.SOL_SOCKET, syscall.SO_BINDTODEVICE,
-			uintptr(unsafe.Pointer(&name[0])), uintptr(len(name)), 0)
-		if sysErr != 0 {
-			errno = sysErr
-			return
-		}
-		errno = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_BROADCAST, 1)
-	}); err != nil {
-		return err
-	}
-	return errno
+	t.Fatalf("timed out waiting for DHCPOFFER (arch=%d ipxe=%t)", archCode, withIPXE)
+	return "", ""
 }

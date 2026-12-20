@@ -1,15 +1,16 @@
 package dhcp
 
 import (
+	"bytes"
 	"encoding/binary"
 	"net"
 	"testing"
 )
 
 func TestBuildDHCPDiscover(t *testing.T) {
-	pkt := buildDHCPDiscover()
-	if len(pkt) != 244 {
-		t.Fatalf("len = %d, want 244", len(pkt))
+	pkt := buildDHCPDiscover(nil)
+	if len(pkt) != minDHCPPacketLen {
+		t.Fatalf("len = %d, want %d", len(pkt), minDHCPPacketLen)
 	}
 	if pkt[0] != 1 || pkt[1] != 1 || pkt[2] != 6 {
 		t.Fatalf("BOOTP header op/htype/hlen = %d/%d/%d, want 1/1/6", pkt[0], pkt[1], pkt[2])
@@ -25,6 +26,49 @@ func TestBuildDHCPDiscover(t *testing.T) {
 	}
 	if pkt[240] != 53 || pkt[241] != 1 || pkt[242] != 1 || pkt[243] != 255 {
 		t.Fatalf("options = %v, want [53 1 1 255]", pkt[240:244])
+	}
+
+	// Explicit NIC hardware address is embedded in chaddr so even routers
+	// that ignore the BROADCAST flag unicast offers back to the probing NIC.
+	hw := net.HardwareAddr{0x52, 0x54, 0x00, 0x11, 0x22, 0x33}
+	pktHW := buildDHCPDiscover(hw)
+	if !bytes.Equal(pktHW[28:34], hw) {
+		t.Fatalf("chaddr = %x, want %x", pktHW[28:34], hw)
+	}
+}
+
+func TestWrapAndExtractIPv4UDP(t *testing.T) {
+	payload := buildDHCPDiscover(net.HardwareAddr{0x02, 0x11, 0x22, 0x33, 0x44, 0x55})
+	// Server-to-client reply (67 -> 68) must round-trip cleanly.
+	ipPkt := wrapIPv4UDP([4]byte{10, 77, 0, 254}, [4]byte{255, 255, 255, 255}, 67, 68, payload)
+	if got := internetChecksum(ipPkt[:20]); got != 0 {
+		t.Fatalf("IPv4 header checksum verification failed: got 0x%04x, want 0", got)
+	}
+	extracted, ok := extractDHCPFromIPv4UDP(ipPkt)
+	if !ok {
+		t.Fatal("extractDHCPFromIPv4UDP rejected valid 67->68 UDP packet")
+	}
+	if !bytes.Equal(extracted, payload) {
+		t.Fatal("extracted UDP payload does not match original")
+	}
+
+	// Client-to-server packet (68 -> 67) must be ignored by extractDHCPFromIPv4UDP.
+	clientPkt := wrapIPv4UDP([4]byte{0, 0, 0, 0}, [4]byte{255, 255, 255, 255}, 68, 67, payload)
+	if got := internetChecksum(clientPkt[:20]); got != 0 {
+		t.Fatalf("client IPv4 header checksum failed: got 0x%04x, want 0", got)
+	}
+	if _, ok := extractDHCPFromIPv4UDP(clientPkt); ok {
+		t.Fatal("expected 68->67 client packet to be ignored by extractDHCPFromIPv4UDP")
+	}
+
+	// Non-UDP IPv4 packet (e.g. TCP proto=6) and truncated slices are ignored.
+	tcpPkt := append([]byte(nil), ipPkt...)
+	tcpPkt[9] = 6
+	if _, ok := extractDHCPFromIPv4UDP(tcpPkt); ok {
+		t.Fatal("expected non-UDP packet to be ignored")
+	}
+	if _, ok := extractDHCPFromIPv4UDP(ipPkt[:10]); ok {
+		t.Fatal("expected truncated packet to be ignored")
 	}
 }
 
