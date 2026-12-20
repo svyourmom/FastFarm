@@ -435,15 +435,23 @@ func HostArch() string {
 
 // Node is a managed bare-metal node (nodes table).
 type Node struct {
-	ID                string     `json:"id"`
-	MAC               string     `json:"mac"` // normalized lowercase, colon-separated
-	SystemUUID        string     `json:"system_uuid,omitempty"`
-	Hostname          string     `json:"hostname,omitempty"`
-	Arch              string     `json:"arch"` // e.g. x86_64, arm64
-	Status            NodeStatus `json:"status"`
-	IPAddress         string     `json:"ip_address,omitempty"`
-	PinnedImageID     string     `json:"pinned_image_id,omitempty"`
-	LastBootedImageID string     `json:"last_booted_image_id,omitempty"`
+	ID         string     `json:"id"`
+	MAC        string     `json:"mac"` // normalized lowercase, colon-separated
+	SystemUUID string     `json:"system_uuid,omitempty"`
+	Hostname   string     `json:"hostname,omitempty"`
+	Arch       string     `json:"arch"` // e.g. x86_64, arm64
+	Status     NodeStatus `json:"status"`
+	IPAddress  string     `json:"ip_address,omitempty"`
+
+	// Out-of-band management fields (migration 005, docs/PLUGINS.md). The
+	// password is write-only everywhere outside the plugin context: it must
+	// never be serialized in node API responses or logs.
+	BMCIP       string `json:"bmc_ip,omitempty"`
+	BMCUser     string `json:"bmc_user,omitempty"`
+	BMCPassword string `json:"-"`
+
+	PinnedImageID     string `json:"pinned_image_id,omitempty"`
+	LastBootedImageID string `json:"last_booted_image_id,omitempty"`
 
 	// Cluster membership (migration 002, docs/PLANS/kubernetes-clustering.md);
 	// empty when the node is not assigned to a cluster.
@@ -475,6 +483,108 @@ type Node struct {
 
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// --- Companion plugins (migration 005, docs/PLUGINS.md) ---------------------
+
+// PluginStatus is computed on read from the plugin heartbeat; it is not a
+// persisted database column (docs/PLANS/plugins.md D1).
+type PluginStatus string
+
+const (
+	PluginStatusOnline  PluginStatus = "online"
+	PluginStatusOffline PluginStatus = "offline"
+)
+
+// PluginScope determines where a capability is rendered and which context is
+// sent to the companion plugin.
+type PluginScope string
+
+const (
+	PluginScopeNode   PluginScope = "node"
+	PluginScopeGlobal PluginScope = "global"
+)
+
+// PluginParamType is the type of a capability parameter accepted by the
+// action proxy and rendered by the Web UI.
+type PluginParamType string
+
+const (
+	PluginParamString  PluginParamType = "string"
+	PluginParamURL     PluginParamType = "url"
+	PluginParamNumber  PluginParamType = "number"
+	PluginParamBoolean PluginParamType = "boolean"
+	PluginParamSelect  PluginParamType = "select"
+)
+
+// PluginParam declares one user-supplied capability parameter.
+type PluginParam struct {
+	Name        string          `json:"name"`
+	Label       string          `json:"label"`
+	Type        PluginParamType `json:"type"`
+	Required    bool            `json:"required,omitempty"`
+	Default     any             `json:"default,omitempty"`
+	Placeholder string          `json:"placeholder,omitempty"`
+	Options     []string        `json:"options,omitempty"`
+}
+
+// PluginCapability declares an action exposed by a companion plugin.
+type PluginCapability struct {
+	ID           string        `json:"id"`
+	Label        string        `json:"label"`
+	Scope        PluginScope   `json:"scope"`
+	Confirm      bool          `json:"confirm,omitempty"`
+	Danger       bool          `json:"danger,omitempty"`
+	RequiresTags []string      `json:"requires_tags,omitempty"`
+	Params       []PluginParam `json:"params,omitempty"`
+}
+
+// Plugin is the persisted manifest and heartbeat for a companion plugin.
+type Plugin struct {
+	Name          string             `json:"name"`
+	Version       string             `json:"version"`
+	CallbackURL   string             `json:"callback_url"`
+	NeedsBMCCreds bool               `json:"needs_bmc_creds"`
+	Capabilities  []PluginCapability `json:"capabilities"`
+	Hooks         []string           `json:"hooks"`
+	LastSeenAt    time.Time          `json:"last_seen_at"`
+	CreatedAt     time.Time          `json:"created_at"`
+	UpdatedAt     time.Time          `json:"updated_at"`
+}
+
+// PluginBMCContext is forwarded only to plugins that explicitly request BMC
+// credentials and only when the target node has a BMC address configured.
+type PluginBMCContext struct {
+	IP       string `json:"ip"`
+	Username string `json:"username"`
+	Password string `json:"password"`
+}
+
+// PluginNodeContext is the authoritative node payload sent to node-scoped
+// actions and node lifecycle hooks. Keep this shape limited to docs/PLUGINS.md
+// §5.2 for compatibility with stateless companions.
+type PluginNodeContext struct {
+	NodeID          string            `json:"node_id"`
+	MAC             string            `json:"mac"`
+	Hostname        string            `json:"hostname,omitempty"`
+	IP              string            `json:"ip,omitempty"`
+	Arch            string            `json:"arch"`
+	Status          NodeStatus        `json:"status"`
+	LastBootedImage string            `json:"last_booted_image,omitempty"`
+	PinnedImage     string            `json:"pinned_image,omitempty"`
+	Tags            []string          `json:"tags"`
+	ClusterID       string            `json:"cluster_id,omitempty"`
+	ClusterRole     ClusterRole       `json:"cluster_role,omitempty"`
+	BMC             *PluginBMCContext `json:"bmc,omitempty"`
+	Extra           map[string]any    `json:"extra"`
+}
+
+// PluginImageContext is the payload for image lifecycle hooks.
+type PluginImageContext struct {
+	ImageID string         `json:"image_id"`
+	Name    string         `json:"name"`
+	Arch    string         `json:"arch"`
+	Extra   map[string]any `json:"extra"`
 }
 
 // NodeTag is a single tag attached to a node (node_tags table).

@@ -79,6 +79,9 @@ type NodeDTO struct {
 	Status              NodeStatus `json:"status"`
 	Arch                string     `json:"arch"`
 	IPAddress           string     `json:"ip_address,omitempty"`
+	BMCIP               string     `json:"bmc_ip,omitempty"`
+	BMCUser             string     `json:"bmc_user,omitempty"`
+	HasBMCPassword      bool       `json:"has_bmc_password"`
 	SystemUUID          string     `json:"system_uuid,omitempty"`
 	Manufacturer        string     `json:"manufacturer,omitempty"` // from latest report
 	ProductName         string     `json:"product_name,omitempty"` // from latest report
@@ -120,11 +123,81 @@ type PatchNodeRequest struct {
 	Status        *NodeStatus `json:"status,omitempty"`
 	PinnedImageID *string     `json:"pinned_image_id,omitempty"`
 	ManualTags    *[]string   `json:"manual_tags,omitempty"`
+	BMCIP         *string     `json:"bmc_ip,omitempty"`
+	BMCUser       *string     `json:"bmc_user,omitempty"`
+	BMCPassword   *string     `json:"bmc_password,omitempty"`
 }
 
 // NodeListResponse wraps GET /api/v1/nodes.
 type NodeListResponse struct {
 	Nodes []NodeDTO `json:"nodes"`
+}
+
+// --- Companion plugins (docs/PLUGINS.md) ---------------------------------------
+
+// RegisterPluginRequest is a plugin's startup registration and heartbeat.
+type RegisterPluginRequest struct {
+	Name          string                `json:"name"`
+	Version       string                `json:"version"`
+	CallbackURL   string                `json:"callback_url"`
+	NeedsBMCCreds bool                  `json:"needs_bmc_creds,omitempty"`
+	Capabilities  []PluginCapabilityDTO `json:"capabilities"`
+	Hooks         []string              `json:"hooks,omitempty"`
+}
+
+// PluginParamDTO is the wire representation of a capability parameter.
+type PluginParamDTO struct {
+	Name        string          `json:"name"`
+	Label       string          `json:"label"`
+	Type        PluginParamType `json:"type"`
+	Required    bool            `json:"required,omitempty"`
+	Default     any             `json:"default,omitempty"`
+	Placeholder string          `json:"placeholder,omitempty"`
+	Options     []string        `json:"options,omitempty"`
+}
+
+// PluginCapabilityDTO is the wire representation of a plugin action.
+type PluginCapabilityDTO struct {
+	ID           string           `json:"id"`
+	Label        string           `json:"label"`
+	Scope        PluginScope      `json:"scope"`
+	Confirm      bool             `json:"confirm,omitempty"`
+	Danger       bool             `json:"danger,omitempty"`
+	RequiresTags []string         `json:"requires_tags,omitempty"`
+	Params       []PluginParamDTO `json:"params,omitempty"`
+}
+
+// PluginDTO is the registry view returned by GET /api/v1/plugins. Status is
+// computed from LastSeenAt and is never persisted as a separate field.
+type PluginDTO struct {
+	Name          string                `json:"name"`
+	Version       string                `json:"version"`
+	CallbackURL   string                `json:"callback_url"`
+	NeedsBMCCreds bool                  `json:"needs_bmc_creds"`
+	Status        PluginStatus          `json:"status"`
+	Capabilities  []PluginCapabilityDTO `json:"capabilities"`
+	Hooks         []string              `json:"hooks"`
+	LastSeenAt    time.Time             `json:"last_seen_at"`
+}
+
+// PluginListResponse wraps GET /api/v1/plugins.
+type PluginListResponse struct {
+	Plugins []PluginDTO `json:"plugins"`
+}
+
+// PluginActionRequest is the lightweight body accepted by the action proxy.
+type PluginActionRequest struct {
+	NodeID string         `json:"node_id,omitempty"`
+	MAC    string         `json:"mac,omitempty"`
+	Extra  map[string]any `json:"extra,omitempty"`
+}
+
+// PluginActionResponse documents the common plugin response fields. The proxy
+// relays the plugin's raw JSON body so additional fields remain forward
+// compatible.
+type PluginActionResponse struct {
+	Status string `json:"status,omitempty"`
+	Detail string `json:"detail,omitempty"`
 }
 
 // --- Clustering (docs/PLANS/kubernetes-clustering.md Slice A) -------------------

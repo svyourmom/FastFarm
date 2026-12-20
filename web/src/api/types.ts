@@ -195,6 +195,12 @@ export interface NodeDTO {
   arch: string;
   /** ip_address,omitempty */
   ip_address?: string;
+  /** bmc_ip,omitempty — operator-entered out-of-band management address */
+  bmc_ip?: string;
+  /** bmc_user,omitempty */
+  bmc_user?: string;
+  /** has_bmc_password — write-only password presence; never the password itself */
+  has_bmc_password: boolean;
   /** system_uuid,omitempty */
   system_uuid?: string;
   /** manufacturer,omitempty — from latest report */
@@ -243,11 +249,85 @@ export interface PatchNodeRequest {
   /** "" clears the pin (back to tag scoring) */
   pinned_image_id?: string;
   manual_tags?: string[];
+  bmc_ip?: string;
+  bmc_user?: string;
+  /** Write-only password: omitted keeps the stored value; "" clears it. */
+  bmc_password?: string;
 }
 
 /** NodeListResponse — wraps GET /api/v1/nodes. */
 export interface NodeListResponse {
   nodes: NodeDTO[];
+}
+
+// ---------------------------------------------------------------------------
+// Companion plugins — dto.go, docs/PLUGINS.md
+// ---------------------------------------------------------------------------
+
+export type PluginStatus = 'online' | 'offline';
+export type PluginScope = 'node' | 'global';
+export type PluginParamType = 'string' | 'url' | 'number' | 'boolean' | 'select';
+
+/** RegisterPluginRequest — startup registration and heartbeat manifest. */
+export interface RegisterPluginRequest {
+  name: string;
+  version: string;
+  callback_url: string;
+  needs_bmc_creds?: boolean;
+  capabilities: PluginCapabilityDTO[];
+  hooks?: string[];
+}
+
+/** PluginParamDTO — one user-supplied capability parameter. */
+export interface PluginParamDTO {
+  name: string;
+  label: string;
+  type: PluginParamType;
+  required?: boolean;
+  default?: unknown;
+  placeholder?: string;
+  options?: string[];
+}
+
+/** PluginCapabilityDTO — one action exposed by a companion plugin. */
+export interface PluginCapabilityDTO {
+  id: string;
+  label: string;
+  scope: PluginScope;
+  confirm?: boolean;
+  danger?: boolean;
+  requires_tags?: string[];
+  params?: PluginParamDTO[];
+}
+
+/** PluginDTO — registry view with computed liveness. */
+export interface PluginDTO {
+  name: string;
+  version: string;
+  callback_url: string;
+  needs_bmc_creds: boolean;
+  status: PluginStatus;
+  capabilities: PluginCapabilityDTO[];
+  hooks: string[];
+  last_seen_at: string;
+}
+
+/** PluginListResponse — wraps GET /api/v1/plugins. */
+export interface PluginListResponse {
+  plugins: PluginDTO[];
+}
+
+/** PluginActionRequest — lightweight action-proxy request body. */
+export interface PluginActionRequest {
+  node_id?: string;
+  mac?: string;
+  extra?: Record<string, unknown>;
+}
+
+/** PluginActionResponse — common fields; raw plugin JSON may contain more. */
+export interface PluginActionResponse {
+  status?: string;
+  detail?: string;
 }
 
 // ---------------------------------------------------------------------------

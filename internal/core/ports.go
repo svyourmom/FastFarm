@@ -43,6 +43,21 @@ type Store interface {
 	// older than cutoff to offline (the 90s sweeper). Returns affected count.
 	MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, error)
 
+	// --- Companion plugins (migration 005, docs/PLUGINS.md) ----------------
+
+	// UpsertPlugin inserts or refreshes a plugin manifest and its heartbeat.
+	UpsertPlugin(ctx context.Context, p Plugin) (*Plugin, error)
+
+	// GetPluginByName returns a plugin manifest, or sql.ErrNoRows when unknown.
+	GetPluginByName(ctx context.Context, name string) (*Plugin, error)
+
+	// ListPlugins returns all plugin manifests ordered by name.
+	ListPlugins(ctx context.Context) ([]Plugin, error)
+
+	// DeletePlugin removes a plugin manifest, or returns sql.ErrNoRows when
+	// the plugin does not exist.
+	DeletePlugin(ctx context.Context, name string) error
+
 	// --- Clustering (migration 002, docs/PLANS/kubernetes-clustering.md) --
 
 	// CreateCluster inserts a new cluster row. The join token is generated
@@ -252,6 +267,9 @@ type NodePatch struct {
 	Hostname      *string
 	Status        *NodeStatus
 	IPAddress     *string
+	BMCIP         *string
+	BMCUser       *string
+	BMCPassword   *string // nil keeps the stored password; "" clears it
 	PinnedImageID *string // "" clears the pin
 	LastBootedID  *string
 }

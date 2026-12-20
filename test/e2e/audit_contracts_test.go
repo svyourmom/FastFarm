@@ -31,12 +31,21 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		tsName     string
 		wantFields int // sanity: catches vacuous parses
 	}{
-		{core.NodeDTO{}, "NodeDTO", 26},
+		{core.NodeDTO{}, "NodeDTO", 29},
+		{core.PatchNodeRequest{}, "PatchNodeRequest", 7},
 		{core.HardwareReport{}, "HardwareReport", 16},
 		{core.PXEHealth{}, "PXEHealth", 20},
 		{core.NodeListResponse{}, "NodeListResponse", 1},
 		{core.GitRepoListResponse{}, "GitRepoListResponse", 1},
 		{core.ErrorResponse{}, "ErrorResponse", 1},
+		// Companion plugins (docs/PLUGINS.md, migration 005).
+		{core.RegisterPluginRequest{}, "RegisterPluginRequest", 6},
+		{core.PluginParamDTO{}, "PluginParamDTO", 7},
+		{core.PluginCapabilityDTO{}, "PluginCapabilityDTO", 7},
+		{core.PluginDTO{}, "PluginDTO", 8},
+		{core.PluginListResponse{}, "PluginListResponse", 1},
+		{core.PluginActionRequest{}, "PluginActionRequest", 3},
+		{core.PluginActionResponse{}, "PluginActionResponse", 2},
 		// Built-in DHCP gateway (docs/PLANS/builtin-dhcp-gateway.md Track 0):
 		// embedded in PXEHealth under `dhcp`; no separate endpoint.
 		{core.DHCPHealthDTO{}, "DHCPHealth", 15},

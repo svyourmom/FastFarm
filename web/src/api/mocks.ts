@@ -230,6 +230,7 @@ function mkNode(n: Partial<NodeDTO> & Pick<NodeDTO, 'id' | 'mac' | 'status' | 'a
     tags: [],
     auto_tags: [],
     manual_tags: [],
+    has_bmc_password: false,
     created_at: ago(6 * DAY),
     ...n,
   };
