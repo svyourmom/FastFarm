@@ -1,6 +1,6 @@
 # FastFarm — Plugin Architecture & Contract
 
-> **Status**: 📝 **Planned** — normative architecture and wire contract for FastFarm's companion plugin system; not yet implemented.
+> **Status**: 📝 **Planned** — normative architecture and wire contract for FastFarm's companion plugin system; execution plan at [PLANS/plugins.md](./PLANS/plugins.md); not yet implemented.
 
 ---
 
