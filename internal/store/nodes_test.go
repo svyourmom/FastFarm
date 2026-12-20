@@ -267,11 +267,95 @@ func TestUpdateNodePatchSemantics(t *testing.T) {
 	}
 }
 
+func TestUpdateNodeBMCFields(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	n := mustUpsert(t, s, "aa:bb:cc:dd:ee:25")
+
+	if n.BMCIP != "" || n.BMCUser != "" || n.BMCPassword != "" {
+		t.Fatalf("fresh node has BMC values: %+v", n)
+	}
+	ip, user, password := "192.168.10.150", "root", "calvin"
+	updated, err := s.UpdateNode(ctx, n.ID, core.NodePatch{
+		BMCIP: &ip, BMCUser: &user, BMCPassword: &password,
+	})
+	if err != nil {
+		t.Fatalf("UpdateNode(set BMC fields): %v", err)
+	}
+	if updated.BMCIP != ip || updated.BMCUser != user || updated.BMCPassword != password {
+		t.Errorf("BMC fields not set: %+v", updated)
+	}
+
+	// An unrelated patch leaves every BMC field untouched.
+	hostname := "node-with-bmc"
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{Hostname: &hostname})
+	if err != nil {
+		t.Fatalf("UpdateNode(hostname only): %v", err)
+	}
+	if updated.BMCIP != ip || updated.BMCUser != user || updated.BMCPassword != password {
+		t.Errorf("nil BMC patch fields clobbered values: %+v", updated)
+	}
+
+	// Updating one BMC field preserves the other two, including the password.
+	ip = "192.168.10.151"
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{BMCIP: &ip})
+	if err != nil {
+		t.Fatalf("UpdateNode(update BMC IP): %v", err)
+	}
+	if updated.BMCIP != ip || updated.BMCUser != user || updated.BMCPassword != password {
+		t.Errorf("BMC IP-only patch changed other fields: %+v", updated)
+	}
+
+	// Explicit empty strings clear their columns without affecting the IP.
+	empty := ""
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{
+		BMCUser: &empty, BMCPassword: &empty,
+	})
+	if err != nil {
+		t.Fatalf("UpdateNode(clear BMC user/password): %v", err)
+	}
+	if updated.BMCIP != ip || updated.BMCUser != "" || updated.BMCPassword != "" {
+		t.Errorf("BMC clear semantics wrong: %+v", updated)
+	}
+
+	// Set credentials again, then clear only the IP; nil user/password keep.
+	user, password = "admin", "new-secret"
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{
+		BMCUser: &user, BMCPassword: &password,
+	})
+	if err != nil {
+		t.Fatalf("UpdateNode(reset BMC credentials): %v", err)
+	}
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{BMCIP: &empty})
+	if err != nil {
+		t.Fatalf("UpdateNode(clear BMC IP): %v", err)
+	}
+	if updated.BMCIP != "" || updated.BMCUser != user || updated.BMCPassword != password {
+		t.Errorf("BMC IP clear changed credentials: %+v", updated)
+	}
+
+	// A normalized MAC lookup scans the same persisted values.
+	byMAC, err := s.GetNodeByMAC(ctx, "AA-BB-CC-DD-EE-25")
+	if err != nil {
+		t.Fatalf("GetNodeByMAC: %v", err)
+	}
+	if byMAC.BMCIP != "" || byMAC.BMCUser != user || byMAC.BMCPassword != password {
+		t.Errorf("persisted BMC fields = %+v, want IP cleared and credentials retained", byMAC)
+	}
+}
+
 func TestUpdateNodeNotFound(t *testing.T) {
 	s := newTestStore(t)
 	host := "x"
 	if _, err := s.UpdateNode(context.Background(), "ghost", core.NodePatch{Hostname: &host}); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("UpdateNode(missing) = %v, want sql.ErrNoRows", err)
+	}
+	ip := "192.168.10.150"
+	if _, err := s.UpdateNode(context.Background(), "ghost", core.NodePatch{BMCIP: &ip}); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("UpdateNode(missing BMC patch) = %v, want sql.ErrNoRows", err)
+	}
+	if _, err := s.UpdateNode(context.Background(), "ghost", core.NodePatch{}); !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("UpdateNode(missing empty patch) = %v, want sql.ErrNoRows", err)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 // nodeColumns is the explicit column list for every nodes SELECT (order
 // matters for scanNode).
 const nodeColumns = `id, mac, system_uuid, hostname, arch, status, ip_address,
+	bmc_ip, bmc_user, bmc_password,
 	pinned_image_id, last_booted_image_id, cluster_id, cluster_role, cluster_image_id, k8s_node, k8s_ready,
 	clock_offset_ms, clock_tz, rtc_utc,
 	last_seen_at, created_at`
@@ -95,8 +96,9 @@ func (s *Store) ListNodes(ctx context.Context) ([]core.Node, error) {
 
 // UpdateNode applies the non-nil fields of patch to the node and returns the
 // updated row. A nil patch field leaves the column unchanged; PinnedImageID
-// and LastBootedID set to "" clear the reference (SQL NULL). Returns
-// sql.ErrNoRows when the node does not exist.
+// and LastBootedID set to "" clear the reference (SQL NULL). BMC fields set to
+// "" clear their stored value. Returns sql.ErrNoRows when the node does not
+// exist.
 func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch) (*core.Node, error) {
 	var sets []string
 	var args []any
@@ -112,6 +114,15 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 	}
 	if patch.IPAddress != nil {
 		add("ip_address", nullString(*patch.IPAddress))
+	}
+	if patch.BMCIP != nil {
+		add("bmc_ip", *patch.BMCIP)
+	}
+	if patch.BMCUser != nil {
+		add("bmc_user", *patch.BMCUser)
+	}
+	if patch.BMCPassword != nil {
+		add("bmc_password", *patch.BMCPassword)
 	}
 	if patch.PinnedImageID != nil {
 		add("pinned_image_id", nullString(*patch.PinnedImageID))
@@ -220,7 +231,7 @@ func scanNode(row rowScanner) (*core.Node, error) {
 		status, createdAt               string
 	)
 	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status,
-		&ipAddress, &pinned, &lastBooted,
+		&ipAddress, &n.BMCIP, &n.BMCUser, &n.BMCPassword, &pinned, &lastBooted,
 		&clusterID, &clusterRole, &clusterImageID, &k8sNode, &k8sReady,
 		&clockOffset, &clockTZ, &rtcUTC, &lastSeen, &createdAt); err != nil {
 		return nil, err
