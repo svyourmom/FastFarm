@@ -11,7 +11,7 @@ Deploy one container via Docker Compose (`network_mode: host`), PXE-boot your ma
 > **🚀 Status — Alpha / Active Hardware Testing (`x86_64` + `arm64`)**
 > Multi-arch container images publish to `ghcr.io/svyourmom/fastfarm:latest`. Verified live on `x86_64` UEFI hardware: PXE → Discovery OS → built-in `default` image → SSH key injection (`Online` + `ssh root@<ip>`), inline Web UI `Containerfile` builds, and Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).
 >
-> Mixed-arch PXE (`x86_64` + `arm64`), Time Management (`/time`), Kubernetes clustering with NVIDIA CUDA & AMD ROCm GPU operators, and opt-in 2-NIC Head-Node DHCP/NAT Mode are all merged on `main` with CI green; remaining live-hardware smoke gates are tracked in [docs/WORK_PLAN.md](docs/WORK_PLAN.md).
+> Mixed-arch PXE (`x86_64` UEFI, `x86_64` Legacy BIOS, and `arm64` UEFI), opt-in 2-NIC Head-Node DHCP/NAT Mode, and Web UI flows are verified end-to-end in automated QEMU/Linux-`netns`/Playwright CI ([e2e-heavy.yml](.github/workflows/e2e-heavy.yml)). Time Management (`/time`) and Kubernetes clustering with NVIDIA CUDA & AMD ROCm GPU operators are merged on `main`; remaining physical-hardware & GPU smoke gates are tracked in [docs/WORK_PLAN.md](docs/WORK_PLAN.md).
 
 ---
 

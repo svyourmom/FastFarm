@@ -1,6 +1,6 @@
 # Plan: Heavy CI E2E Suite (QEMU PXE + Real Linux `netns` DHCP/NAT + Playwright UI)
 
-> **Status**: 🔧 **Implemented** — Tracks A–D implemented on branch `e2e/heavy-ci`; pushing to trigger `.github/workflows/e2e-heavy.yml` and batch any exposed fixes before merging to `main`.
+> **Status**: ✅ **Merged on `main`** — All 7 heavy CI jobs passed green on run `50574937195` (`bundles` × 2, `dhcp-netns`, `ui-playwright`, `qemu-pxe` across `x86_64-uefi`, `x86_64-bios`, and `arm64-uefi`), surfacing and fixing 3 real P0 bugs before merge: Legacy BIOS `undionly.kpxe` Option 175 chainload loop, `AF_PACKET` rogue-DHCP probe on addressless NICs, and bumping `probeTimeout` from 2s → 5s to clear router 3s ping-conflict checks.
 > **Scope**: [docs/WORK_PLAN.md §5–6](../WORK_PLAN.md#5-how-to-execute-changes-modern-agent-workflow) · [docs/MIXED_ARCH_PXE.md](../MIXED_ARCH_PXE.md) · [docs/DHCP_GATEWAY.md](../DHCP_GATEWAY.md) · [.github/workflows/ci.yml](../../.github/workflows/ci.yml)
 
 ---

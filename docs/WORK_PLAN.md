@@ -230,30 +230,31 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
    - Run single-track fixes directly, or fan out multi-track features across disjoint paths in separate worktrees using the **Coordinator + Specialized Workers + Verifier** model.
    - Update normative docs in the same PR/slice whenever user-facing behavior or contracts change (`CONTRIBUTING.md` Rule 1).
 3. **Deterministic Verification Gates**:
-   - Automated: `gofmt`, `go vet ./...`, `go test -race ./...`, `./packaging/check-discovery-drift.sh`, and `npm run typecheck && npm run build` (when `web/` changes).
+   - Automated (fast CI — [.github/workflows/ci.yml](../.github/workflows/ci.yml)): `gofmt`, `go vet ./...`, `go test -race ./...`, `./packaging/check-discovery-drift.sh`, and `npm run typecheck && npm run build` (when `web/` changes).
+   - Heavy E2E CI ([.github/workflows/e2e-heavy.yml](../.github/workflows/e2e-heavy.yml), triggered on `staging` / `e2e/**` pushes and `workflow_dispatch`; [docs/PLANS/ci-heavy-e2e.md](./PLANS/ci-heavy-e2e.md)): real Linux `netns` DHCP/NAT/rogue-DHCP tests (`internal/dhcp`), Playwright headless browser smoke suite (`test/ui`), and real QEMU PXE boots across `x86_64-uefi`, `x86_64-bios`, and `arm64-uefi` (`test/qemu`).
    - **Live Hardware / VM Smoke Gate** *(required for any TFTP, iPXE, Discovery OS, initramfs, or default-image change)*:
-     - [x] `x86_64` UEFI: TFTP `OACK` → `ipxe.efi` → `autoexec.ipxe` → Discovery OS → `checkin` → `default` image → `switch_root` → `sshd` reachable
-     - [x] `x86_64` UEFI: SSH public key injection (`HealthBar` → `/boot/ssh_pubkey` → `ssh root@<ip>`) + green **Online** status verified
-     - [ ] `x86_64` Legacy BIOS (`undionly.kpxe`): full Discovery → `default` → **Online**
-     - [ ] `arm64` UEFI: full Discovery → `default` → **Online**
+     - [x] `x86_64` UEFI: TFTP `OACK` → `ipxe-x86_64.efi` → `autoexec.ipxe` → Discovery OS → `checkin` → `default-x86_64` → `switch_root` → `sshd` reachable (verified on live hardware + QEMU/KVM CI)
+     - [x] `x86_64` UEFI: SSH public key injection (`HealthBar` → `/boot/ssh_pubkey` → `ssh root@<ip>`) + green **Online** status verified (live hardware + QEMU/KVM CI)
+     - [x] `x86_64` Legacy BIOS (`undionly.kpxe` + Option 175 `autoexec.ipxe`): full Discovery → `default-x86_64` → **Online** + SSH verified via automated QEMU/KVM CI (run `50574937195`)
+     - [x] `arm64` UEFI (`ipxe-arm64.efi`): full Discovery → `default-arm64` → **Online** + SSH verified via automated QEMU CI on `ubuntu-24.04-arm` (run `50574937195`)
      - [x] Custom Containerfile / Git-synced image build → tag match → boot → **Online** (verified with `alpine-compute`, `ubuntu-24.04` LTS + `systemd`, and framebuffer `doom` via [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images))
 
 ---
 
 ## 6. Post-MVP Execution Queue
 
-### Priority 1 — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host) *(Merged — Live Gates Pending)*
-- Execution plan: [docs/PLANS/mixed-arch-pxe.md](./PLANS/mixed-arch-pxe.md) — ✅ **implemented & merged to `main`** (Tracks 0–D + review fixes `e16afdc`/`3fb2688`, CI green); user guide: [docs/MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md).
-- Decouples target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93 per-arch DHCP guidance.
-- **Remaining**: run the plan's §4 end-to-end live verification gates on real hardware/VMs (upgrade/migration, `x86_64` UEFI regression, Legacy BIOS, `arm64` UEFI cross-arch, unsupported-arch failure path, cache reuse/rollback).
+### Priority 1 — Mixed-Arch PXE (`x86_64` + `arm64` from Any Host) *(Merged — QEMU CI Verified)*
+- Execution plan: [docs/PLANS/mixed-arch-pxe.md](./PLANS/mixed-arch-pxe.md) — ✅ **implemented & merged to `main`** (Tracks 0–D + review fixes `e16afdc`/`3fb2688` + Option 175 BIOS loop-breaker, CI + heavy QEMU CI green); user guide: [docs/MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md).
+- Decouples target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93/175 per-arch DHCP guidance.
+- **Verified in Heavy CI**: `x86_64-uefi`, `x86_64-bios`, and `arm64-uefi` all boot end-to-end through Discovery → `default-<arch>` → **Online** → `ssh uname -m` in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml). Physical bare-metal `arm64` & Legacy BIOS checks remain optional hardware confirmation.
 
 ### Small v1.0 Remaining Checks & QoL
-- Complete the remaining two Smoke Gate checks: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** live boot.
+- ✅ Done: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** automated QEMU boot gates verified green in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml).
 - ✅ Done: `discovery/init` now polls `POST /api/v1/checkin` with a capped backoff (`FF_NO_IMAGE_WAIT`, default 300 s) when the checkin succeeds but no image is assigned yet, avoiding tight bootloops while `default` builds on first launch.
 
 ### v2+ Roadmap Slices (from [DESIGN_SPEC.md §9](./DESIGN_SPEC.md#9-future-roadmap-v2))
 1. **Time Management (`/time`)** — ✅ merged on `main` (PR #23): cluster time source of truth, per-node skew telemetry, stateless NTP config, opt-in hardware RTC sync (live-hardware verification gate open).
-2. **Built-In DHCP, DNS & NAT Gateway (2-NIC Head-Node Mode)** — ✅ merged on `main` (`919dd83`): opt-in (`FF_DHCP_ENABLED=true`, off by default) managed `dnsmasq` DHCPv4 + Option 93 mixed-arch PXE + DNS forwarding + scoped IPv4 NAT masquerade on an explicit isolated cluster NIC (`FF_DHCP_INTERFACE`), guarded by five fail-closed rogue-DHCP protections. Design contract: [docs/DHCP_GATEWAY.md](./DHCP_GATEWAY.md); execution plan: [docs/PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md) (live 2-NIC hardware gates open).
+2. **Built-In DHCP, DNS & NAT Gateway (2-NIC Head-Node Mode)** — ✅ merged on `main` (`919dd83` + `AF_PACKET`/5s rogue-DHCP & Option 175 fixes): opt-in (`FF_DHCP_ENABLED=true`, off by default) managed `dnsmasq` DHCPv4 + Option 93/175 mixed-arch PXE + DNS forwarding + scoped IPv4 NAT masquerade on an explicit isolated cluster NIC (`FF_DHCP_INTERFACE`), guarded by five fail-closed rogue-DHCP protections. Design contract: [docs/DHCP_GATEWAY.md](./DHCP_GATEWAY.md); execution plan: [docs/PLANS/builtin-dhcp-gateway.md](./PLANS/builtin-dhcp-gateway.md) (verified in Linux `netns` + QEMU heavy CI; physical 2-NIC hardware smoke gate open).
 3. **Kubernetes (K8s) Clustering (`/clustering`)** — Day-1 cluster bootstrapping with NVIDIA/AMD GPU Operator add-ons.
    - **Slice A (k3s MVP)**: [docs/PLANS/kubernetes-clustering.md](./PLANS/kubernetes-clustering.md) — ✅ merged on `main`; operator guide: [docs/KUBERNETES.md](./KUBERNETES.md); live-hardware verification gate (plan §4) open.
    - **Slice B (NVIDIA CUDA & AMD ROCm GPU Operators + Demo GPU Images + Website Sync)**: [docs/PLANS/kubernetes-gpu-operators.md](./PLANS/kubernetes-gpu-operators.md) — ✅ merged on `main`; operator guide: [docs/KUBERNETES.md §6](./KUBERNETES.md); live-hardware verification gate (plan §4) open.
