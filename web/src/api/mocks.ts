@@ -44,6 +44,10 @@ import type {
   NodeListResponse,
   NodeDTO,
   PatchNodeRequest,
+  PluginActionRequest,
+  PluginActionResponse,
+  PluginDTO,
+  PluginListResponse,
   PXEHealth,
   PreviewRowDTO,
   SelectionPreviewDTO,
@@ -401,6 +405,67 @@ const seedNodes: NodeDTO[] = [
     last_booted_image_name: 'default',
     last_seen_at: ago(8_000),
   }),
+];
+
+// ---------------------------------------------------------------------------
+// Fixtures — companion plugins (online node actions + offline global actions)
+// ---------------------------------------------------------------------------
+
+const seedPlugins: PluginDTO[] = [
+  {
+    name: 'redfish',
+    version: '1.0.0',
+    callback_url: 'http://127.0.0.1:8081',
+    needs_bmc_creds: true,
+    status: 'online',
+    capabilities: [
+      {
+        id: 'power.reboot',
+        label: 'Reboot (Redfish)',
+        scope: 'node',
+        confirm: true,
+        danger: true,
+      },
+      {
+        id: 'image.mount',
+        label: 'Mount Remote Image',
+        scope: 'node',
+        params: [
+          {
+            name: 'url',
+            label: 'Image URL',
+            type: 'url',
+            required: true,
+            placeholder: 'https://example.test/ubuntu.iso',
+          },
+          {
+            name: 'name',
+            label: 'Media Name',
+            type: 'string',
+            default: 'ubuntu.iso',
+          },
+        ],
+      },
+    ],
+    hooks: ['node.updated'],
+    last_seen_at: ago(5_000),
+  },
+  {
+    name: 'switch',
+    version: '0.9.0',
+    callback_url: 'http://127.0.0.1:8082',
+    needs_bmc_creds: false,
+    status: 'offline',
+    capabilities: [
+      {
+        id: 'switch.status',
+        label: 'Switch Status',
+        scope: 'global',
+      },
+    ],
+    hooks: [],
+    last_seen_at: ago(2 * HOUR),
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -973,10 +1038,14 @@ const state = {
   images: seedImages,
   repos: seedRepos,
   clusters: seedClusters,
+  plugins: seedPlugins,
   health: mkHealth(),
   settings: seedSettings,
   time: seedTimeSettings,
 };
+
+/** Write-only mock BMC secrets; never included in a NodeDTO response. */
+const bmcPasswords = new Map<string, string>();
 
 let idSeq = 100;
 const nextId = (prefix: string) => `${prefix}-${++idSeq}`;
@@ -1232,6 +1301,17 @@ export const mockApi = {
       n.manual_tags = [...new Set(patch.manual_tags.map((t) => t.toLowerCase()))];
       refreshTags(n);
     }
+    if (patch.bmc_ip !== undefined) n.bmc_ip = patch.bmc_ip;
+    if (patch.bmc_user !== undefined) n.bmc_user = patch.bmc_user;
+    if (patch.bmc_password !== undefined) {
+      if (patch.bmc_password === '') {
+        bmcPasswords.delete(id);
+        n.has_bmc_password = false;
+      } else {
+        bmcPasswords.set(id, patch.bmc_password);
+        n.has_bmc_password = true;
+      }
+    }
     n.last_seen_at = nowISO();
     return clone(n);
   },
@@ -1239,6 +1319,45 @@ export const mockApi = {
   async deleteNode(id: string): Promise<void> {
     await delay();
     state.nodes = state.nodes.filter((n) => n.id !== id);
+    bmcPasswords.delete(id);
+  },
+
+  // --- Companion plugins ---------------------------------------------------
+  async listPlugins(): Promise<PluginListResponse> {
+    await delay();
+    return clone({ plugins: state.plugins });
+  },
+
+  async deletePlugin(name: string): Promise<void> {
+    await delay();
+    state.plugins = state.plugins.filter((plugin) => plugin.name !== name);
+  },
+
+  async runPluginAction(
+    name: string,
+    capability: string,
+    body: PluginActionRequest,
+  ): Promise<PluginActionResponse> {
+    await delay();
+    const plugin = state.plugins.find((item) => item.name === name);
+    if (!plugin) throw new Error(`plugin ${name} not found`);
+    const action = plugin.capabilities.find((item) => item.id === capability);
+    if (!action) throw new Error(`capability ${capability} not found on plugin ${name}`);
+    if (plugin.status === 'offline') throw new Error(`Plugin ${name} is offline`);
+    if (action.scope === 'node' && !body.node_id && !body.mac) {
+      throw new Error('node_id or mac is required for a node-scoped plugin action');
+    }
+    const extra = body.extra ?? {};
+    for (const param of action.params ?? []) {
+      const value = extra[param.name];
+      if (param.required && (value === undefined || value === null || value === '')) {
+        throw new Error(`required plugin parameter ${param.name} is missing`);
+      }
+    }
+    return {
+      status: 'ok',
+      detail: `${action.label} completed via ${name}`,
+    };
   },
 
   // --- Images -------------------------------------------------------------

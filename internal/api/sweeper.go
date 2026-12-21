@@ -24,11 +24,12 @@ const (
 // and threshold are injectable so tests can drive a full lifecycle without
 // waiting a minute and a half.
 type OfflineSweeper struct {
-	st        core.Store
-	bus       core.EventBus
-	now       func() time.Time
-	interval  time.Duration
-	threshold time.Duration
+	st            core.Store
+	bus           core.EventBus
+	now           func() time.Time
+	interval      time.Duration
+	threshold     time.Duration
+	onNodeOffline func(core.Node)
 }
 
 // NewOfflineSweeper builds a sweeper with the production defaults (30s
@@ -62,6 +63,13 @@ func (sw *OfflineSweeper) WithThreshold(d time.Duration) *OfflineSweeper {
 // WithSweeperNow overrides the clock (tests).
 func (sw *OfflineSweeper) WithSweeperNow(fn func() time.Time) *OfflineSweeper {
 	sw.now = fn
+	return sw
+}
+
+// WithOnNodeOffline sets an optional callback invoked for each node transitioned
+// to offline. It is used to enqueue the companion plugin lifecycle hook.
+func (sw *OfflineSweeper) WithOnNodeOffline(fn func(core.Node)) *OfflineSweeper {
+	sw.onNodeOffline = fn
 	return sw
 }
 
@@ -109,8 +117,12 @@ func (sw *OfflineSweeper) SweepOnce(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	for _, n := range stale {
+		n.Status = core.StatusOffline
+		if sw.onNodeOffline != nil {
+			sw.onNodeOffline(n)
+		}
 		if sw.bus == nil {
-			break
+			continue
 		}
 		sw.bus.Publish(core.Event{
 			ID:      core.NewEventID(),

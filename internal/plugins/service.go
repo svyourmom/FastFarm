@@ -138,6 +138,9 @@ type Service struct {
 type hookJob struct {
 	event string
 	node  *core.Node
+	// tags is a pre-delete snapshot for node.deleted. Other node hooks leave it
+	// nil and resolve the current tags in the worker.
+	tags  []string
 	image *core.Image
 }
 
@@ -396,6 +399,15 @@ func (s *Service) EmitNodeHook(event string, node core.Node) {
 	s.enqueue(hookJob{event: event, node: &nodeCopy})
 }
 
+// EmitNodeHookWithTags enqueues a node lifecycle event with an immutable tag
+// snapshot. The node delete handler uses this because DeleteNode cascades the
+// tag rows before the asynchronous worker can read them.
+func (s *Service) EmitNodeHookWithTags(event string, node core.Node, tags []string) {
+	nodeCopy := node
+	tagCopy := append([]string{}, tags...)
+	s.enqueue(hookJob{event: event, node: &nodeCopy, tags: tagCopy})
+}
+
 // EmitImageHook enqueues an image lifecycle event without blocking the caller.
 func (s *Service) EmitImageHook(event string, img core.Image) {
 	imageCopy := img
@@ -447,6 +459,9 @@ func (s *Service) deliverHook(ctx context.Context, job hookJob) {
 			if err != nil {
 				s.logHookError(job.event, p.Name, err, job.node.BMCPassword)
 				continue
+			}
+			if job.tags != nil {
+				context.Tags = append([]string{}, job.tags...)
 			}
 			payload = context
 		} else if job.image != nil {

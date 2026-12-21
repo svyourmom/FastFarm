@@ -29,6 +29,9 @@ import type {
   NodeListResponse,
   NodeDTO,
   PatchNodeRequest,
+  PluginActionRequest,
+  PluginActionResponse,
+  PluginListResponse,
   PXEHealth,
   SelectionPreviewDTO,
   SettingsDTO,
@@ -69,8 +72,9 @@ async function request<T>(path: string, init?: RequestInit, raw = false): Promis
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
     try {
-      const body = (await res.json()) as ErrorResponse;
+      const body = (await res.json()) as ErrorResponse & { detail?: string };
       if (body.error) msg = body.error;
+      else if (body.detail) msg = body.detail;
     } catch {
       /* non-JSON error body */
     }
@@ -113,6 +117,30 @@ export async function patchNode(id: string, req: PatchNodeRequest): Promise<Node
 export async function deleteNode(id: string): Promise<void> {
   if (USE_MOCKS) return mockApi.deleteNode(id);
   await request<void>(`/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// --- Companion plugins -------------------------------------------------------
+
+/** GET /api/v1/plugins — registered manifests with computed liveness. */
+export async function listPlugins(): Promise<PluginListResponse> {
+  return USE_MOCKS ? mockApi.listPlugins() : request<PluginListResponse>('/plugins');
+}
+
+/** DELETE /api/v1/plugins/{name} — remove a plugin manifest (204). */
+export async function deletePlugin(name: string): Promise<void> {
+  if (USE_MOCKS) return mockApi.deletePlugin(name);
+  await request<void>(`/plugins/${encodeURIComponent(name)}`, { method: 'DELETE' });
+}
+
+/** POST /api/v1/plugins/{name}/actions/{capability} — proxy an operator action. */
+export async function runPluginAction(
+  name: string,
+  capability: string,
+  body: PluginActionRequest,
+): Promise<PluginActionResponse> {
+  return USE_MOCKS
+    ? mockApi.runPluginAction(name, capability, body)
+    : request<PluginActionResponse>(`/plugins/${encodeURIComponent(name)}/actions/${encodeURIComponent(capability)}`, jsonPost(body));
 }
 
 // --- Images -----------------------------------------------------------------

@@ -28,6 +28,7 @@ import (
 
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/k8saddons"
+	"github.com/svyourmom/fastfarm/internal/plugins"
 )
 
 // maxKubeconfigBytes mirrors the store's blob limit (D7); the handler checks
@@ -358,6 +359,7 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 		}
 		return
 	}
+	s.emitNodeHook(plugins.HookClusterAssigned, *node)
 	nodeDTO, err := s.nodeDTO(r.Context(), *node, false)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)

@@ -1,6 +1,6 @@
 # Plan: Companion Plugin System (Registry, Action Proxy, Hooks & Authoritative Node BMC)
 
-> **Status**: 📝 **Planned** — target branch `e2e/plugins`; not yet implemented.
+> **Status**: ✅ **Implemented on `e2e/plugins`** — Tracks 0 and A–D are implemented; heavy CI and live `svyourmom/farmhand` companion verification remain open.
 > **Normative Contract**: [docs/PLUGINS.md](../PLUGINS.md)
 > **Scope**: [docs/DESIGN_SPEC.md §9.6](../DESIGN_SPEC.md#96-companion-plugin-system-stateless-external-executors) · [docs/WORK_PLAN.md §6](../WORK_PLAN.md#6-post-mvp-execution-queue) · [docs/UI_LAYOUT.md §4.3](../UI_LAYOUT.md)
 

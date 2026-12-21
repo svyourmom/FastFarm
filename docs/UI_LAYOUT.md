@@ -198,6 +198,8 @@ Build status badges (Image Management):
   - **Pin Image Dropdown** (`Auto (Tag Scoring)` or any `ready` image) → `PATCH /api/v1/nodes/{id}`
   - **Disable / Enable PXE Boot** (`status: disabled` exits iPXE to local disk) → `PATCH /api/v1/nodes/{id}`
   - **Manual Tags Editor**: Auto tags shown as read-only chips; manual tags can be added/removed (`PATCH /api/v1/nodes/{id}`).
+  - **Out-of-Band / BMC Editor**: `BMC IP`, `BMC Username`, and a write-only `BMC Password` input. Saving patches the node; a configured password is represented only by `has_bmc_password: true`, with an explicit **Clear** action to send `bmc_password: ""`. Omitting a new password preserves the stored secret.
+  - **Conditional Plugins UI**: when `GET /api/v1/plugins` returns at least one manifest, a **Plugins** status/remove card shows liveness, last-seen time, and global actions; matching node capabilities appear in the inspector with tag filtering, offline-disabled buttons, confirmation, and dynamic parameter forms. With `{"plugins": []}`, the card, badges, and action buttons render nothing.
   - **Delete Node Button**: Confirmation dialog explaining *"Deleting this node removes its record and forces Discovery OS auto-re-scan on its next PXE boot."* Calls `DELETE /api/v1/nodes/{id}`.
 
 ---

@@ -1,6 +1,6 @@
 # FastFarm — Plugin Architecture & Contract
 
-> **Status**: 📝 **Planned** — normative architecture and wire contract for FastFarm's companion plugin system; execution plan at [PLANS/plugins.md](./PLANS/plugins.md); not yet implemented.
+> **Status**: ✅ **Implemented on `e2e/plugins`** — normative architecture and wire contract for FastFarm's companion plugin system; execution plan at [PLANS/plugins.md](./PLANS/plugins.md). Heavy CI and live `svyourmom/farmhand` companion verification remain open.
 
 ---
 
@@ -22,7 +22,7 @@ FastFarm supports optional, decoupled companion containers—such as Redfish/IPM
 2. **Online:** The plugin has registered and sent a heartbeat within the TTL window (`90s`).
    - Node-scoped capabilities (`scope: "node"`) appear as active action buttons in **Node Inventory** (and node row menus), filtered by each capability's optional `requires_tags`.
    - Global capabilities (`scope: "global"`) appear in a conditional **Plugins** card/drawer (rendered only when ≥1 plugin is registered).
-3. **Offline:** No heartbeat has been received within the `90s` TTL window (swept by FastFarm's existing liveness sweeper). FastFarm retains the stored manifest in SQLite, marks the plugin `offline`, greys out/disables its UI actions, and keeps the **Plugins** status card visible so outages are immediately obvious.
+3. **Offline:** No heartbeat has been received within the `90s` TTL window. FastFarm computes `offline` from `last_seen_at` on every registry read (there is no plugin database sweeper), retains the stored manifest in SQLite, greys out/disables its UI actions, and keeps the **Plugins** status card visible so outages are immediately obvious.
 4. **Removed:** Deleting a plugin via `DELETE /api/v1/plugins/{name}` (or the **Remove** button in the Plugins status card) clears its manifest from SQLite and removes its actions from the UI until it registers again.
 
 ---

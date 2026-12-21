@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/plugins"
 )
 
 // handleListNodes answers GET /api/v1/nodes: node summaries (no hardware
@@ -81,7 +82,13 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	patch := core.NodePatch{Hostname: req.Hostname, PinnedImageID: req.PinnedImageID}
+	patch := core.NodePatch{
+		Hostname:      req.Hostname,
+		PinnedImageID: req.PinnedImageID,
+		BMCIP:         req.BMCIP,
+		BMCUser:       req.BMCUser,
+		BMCPassword:   req.BMCPassword,
+	}
 
 	if req.Status != nil {
 		target := *req.Status
@@ -136,6 +143,7 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	s.emitNodeHook(plugins.HookNodeUpdated, *updated)
 	dto, err := s.nodeDTO(ctx, *updated, true)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
@@ -147,13 +155,36 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 // handleDeleteNode answers DELETE /api/v1/nodes/{id}: removes the node (and
 // cascaded reports/tags) so the next PXE boot re-runs Discovery.
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
-	if err := s.st.DeleteNode(r.Context(), r.PathValue("id")); err != nil {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	node, err := s.st.GetNodeByID(ctx, id)
+	if notFound(w, err) {
+		return
+	}
+	// Capture tags before DeleteNode cascades their rows. The worker still
+	// resolves image names asynchronously; only the tag snapshot is needed here
+	// because those rows no longer exist by delivery time.
+	var deletedTags []string
+	if s.plugins != nil {
+		if tags, tagErr := s.st.ListNodeTags(ctx, id); tagErr == nil {
+			deletedTags = make([]string, 0, len(tags))
+			for _, tag := range tags {
+				deletedTags = append(deletedTags, tag.Tag)
+			}
+		}
+	}
+	if err := s.st.DeleteNode(ctx, id); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
 		}
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
+	}
+	if deletedTags != nil {
+		s.plugins.EmitNodeHookWithTags(plugins.HookNodeDeleted, *node, deletedTags)
+	} else {
+		s.emitNodeHook(plugins.HookNodeDeleted, *node)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -198,6 +229,9 @@ func renderNodeDTO(n core.Node, tags []core.NodeTag, imageNames map[string]strin
 		Status:            n.Status,
 		Arch:              n.Arch,
 		IPAddress:         n.IPAddress,
+		BMCIP:             n.BMCIP,
+		BMCUser:           n.BMCUser,
+		HasBMCPassword:    n.BMCPassword != "",
 		SystemUUID:        n.SystemUUID,
 		PinnedImageID:     n.PinnedImageID,
 		LastBootedImageID: n.LastBootedImageID,

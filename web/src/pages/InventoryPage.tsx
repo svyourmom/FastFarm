@@ -4,15 +4,16 @@
  * here); closing the drawer clears the search param.
  */
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { deleteNode, getNode, listImages, listNodes, patchNode } from '../api/client';
-import type { NodeDTO } from '../api/types';
+import { deleteNode, getNode, listImages, listNodes, listPlugins, patchNode } from '../api/client';
+import type { NodeDTO, PluginDTO } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
 import { bytes, linkSpeed, mibToGiB, relTime } from '../lib/format';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { CopyButton } from '../components/CopyButton';
 import { IconTrash, IconX } from '../components/Icons';
+import { NodePluginActions, PluginsStatusCard } from '../components/PluginActions';
 import { NodeStatusBadge } from '../components/StatusBadge';
 import { TagList, TagPill } from '../components/TagPill';
 import { toast } from '../components/Toast';
@@ -36,15 +37,79 @@ function storage(n: NodeDTO): string {
 
 // --- Node Inspector Drawer ------------------------------------------------------
 
-function NodeDrawer({ nodeId, onClose }: { nodeId: string; onClose: () => void }) {
+function NodeDrawer({
+  nodeId,
+  plugins,
+  onPluginsChanged,
+  onClose,
+}: {
+  nodeId: string;
+  plugins: PluginDTO[];
+  onPluginsChanged: () => void;
+  onClose: () => void;
+}) {
   const { data: node, loading, refresh } = useQuery(() => getNode(nodeId), [nodeId], { pollMs: 15_000 });
   const { data: imgData } = useQuery(listImages, [], { pollMs: 30_000 });
   const [hostname, setHostname] = useState<string | null>(null);
   const [tagInput, setTagInput] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [bmcIp, setBmcIp] = useState('');
+  const [bmcUser, setBmcUser] = useState('');
+  const [bmcPassword, setBmcPassword] = useState('');
+  const [bmcConfigured, setBmcConfigured] = useState(false);
+  const [bmcSaving, setBmcSaving] = useState(false);
 
   const readyImages = (imgData?.images ?? []).filter((i) => i.build_status === 'ready' && i.enabled);
+
+  // Keep the write-only password out of the form whenever the server record
+  // changes. IP/user edits remain local while the 15-second node poll runs.
+  useEffect(() => {
+    if (!node) return;
+    setBmcIp(node.bmc_ip ?? '');
+    setBmcUser(node.bmc_user ?? '');
+    setBmcPassword('');
+    setBmcConfigured(node.has_bmc_password);
+  }, [nodeId, node?.bmc_ip, node?.bmc_user, node?.has_bmc_password]);
+
+  const saveBmc = async () => {
+    if (!node || bmcSaving) return;
+    setBmcSaving(true);
+    const patch: Parameters<typeof patchNode>[1] = {
+      bmc_ip: bmcIp,
+      bmc_user: bmcUser,
+    };
+    // An empty password means "leave the stored secret unchanged". Clear is a
+    // separate explicit action which sends the contract's empty-string clear.
+    if (bmcPassword !== '') patch.bmc_password = bmcPassword;
+    try {
+      const updated = await patchNode(nodeId, patch);
+      setBmcConfigured(updated.has_bmc_password);
+      setBmcPassword('');
+      toast('BMC settings saved', 'success');
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to save BMC settings', 'error');
+    } finally {
+      setBmcSaving(false);
+    }
+  };
+
+  const clearBmcPassword = async () => {
+    if (!node || bmcSaving) return;
+    setBmcSaving(true);
+    try {
+      await patchNode(nodeId, { bmc_password: '' });
+      setBmcPassword('');
+      setBmcConfigured(false);
+      toast('BMC password cleared', 'success');
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to clear BMC password', 'error');
+    } finally {
+      setBmcSaving(false);
+    }
+  };
 
   const apply = async (patch: Parameters<typeof patchNode>[1], msg: string) => {
     try {
@@ -221,6 +286,80 @@ function NodeDrawer({ nodeId, onClose }: { nodeId: string; onClose: () => void }
                   )}
                 </div>
               </div>
+
+              {/* Out-of-band management */}
+              <section className={section} aria-label="Out-of-Band / BMC">
+                <h3 className={sectionTitle}>Out-of-Band / BMC</h3>
+                <form
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void saveBmc();
+                  }}
+                >
+                  <div className="grid grid-cols-[90px_minmax(0,1fr)] items-center gap-2">
+                    <label htmlFor="bmc-ip" className="text-xs text-slate-500">BMC IP</label>
+                    <input
+                      id="bmc-ip"
+                      className={`${input} min-w-0`}
+                      value={bmcIp}
+                      onChange={(event) => setBmcIp(event.target.value)}
+                      placeholder="192.168.1.50"
+                      autoComplete="off"
+                    />
+                    <label htmlFor="bmc-user" className="text-xs text-slate-500">BMC Username</label>
+                    <input
+                      id="bmc-user"
+                      className={`${input} min-w-0`}
+                      value={bmcUser}
+                      onChange={(event) => setBmcUser(event.target.value)}
+                      placeholder="root"
+                      autoComplete="off"
+                    />
+                    <label htmlFor="bmc-password" className="text-xs text-slate-500">BMC Password</label>
+                    <div className="flex min-w-0 items-center gap-2">
+                      <input
+                        id="bmc-password"
+                        type="password"
+                        className={`${input} min-w-0 flex-1`}
+                        value={bmcPassword}
+                        onChange={(event) => setBmcPassword(event.target.value)}
+                        placeholder={bmcConfigured ? 'Enter a new password' : 'BMC password'}
+                        autoComplete="new-password"
+                      />
+                      {bmcConfigured && (
+                        <>
+                          <span className="shrink-0 rounded-full bg-green-500/10 px-2 py-0.5 text-[10px] font-medium text-green-400">
+                            Password configured
+                          </span>
+                          <button
+                            type="button"
+                            title="Clear stored BMC password"
+                            disabled={bmcSaving}
+                            onClick={() => void clearBmcPassword()}
+                            className="shrink-0 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                          >
+                            Clear
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                  <p className="mt-2 text-[11px] text-slate-600">
+                    The password is write-only. Saving without a new password keeps the configured secret.
+                  </p>
+                  <div className="mt-3 flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={bmcSaving}
+                      className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
+                    >
+                      {bmcSaving ? 'Saving…' : 'Save'}
+                    </button>
+                  </div>
+                </form>
+              </section>
+
+              <NodePluginActions node={node} plugins={plugins} onCompleted={onPluginsChanged} />
 
               {/* Tags */}
               <div className={section}>
@@ -412,6 +551,8 @@ export function InventoryPage() {
   const [params, setParams] = useSearchParams();
   const selected = params.get('node');
   const { data, loading } = useQuery(listNodes, [], { pollMs: 15_000 });
+  const { data: pluginData, refresh: refreshPlugins } = useQuery(listPlugins, [], { pollMs: 15_000 });
+  const plugins = pluginData?.plugins ?? [];
   const [search, setSearch] = useState('');
   const [tagFilter, setTagFilter] = useState('');
 
@@ -470,6 +611,8 @@ export function InventoryPage() {
           </select>
         </div>
       </div>
+
+      <PluginsStatusCard plugins={plugins} onChanged={refreshPlugins} />
 
       <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
         {loading && nodes.length === 0 ? (
@@ -569,7 +712,14 @@ export function InventoryPage() {
         )}
       </div>
 
-      {selected && <NodeDrawer nodeId={selected} onClose={closeDrawer} />}
+      {selected && (
+        <NodeDrawer
+          nodeId={selected}
+          plugins={plugins}
+          onPluginsChanged={refreshPlugins}
+          onClose={closeDrawer}
+        />
+      )}
     </div>
   );
 }

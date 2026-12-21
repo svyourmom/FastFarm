@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/plugins"
 )
 
 // maxRequestBody bounds JSON request bodies (hardware reports are small;
@@ -52,6 +53,7 @@ type Server struct {
 	health  core.PXEHealthProvider
 	gitSync GitSyncer
 	logRing core.LogRing
+	plugins *plugins.Service
 
 	webFS        fs.FS  // embedded SPA (nil → static serving disabled)
 	baseURL      string // fixed base for absolute asset URLs ("" → derive from request Host)
@@ -91,6 +93,10 @@ func WithLogRing(lr core.LogRing) Option { return func(s *Server) { s.logRing = 
 
 // WithGitSync wires the Git sync service backing POST /api/v1/git/sync.
 func WithGitSync(g GitSyncer) Option { return func(s *Server) { s.gitSync = g } }
+
+// WithPlugins wires the companion-plugin registry, action proxy, and lifecycle
+// hook dispatcher. Without it every /api/v1/plugins route answers 501.
+func WithPlugins(p *plugins.Service) Option { return func(s *Server) { s.plugins = p } }
 
 // WithWebFS wires the embedded SPA bundle (web.FS()). Without it, non-API
 // paths answer 404 instead of serving the UI.
@@ -172,6 +178,12 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/selection/preview", s.handleSelectionPreview)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH /api/v1/settings", s.handleUpdateSettings)
+
+	// Companion plugins (docs/PLUGINS.md §4).
+	mux.HandleFunc("POST /api/v1/plugins/register", s.handleRegisterPlugin)
+	mux.HandleFunc("GET /api/v1/plugins", s.handleListPlugins)
+	mux.HandleFunc("DELETE /api/v1/plugins/{name}", s.handleDeletePlugin)
+	mux.HandleFunc("POST /api/v1/plugins/{name}/actions/{capability}", s.handlePluginAction)
 
 	// Time management (docs/DESIGN_SPEC.md §9.8): cluster time source of
 	// truth, upstream NTP status, stateless NTP/RTC-sync settings, plus the

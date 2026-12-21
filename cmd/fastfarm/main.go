@@ -22,6 +22,7 @@ import (
 	"github.com/svyourmom/fastfarm/internal/events"
 	"github.com/svyourmom/fastfarm/internal/gitsync"
 	"github.com/svyourmom/fastfarm/internal/logring"
+	"github.com/svyourmom/fastfarm/internal/plugins"
 	"github.com/svyourmom/fastfarm/internal/pxe"
 	"github.com/svyourmom/fastfarm/internal/store"
 	"github.com/svyourmom/fastfarm/web"
@@ -74,6 +75,16 @@ func run() error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	pluginsSvc := plugins.New(st)
+	if err := pluginsSvc.Start(ctx); err != nil {
+		return fmt.Errorf("start plugin service: %w", err)
+	}
+	defer func() {
+		if err := pluginsSvc.Close(); err != nil {
+			log.Printf("fastfarm: plugin shutdown: %v", err)
+		}
+	}()
 
 	// Network auto-detection (FF_BIND_INTERFACE override honored inside).
 	// Detection failure is non-fatal: the HTTP/TFTP services still start and
@@ -188,6 +199,14 @@ func run() error {
 		builder.WithDefaultSource(defaultImageSource),
 		builder.WithBundlesDir(cfg.BundlesDir),
 		builder.WithEventBus(bus),
+		builder.WithOnBuildComplete(func(img core.Image, status core.BuildStatus) {
+			switch status {
+			case core.BuildReady:
+				pluginsSvc.EmitImageHook(plugins.HookImageReady, img)
+			case core.BuildFailed:
+				pluginsSvc.EmitImageHook(plugins.HookImageFailed, img)
+			}
+		}),
 	)
 
 	git := gitsync.New(st,
@@ -206,6 +225,7 @@ func run() error {
 		api.WithSourcesDir(cfg.SourcesDir),
 		api.WithDiscoveryDir(cfg.DiscoveryDir),
 		api.WithGitSync(git),
+		api.WithPlugins(pluginsSvc),
 	}
 	// Decision D4 (docs/PLANS/builtin-dhcp-gateway.md): with the built-in
 	// gateway active, node-facing asset URLs (iPXE scripts, checkin replies,
@@ -288,8 +308,12 @@ func run() error {
 	}
 	defer git.Stop()
 
-	// 90s offline heartbeat sweeper (docs/DESIGN_SPEC.md §3).
-	go api.NewOfflineSweeper(st, bus).Run(ctx)
+	// 90s offline heartbeat sweeper (docs/DESIGN_SPEC.md §3), with companion
+	// node.offline hooks dispatched through the bounded plugin worker pool.
+	sweeper := api.NewOfflineSweeper(st, bus).WithOnNodeOffline(func(node core.Node) {
+		pluginsSvc.EmitNodeHook(plugins.HookNodeOffline, node)
+	})
+	go sweeper.Run(ctx)
 
 	// HTTP: bind first so the banner only prints once the port is live.
 	ln, err := net.Listen("tcp", ":"+cfg.HTTPPort)

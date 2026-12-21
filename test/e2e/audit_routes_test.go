@@ -35,21 +35,17 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-17 (GPU operators, Slice B Track D): client
-	// 29 → 31 — listClusterAddons (GET) + updateClusterAddon (PUT) wired for
-	// the GPU Operators card; the Track B allowance is gone, every server
-	// route is now either client-covered or documented node-facing. Server
-	// stays at 44 (Slice B Track B added the four /addons* routes).
-	// (Previous re-audit 2026-12-17, Slice B Track B: server 40 → 44 — see
-	// git history of this file.)
-	if len(clientRoutes) != 31 {
-		t.Fatalf("parsed %d client request() routes, want 31 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-20 (companion plugins Tracks C/D): server
+	// 44 → 48 for the four plugin routes; client 31 → 34 when the plugin
+	// registry/action methods are wired into client.ts.
+	if len(clientRoutes) != 34 {
+		t.Fatalf("parsed %d client request() routes, want 34 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 44 {
-		t.Fatalf("parsed %d server routes, want 44 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 48 {
+		t.Fatalf("parsed %d server routes, want 48 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -84,6 +80,7 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 	nodeFacing := map[string]bool{ // docs/DESIGN_SPEC.md §7 "Boot & Discovery"; keys normalized
 		"GET /boot/{}":                             true,
 		"POST /api/v1/checkin":                     true,
+		"POST /api/v1/plugins/register":            true, // companion startup registration + heartbeat
 		"POST /api/v1/nodes/{}/ready":              true,
 		"GET /api/v1/nodes/{}/cluster-config":      true, // k8s agent post-boot fetch (clustering Slice A, D2)
 		"GET /api/v1/nodes/{}/time-config":         true, // node agent boot-time time config fetch (§9.8)

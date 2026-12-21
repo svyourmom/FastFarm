@@ -1,4 +1,54 @@
 import { expect, test, type Page } from '@playwright/test';
+import { createServer } from 'node:http';
+
+interface CompanionRequest {
+  path: string;
+  body: unknown;
+}
+
+/** Start a real loopback companion so the FastFarm action proxy is exercised. */
+async function startCompanion() {
+  const requests: CompanionRequest[] = [];
+  const server = createServer((req, res) => {
+    let raw = '';
+    req.setEncoding('utf8');
+    req.on('data', (chunk) => {
+      raw += chunk;
+    });
+    req.on('end', () => {
+      let body: unknown = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        res.writeHead(400, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ detail: 'invalid companion request JSON' }));
+        return;
+      }
+      requests.push({ path: req.url ?? '', body });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ status: 'ok', detail: `${req.method} ${req.url} handled` }));
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      server.off('error', reject);
+      resolve();
+    });
+  });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('companion did not bind a TCP port');
+  return {
+    url: `http://127.0.0.1:${address.port}`,
+    requests,
+    async close() {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      });
+    },
+  };
+}
 
 /**
  * Attach console/pageerror/HTTP-5xx collectors to every test page so any
@@ -154,8 +204,19 @@ test.describe('FastFarm Web UI smoke suite', () => {
     expect(firstOptionVal).toBeTruthy();
     await select.selectOption(firstOptionVal!);
 
+    const createdCluster = page.waitForResponse(
+      (response) => response.url().endsWith('/api/v1/clusters') && response.request().method() === 'POST',
+    );
     await page.getByRole('button', { name: /Create cluster/ }).click();
-    await expect(page.getByText('smoke-k8s').first()).toBeVisible();
+    expect((await createdCluster).ok()).toBeTruthy();
+
+    // Creation selects the detail ID but the list is refreshed by the next
+    // poll. Reload once so the test waits for the actual cluster card rather
+    // than matching the creation toast.
+    await page.reload();
+    const clusterCard = page.getByRole('button', { name: /smoke-k8s/ });
+    await expect(clusterCard).toBeVisible();
+    await clusterCard.click();
 
     // GPU operators section renders NVIDIA CUDA + AMD ROCm cards; enable & disable NVIDIA.
     await expect(page.getByRole('heading', { name: 'GPU operators' })).toBeVisible();
@@ -174,5 +235,190 @@ test.describe('FastFarm Web UI smoke suite', () => {
     await expect(page.getByText('Cluster "smoke-k8s" deleted')).toBeVisible();
 
     errs.assertClean();
+  });
+
+  test('Inventory BMC and companion plugin actions preserve zero-plugin state', async ({ page, request }) => {
+    const errs = trackErrors(page);
+    const mac = '52:54:00:aa:bb:42';
+    const password = 'smoke-bmc-secret-do-not-return';
+    const pluginName = 'smoke-farmhand';
+    const checkin = await request.post('/api/v1/checkin', {
+      data: {
+        mac,
+        arch: 'x86_64',
+        hostname: 'plugin-smoke-01',
+        system_uuid: '00000000-0000-0000-0000-525400aabb42',
+        manufacturer: 'QEMU',
+        product_name: 'Standard PC (Q35)',
+        cpu_model: 'Test Xeon',
+        cpu_cores: 2,
+        cpu_threads: 2,
+        memory_mib: 2048,
+        pci_devices: [],
+        nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+        block_devices: [],
+      },
+    });
+    expect(checkin.ok()).toBeTruthy();
+    const nodeID = (await checkin.json()).node_id as string;
+    const companion = await startCompanion();
+
+    try {
+      // A fresh registry must produce no plugin card, badges, or action DOM.
+      const initialPlugins = page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/plugins') && response.request().method() === 'GET',
+      );
+      await page.goto('/inventory');
+      await initialPlugins;
+      await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
+      await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
+      await expect(page.getByText('Plugin Actions', { exact: true })).toHaveCount(0);
+
+      await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
+      const inspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
+      await expect(inspector).toBeVisible();
+      const bmc = inspector.locator('section[aria-label="Out-of-Band / BMC"]');
+      await bmc.getByLabel('BMC IP', { exact: true }).fill('192.0.2.42');
+      await bmc.getByLabel('BMC Username', { exact: true }).fill('smoke-admin');
+      await bmc.getByLabel('BMC Password', { exact: true }).fill(password);
+      await bmc.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(bmc.getByText('Password configured', { exact: true })).toBeVisible();
+      await expect(bmc.getByLabel('BMC Password', { exact: true })).toHaveValue('');
+
+      const nodesResponse = await request.get('/api/v1/nodes');
+      expect(nodesResponse.ok()).toBeTruthy();
+      const nodesPayload = (await nodesResponse.json()) as {
+        nodes: Array<Record<string, unknown>>;
+      };
+      const savedNode = nodesPayload.nodes.find((node) => node.id === nodeID);
+      expect(savedNode).toBeDefined();
+      expect(savedNode?.bmc_ip).toBe('192.0.2.42');
+      expect(savedNode?.bmc_user).toBe('smoke-admin');
+      expect(savedNode?.has_bmc_password).toBe(true);
+      expect(JSON.stringify(nodesPayload)).not.toContain(password);
+      expect(JSON.stringify(nodesPayload)).not.toContain('"bmc_password"');
+
+      const manifest = {
+        name: pluginName,
+        version: '1.0.0',
+        callback_url: companion.url,
+        needs_bmc_creds: true,
+        capabilities: [
+          { id: 'node.ping', label: 'Ping Node', scope: 'node' },
+          {
+            id: 'node.configure',
+            label: 'Configure Node',
+            scope: 'node',
+            params: [
+              { name: 'hostname', label: 'Hostname', type: 'string', required: true, default: 'plugin-smoke-01' },
+              { name: 'image_url', label: 'Image URL', type: 'url', placeholder: 'https://example.test/image.iso' },
+              { name: 'retries', label: 'Retries', type: 'number', default: 2 },
+              { name: 'force', label: 'Force', type: 'boolean', default: false },
+              {
+                name: 'mode',
+                label: 'Mode',
+                type: 'select',
+                required: true,
+                default: 'safe',
+                options: ['safe', 'fast'],
+              },
+            ],
+          },
+          { id: 'cluster.refresh', label: 'Refresh Cluster', scope: 'global' },
+        ],
+        hooks: [],
+      };
+      const registered = await request.post('/api/v1/plugins/register', { data: manifest });
+      expect(registered.ok()).toBeTruthy();
+
+      const registeredPlugins = page.waitForResponse(async (response) => {
+        if (!response.url().endsWith('/api/v1/plugins') || response.request().method() !== 'GET') return false;
+        const payload = (await response.json()) as { plugins?: Array<{ name: string }> };
+        return payload.plugins?.some((plugin) => plugin.name === pluginName) ?? false;
+      });
+      await page.reload();
+      await registeredPlugins;
+
+      const card = page.locator('section[aria-label="Plugins"]');
+      await expect(card).toBeVisible();
+      await expect(card.locator('[data-plugin-name="smoke-farmhand"]').first()).toBeVisible();
+      const currentInspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
+      const ping = currentInspector.getByRole('button', { name: 'Ping Node', exact: true });
+      const configure = currentInspector.getByRole('button', { name: 'Configure Node', exact: true });
+      await expect(ping).toBeVisible();
+      await expect(configure).toBeVisible();
+
+      // Zero-parameter actions execute immediately and surface plugin detail.
+      await ping.click();
+      await expect(page.getByRole('status').filter({ hasText: 'POST /actions/node.ping handled' })).toBeVisible();
+
+      // Parameterized actions render every declared input type and submit typed values.
+      await configure.click();
+      const paramDialog = page.getByRole('dialog', { name: 'Configure Node', exact: true });
+      await expect(paramDialog).toBeVisible();
+      await expect(paramDialog.getByLabel('Hostname', { exact: true })).toBeVisible();
+      await expect(paramDialog.getByLabel('Image URL', { exact: true })).toBeVisible();
+      await expect(paramDialog.getByLabel('Retries', { exact: true })).toBeVisible();
+      await expect(paramDialog.getByLabel('Force', { exact: true })).toBeVisible();
+      await expect(paramDialog.getByLabel('Mode', { exact: true })).toBeVisible();
+      await paramDialog.getByLabel('Hostname', { exact: true }).fill('configured-node');
+      await paramDialog.getByLabel('Image URL', { exact: true }).fill('https://example.test/ubuntu.iso');
+      await paramDialog.getByLabel('Retries', { exact: true }).fill('3');
+      await paramDialog.getByLabel('Force', { exact: true }).check();
+      await paramDialog.getByLabel('Mode', { exact: true }).selectOption('fast');
+      await paramDialog.getByRole('button', { name: 'Run', exact: true }).click();
+      await expect(paramDialog).toHaveCount(0);
+      await expect(page.getByRole('status').filter({ hasText: 'POST /actions/node.configure handled' })).toBeVisible();
+
+      // The inspector is a modal overlay, so close it before using the
+      // global-actions card behind it.
+      await currentInspector.getByRole('button', { name: 'Close inspector', exact: true }).click();
+      await expect(currentInspector).toHaveCount(0);
+
+      // Global capabilities use the same proxy without a node context.
+      await card.getByRole('button', { name: 'Refresh Cluster', exact: true }).click();
+      await expect(page.getByRole('status').filter({ hasText: 'POST /actions/cluster.refresh handled' })).toBeVisible();
+
+      expect(companion.requests.map((item) => item.path)).toEqual([
+        '/actions/node.ping',
+        '/actions/node.configure',
+        '/actions/cluster.refresh',
+      ]);
+      const configureRequest = companion.requests.find((item) => item.path === '/actions/node.configure');
+      expect(configureRequest?.body).toMatchObject({
+        node_id: nodeID,
+        extra: {
+          hostname: 'configured-node',
+          image_url: 'https://example.test/ubuntu.iso',
+          retries: 3,
+          force: true,
+          mode: 'fast',
+        },
+      });
+      const globalRequest = companion.requests.find((item) => item.path === '/actions/cluster.refresh');
+      expect(globalRequest?.body).toMatchObject({ extra: {} });
+      expect(globalRequest?.body).not.toHaveProperty('node_id');
+
+      // Removal restores the strict zero-plugin UI and registry state.
+      await card.getByRole('button', { name: 'Remove', exact: true }).click();
+      const removeDialog = page.getByRole('dialog', { name: `Remove plugin ${pluginName}?`, exact: true });
+      await removeDialog.getByRole('button', { name: 'Remove', exact: true }).click();
+      await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
+      await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
+
+      // Reopen the inspector to verify that its node actions disappeared too.
+      await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
+      const finalInspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
+      await expect(finalInspector).toBeVisible();
+      await expect(finalInspector.getByText('Plugin Actions', { exact: true })).toHaveCount(0);
+      const remaining = await request.get('/api/v1/plugins');
+      expect(await remaining.json()).toEqual({ plugins: [] });
+
+      errs.assertClean();
+    } finally {
+      await companion.close();
+      await request.delete(`/api/v1/plugins/${pluginName}`).catch(() => undefined);
+      await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
+    }
   });
 });

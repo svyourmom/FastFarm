@@ -481,3 +481,61 @@ func TestBuildTeesFailureToServerLog(t *testing.T) {
 		}
 	}
 }
+
+func TestBuildCompleteCallbackReady(t *testing.T) {
+	store := &fakeStore{}
+	img := testImage()
+	var callbacks []core.BuildStatus
+	b := newTestBuilder(t, store, &fakeRunner{fn: scriptOCIPull(t)},
+		WithOnBuildComplete(func(got core.Image, status core.BuildStatus) {
+			if got.ID != img.ID || got.Name != img.Name {
+				t.Errorf("callback image = %+v, want %+v", got, img)
+			}
+			// The terminal state is persisted before the callback runs, so a
+			// plugin hook observer cannot see a ready event for a building row.
+			statuses := store.statuses()
+			if len(statuses) == 0 || statuses[len(statuses)-1] != status {
+				t.Errorf("statuses at callback = %v, want terminal status %q", statuses, status)
+			}
+			callbacks = append(callbacks, status)
+		}),
+	)
+
+	if err := b.Build(context.Background(), img, nil); err != nil {
+		t.Fatalf("Build: %v", err)
+	}
+	if len(callbacks) != 1 || callbacks[0] != core.BuildReady {
+		t.Fatalf("callback statuses = %v, want [ready]", callbacks)
+	}
+}
+
+func TestBuildCompleteCallbackFailed(t *testing.T) {
+	store := &fakeStore{}
+	runner := &fakeRunner{fn: func(_ context.Context, name string, args []string) ([]byte, error) {
+		if name == "skopeo" && len(args) > 0 && args[0] == "copy" {
+			return nil, errors.New("exit status 1")
+		}
+		return scriptOCIPull(t)(context.Background(), name, args)
+	}}
+	img := testImage()
+	var callbacks []core.BuildStatus
+	b := newTestBuilder(t, store, runner,
+		WithOnBuildComplete(func(got core.Image, status core.BuildStatus) {
+			if got.ID != img.ID || got.Name != img.Name {
+				t.Errorf("callback image = %+v, want %+v", got, img)
+			}
+			statuses := store.statuses()
+			if len(statuses) == 0 || statuses[len(statuses)-1] != status {
+				t.Errorf("statuses at callback = %v, want terminal status %q", statuses, status)
+			}
+			callbacks = append(callbacks, status)
+		}),
+	)
+
+	if err := b.Build(context.Background(), img, nil); err == nil {
+		t.Fatal("Build = nil, want failure")
+	}
+	if len(callbacks) != 1 || callbacks[0] != core.BuildFailed {
+		t.Fatalf("callback statuses = %v, want [failed]", callbacks)
+	}
+}

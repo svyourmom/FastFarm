@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
+	"github.com/svyourmom/fastfarm/internal/plugins"
 	"github.com/svyourmom/fastfarm/internal/pxe"
 )
 
@@ -141,6 +142,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		Image:   selectedImageName(sel, selected),
 		Message: msg,
 	})
+	s.emitNodeHook(plugins.HookNodeDiscovered, *node)
 
 	writeJSON(w, http.StatusOK, core.CheckinResponse{
 		NodeID: node.ID,
@@ -224,6 +226,9 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 			node.MAC, req.IP, req.Image, prev.Status, node.Status, r.RemoteAddr)
 	}
 	if prev.Status != core.StatusOnline {
+		if node.Status == core.StatusOnline {
+			s.emitNodeHook(plugins.HookNodeOnline, *node)
+		}
 		s.publish(core.Event{
 			Type:    core.EventOnline,
 			Time:    s.now(),
@@ -343,6 +348,9 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		Image:   selectedImageName(sel, selected),
 		Message: fmt.Sprintf("serving %s script to %s (%s)", kind, node.MAC, reason),
 	})
+	if kind == pxe.ScriptImage {
+		s.emitNodeHook(plugins.HookNodeBooting, *node)
+	}
 	s.serveIPXEScript(w, pxe.RenderScript(kind, disc, imgParams))
 }
 

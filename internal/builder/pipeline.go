@@ -58,7 +58,8 @@ type Builder struct {
 	// launches build the default image exactly once.
 	defaultMu sync.Mutex
 
-	now func() time.Time
+	now             func() time.Time
+	onBuildComplete func(core.Image, core.BuildStatus)
 }
 
 // compile-time contract check: Builder implements the frozen port.
@@ -83,6 +84,13 @@ func WithCommandRunner(r CommandRunner) Option {
 // events are published).
 func WithEventBus(bus core.EventBus) Option {
 	return func(b *Builder) { b.bus = bus }
+}
+
+// WithOnBuildComplete registers a callback for terminal build states. The
+// callback runs after the ready/failed state and EventBuild publication; it is
+// used to enqueue companion image hooks without coupling Builder to plugins.
+func WithOnBuildComplete(fn func(core.Image, core.BuildStatus)) Option {
+	return func(b *Builder) { b.onBuildComplete = fn }
 }
 
 // WithDefaultSource configures the built-in starter image source used by
@@ -219,6 +227,9 @@ func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line str
 		return fmt.Errorf("builder: record ready for %s: %w", img.ID, err)
 	}
 	b.publish(img, fmt.Sprintf("build ready: %s", finalDir))
+	if b.onBuildComplete != nil {
+		b.onBuildComplete(img, core.BuildReady)
+	}
 	return nil
 }
 
@@ -233,6 +244,9 @@ func (b *Builder) fail(ctx context.Context, img core.Image, lg *buildLog, cause 
 		BuildLog: strPtr(lg.text()),
 	})
 	b.publish(img, fmt.Sprintf("build failed: %v", cause))
+	if b.onBuildComplete != nil {
+		b.onBuildComplete(img, core.BuildFailed)
+	}
 	return cause
 }
 
