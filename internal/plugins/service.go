@@ -34,6 +34,13 @@ const (
 	// docs/PLANS/plugins.md D4.
 	HookWorkerCount = 4
 	HookQueueSize   = 64
+
+	// maxActionResponseBytes caps proxied companion responses (matching
+	// internal/api's 4 MiB request cap) so a misbehaving plugin cannot OOM
+	// FastFarm. maxHookDiscardBytes bounds connection-reuse body draining on
+	// lifecycle hooks.
+	maxActionResponseBytes = 4 << 20
+	maxHookDiscardBytes    = 64 << 10
 )
 
 // Lifecycle event names supported by the dispatcher.
@@ -367,9 +374,12 @@ func (s *Service) postAction(ctx context.Context, callbackURL, capabilityID stri
 		return actionHTTPError(err)
 	}
 	defer resp.Body.Close()
-	responseBody, err := io.ReadAll(resp.Body)
+	responseBody, err := io.ReadAll(io.LimitReader(resp.Body, maxActionResponseBytes+1))
 	if err != nil {
 		return actionHTTPError(err)
+	}
+	if len(responseBody) > maxActionResponseBytes {
+		return http.StatusBadGateway, nil, fmt.Errorf("%w: plugin response exceeded %d bytes", ErrBadGateway, maxActionResponseBytes)
 	}
 	// Do not interpret or re-marshal the companion response: extra fields and
 	// the exact JSON bytes are part of the proxy contract.
@@ -511,7 +521,7 @@ func (s *Service) postHook(ctx context.Context, callbackURL, event string, paylo
 		return err
 	}
 	defer resp.Body.Close()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, maxHookDiscardBytes))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		// Do not include the response body: companion errors are untrusted and
 		// may echo credentials.

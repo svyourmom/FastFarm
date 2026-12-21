@@ -416,7 +416,7 @@ services:
 
 ### 9.6 Companion Plugin System (Stateless External Executors)
 
-> **Status**: ✅ **Implemented on `e2e/plugins`** — normative architecture & wire contract at [PLUGINS.md](./PLUGINS.md). Heavy CI and live `svyourmom/farmhand` companion verification remain open.
+> **Status**: ✅ **Merged on `main`** — normative architecture & wire contract at [PLUGINS.md](./PLUGINS.md). Verified in heavy CI (run `50726487191`); live `svyourmom/farmhand` companion verification remains open.
 
 - Decoupled companion containers (e.g., Redfish/IPMI power control, switch automation, BlueField DPU configuration) register via push-based heartbeats (`POST /api/v1/plugins/register`, `30s` heartbeat / `90s` TTL) with **zero standalone impact** when no plugins are running.
 - FastFarm stays authoritative (optional `bmc_ip`, `bmc_user`, and write-only `bmc_password` live on `nodes`), so plugins run completely statelessly anywhere they can reach the target OOB/IPMI network without holding secret files.

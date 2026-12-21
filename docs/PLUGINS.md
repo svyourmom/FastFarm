@@ -1,6 +1,6 @@
 # FastFarm — Plugin Architecture & Contract
 
-> **Status**: ✅ **Implemented on `e2e/plugins`** — normative architecture and wire contract for FastFarm's companion plugin system; execution plan at [PLANS/plugins.md](./PLANS/plugins.md). Heavy CI and live `svyourmom/farmhand` companion verification remain open.
+> **Status**: ✅ **Merged on `main`** — normative architecture and wire contract for FastFarm's companion plugin system; execution plan at [PLANS/plugins.md](./PLANS/plugins.md). Verified in heavy CI (run `50726487191`, 7/7 jobs green); live `svyourmom/farmhand` companion smoke gate remains open.
 
 ---
 

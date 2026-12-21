@@ -571,3 +571,25 @@ func TestRedactSecrets(t *testing.T) {
 		t.Fatalf("redactSecrets() = %q", got)
 	}
 }
+
+func TestProxyActionRejectsOversizedResponse(t *testing.T) {
+	oversized := strings.Repeat("x", maxActionResponseBytes+16)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(oversized))
+	}))
+	defer server.Close()
+
+	st := newMemoryStore()
+	st.plugins["loud"] = core.Plugin{
+		Name: "loud", Version: "1.0.0", CallbackURL: server.URL,
+		Capabilities: []core.PluginCapability{{ID: "global.dump", Label: "Dump", Scope: core.PluginScopeGlobal}},
+		LastSeenAt:   time.Now(),
+	}
+	svc := New(st)
+	status, body, err := svc.ProxyAction(context.Background(), "loud", "global.dump", core.PluginActionRequest{})
+	if status != http.StatusBadGateway || !errors.Is(err, ErrBadGateway) || body != nil {
+		t.Fatalf("oversized response: status=%d err=%v bodyLen=%d, want 502 ErrBadGateway", status, err, len(body))
+	}
+}
