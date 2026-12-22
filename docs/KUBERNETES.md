@@ -120,12 +120,12 @@ Stateless RAM-booted nodes should not compile kernel modules in tmpfs on every r
 
 | Add-on | Mode | What it does |
 | :--- | :--- | :--- |
-| `nvidia-gpu-operator` | `preinstalled` *(default)* | `driver.enabled: false`, `toolkit.enabled: true` — uses the driver baked into the `k8s-nvidia-x86_64` image (Ubuntu 24.04 `nvidia-headless-no-dkms-580-open` / `nvidia-utils-580`, prebuilt kernel modules, zero runtime DKMS). |
-| `nvidia-gpu-operator` | `operator` | `driver.enabled: true` — the operator compiles/installs its own driver (needs kernel headers; for vanilla Ubuntu nodes). |
+| `nvidia-gpu-operator` | `preinstalled` *(default)* | `driver.enabled: false`, `toolkit.enabled: false` — uses the driver and `nvidia-container-toolkit` baked into the `k8s-nvidia-x86_64` image (Ubuntu 24.04 `nvidia-headless-no-dkms-580-open` / `nvidia-utils-580`, prebuilt kernel modules, zero runtime DKMS). The image sets `FF_K3S_DEFAULT_RUNTIME=nvidia`, so k3s detects the runtime at startup without reloading containerd. |
+| `nvidia-gpu-operator` | `operator` | `driver.enabled: true`, `toolkit.enabled: true` — the operator compiles/installs its own driver and runs the toolkit daemonset (needs kernel headers; for vanilla Ubuntu nodes). |
 | `amd-gpu-operator` | `in-tree` *(default)* | `deviceConfig.spec.driver.enable: false`, `blacklist: false` — uses Ubuntu's in-tree `amdgpu` + firmware from `k8s-rocm-x86_64`. |
 | `amd-gpu-operator` | `kmm` | `driver.enable: true` — out-of-tree ROCm DKMS build (for Instinct GPUs needing the Kernel Module Middleware). |
 
-The NVIDIA manifest bakes k3s-safe `toolkit.env` defaults (`CONTAINERD_CONFIG=/var/lib/rancher/k3s/agent/etc/containerd/config.toml`, `CONTAINERD_SOCKET=/run/k3s/containerd/containerd.sock`, `CONTAINERD_RUNTIME_CLASS=nvidia`, `CONTAINERD_SET_AS_DEFAULT=true`) so the toolkit patches k3s's containerd instead of the ignored `/etc/containerd/config.toml` (D2). Enabling **AMD** auto-renders a pinned `cert-manager` prerequisite in the same bundle (its webhooks crashloop without it).
+Operator-managed NVIDIA mode bakes k3s-safe `toolkit.env` defaults (`CONTAINERD_CONFIG=/var/lib/rancher/k3s/agent/etc/containerd/config.toml`, `CONTAINERD_SOCKET=/run/k3s/containerd/containerd.sock`, `CONTAINERD_RUNTIME_CLASS=nvidia`, `CONTAINERD_SET_AS_DEFAULT=true`) so the toolkit patches k3s's containerd instead of the ignored `/etc/containerd/config.toml` (D2). Preinstalled mode deliberately omits that daemonset configuration: the dedicated image contains the toolkit and opts into k3s's native runtime detection with `FF_K3S_DEFAULT_RUNTIME=nvidia`. Enabling **AMD** auto-renders a pinned `cert-manager` prerequisite in the same bundle (its webhooks crashloop without it).
 
 ### Smoke tests
 
@@ -192,7 +192,7 @@ A per-row `chart_version` override (`PUT /api/v1/clusters/{id}/addons/{addon_id}
 | Node boots a non-k8s image | Its pin was changed or deleted with the cluster. Re-assign it (assignment re-pins) or pin manually in Images. |
 | kubeconfig button disabled | The CP has not uploaded yet (`409` by design). Wait for CP **Online** + k3s start, or check the CP console. |
 | GPU operator stuck `pending`/`installing` | The CP `k8s-agent` reconciler pulls the manifest every `FF_K8S_ADDON_SYNC_SEC` (30 s). Check the CP console for `addon` log lines; if it says `curl not found` the node is booting an image without curl (use `k8s-nvidia-x86_64`/`k8s-rocm-x86_64`, or add curl to a custom image) — the reconciler disables add-ons and warns. |
-| NVIDIA pods `ContainerIllegal` / no `nvidia.com/gpu` capacity | The toolkit patched the wrong containerd config. Ensure `driver_mode=preinstalled` with the `k8s-nvidia-x86_64` image (k3s `toolkit.env` defaults are baked in); a custom image must keep k3s's containerd socket at `/run/k3s/containerd/containerd.sock`. |
+| NVIDIA pods `ContainerIllegal` / no `nvidia.com/gpu` capacity | The runtime is missing or k3s was started without it. Ensure `driver_mode=preinstalled` with the current `k8s-nvidia-x86_64` image, which bakes `nvidia-container-toolkit` and sets `FF_K3S_DEFAULT_RUNTIME=nvidia`; a custom image must bake the toolkit and set the same agent knob (or retain the operator-managed k3s containerd socket at `/run/k3s/containerd/containerd.sock`). |
 | Worker boots GPU image but `nvidia-smi` missing | The node has a Pascal/Volta GPU — the `580-open` driver only supports Turing and newer. Rebuild `k8s-nvidia-x86_64` with `--build-arg FF_NVIDIA_FLAVOR=580` (see fastfarm-images README). |
 | AMD operator `degraded`, webhooks crashloop | `cert-manager` is still installing — FastFarm auto-renders it as a prerequisite; wait for `fastfarm-cert-manager` to be ready, then AMD reconciles. |
 | AMD pods find no `/dev/kfd` / permission denied | The `amdgpu` module or firmware is missing. Use the `k8s-rocm-x86_64` image (copies `/lib/firmware/amdgpu`); confirm `/dev/kfd` + `/dev/dri/renderD*` exist on the node. |
@@ -208,6 +208,7 @@ A per-row `chart_version` override (`PUT /api/v1/clusters/{id}/addons/{addon_id}
 | `FF_CLUSTER_CONFIG_URL` | derived | full cluster-config URL override (tests) |
 | `FF_KUBECONFIG_FILE` | `/etc/rancher/k3s/k3s.yaml` | kubeconfig path the CP waits for |
 | `FF_K3S_BIN` | `k3s` (image installs `/usr/local/bin/k3s`) | k3s binary override |
+| `FF_K3S_DEFAULT_RUNTIME` | empty | optional containerd default runtime passed to both k3s server and agent; the NVIDIA image sets it to `nvidia` |
 | `FF_K8S_ADDON_RUNS` | `0` | CP add-on reconcile iterations; `0` = forever (workers ignore this) |
 | `FF_K8S_ADDON_SYNC_SEC` | `30` | CP add-on manifest poll interval (seconds) |
 | `FF_K3S_MANIFEST_DIR` | `/var/lib/rancher/k3s/server/manifests` | k3s auto-import dir the reconciler writes `fastfarm-addons.yaml` into |

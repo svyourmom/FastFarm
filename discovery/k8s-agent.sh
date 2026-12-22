@@ -53,6 +53,7 @@
 #   FF_K8S_CP_WAIT_SEC     worker: max seconds to wait for cp_endpoint (default 600)
 #   FF_KUBECONFIG_FILE     kubeconfig path k3s server writes (default /etc/rancher/k3s/k3s.yaml)
 #   FF_K3S_BIN             k3s binary (default: k3s on PATH; the image installs /usr/local/bin/k3s)
+#   FF_K3S_DEFAULT_RUNTIME optional containerd default runtime (for example nvidia)
 #   FF_NODE_NAME           k3s node name + hostname (default: ff-<last 6 MAC hex chars>)
 #   FF_K3S_LOG_DIR         directory for the k3s server/agent log files (default /var/log)
 #   FF_K3S_MANIFEST_DIR    k3s server manifest dir the add-on bundle is
@@ -145,6 +146,7 @@ kubeconfig_file="${FF_KUBECONFIG_FILE:-$(cmdline_arg FF_KUBECONFIG_FILE)}"
 [ -n "$kubeconfig_file" ] || kubeconfig_file=/etc/rancher/k3s/k3s.yaml
 k3s_bin="${FF_K3S_BIN:-$(cmdline_arg FF_K3S_BIN)}"
 [ -n "$k3s_bin" ] || k3s_bin=k3s
+default_runtime="${FF_K3S_DEFAULT_RUNTIME:-$(cmdline_arg FF_K3S_DEFAULT_RUNTIME)}"
 addon_sync_sec=$(num_or 30 "${FF_K8S_ADDON_SYNC_SEC:-$(cmdline_arg FF_K8S_ADDON_SYNC_SEC)}")
 addon_runs=$(num_or 0 "${FF_K8S_ADDON_RUNS:-$(cmdline_arg FF_K8S_ADDON_RUNS)}")
 manifest_dir="${FF_K3S_MANIFEST_DIR:-$(cmdline_arg FF_K3S_MANIFEST_DIR)}"
@@ -484,6 +486,9 @@ control-plane)
     echo "k8s-agent: launching k3s server as $node_name (log: $log_dir/k3s-server.log)"
     mkdir -p "$log_dir"
     set -- server --token "$token" --node-name "$node_name" --write-kubeconfig-mode 644
+    if [ -n "$default_runtime" ]; then
+        set -- "$@" --default-runtime "$default_runtime"
+    fi
     if [ -n "$ip_addr" ]; then
         set -- "$@" --tls-san "$ip_addr" --node-ip "$ip_addr"
     fi
@@ -522,6 +527,9 @@ worker)
     echo "k8s-agent: launching k3s agent as $node_name --server $cp_endpoint (log: $log_dir/k3s-agent.log)"
     mkdir -p "$log_dir"
     set -- agent --server "$cp_endpoint" --token "$token" --node-name "$node_name"
+    if [ -n "$default_runtime" ]; then
+        set -- "$@" --default-runtime "$default_runtime"
+    fi
     if [ -n "$ip_addr" ]; then
         set -- "$@" --node-ip "$ip_addr"
     fi

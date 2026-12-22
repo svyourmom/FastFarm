@@ -266,8 +266,9 @@ type AddonDriverMode string
 
 const (
 	// DriverModePreinstalled (NVIDIA default) expects the host image to ship
-	// the NVIDIA driver; the operator runs with driver.enabled=false and
-	// toolkit.enabled=true.
+	// the NVIDIA driver and container toolkit; the operator runs with
+	// driver.enabled=false and toolkit.enabled=false because k3s detects the
+	// baked-in runtime at startup.
 	DriverModePreinstalled AddonDriverMode = "preinstalled"
 	// DriverModeOperator (NVIDIA) lets the operator build and manage the
 	// driver (driver.enabled=true) — for nodes with kernel headers but no

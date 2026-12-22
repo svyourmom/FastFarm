@@ -149,31 +149,19 @@ func TestRenderNvidiaPreinstalled(t *testing.T) {
 		t.Fatalf("unexpected targetNamespace/createNamespace: %v / %v", spec["targetNamespace"], spec["createNamespace"])
 	}
 	values := parseValues(t, spec["valuesContent"].(string))
-	// D3: preinstalled => driver.enabled false, toolkit.enabled true.
+	// D3: preinstalled => driver.enabled false and no toolkit daemonset.
+	// The GPU image bakes the toolkit in and k3s detects its runtime at
+	// startup; running this daemonset would reload containerd after boot.
 	driver := values["driver"].(map[string]any)
 	if driver["enabled"] != false {
 		t.Fatalf("preinstalled must set driver.enabled=false, got %v", driver["enabled"])
 	}
 	toolkit := values["toolkit"].(map[string]any)
-	if toolkit["enabled"] != true {
-		t.Fatalf("preinstalled must set toolkit.enabled=true, got %v", toolkit["enabled"])
+	if toolkit["enabled"] != false {
+		t.Fatalf("preinstalled must set toolkit.enabled=false, got %v", toolkit["enabled"])
 	}
-	// D2: k3s containerd wiring.
-	env := toolkit["env"].([]any)
-	if len(env) != 4 {
-		t.Fatalf("expected 4 toolkit env vars, got %d", len(env))
-	}
-	wantEnv := map[string]string{
-		"CONTAINERD_CONFIG":         "/var/lib/rancher/k3s/agent/etc/containerd/config.toml",
-		"CONTAINERD_SOCKET":         "/run/k3s/containerd/containerd.sock",
-		"CONTAINERD_RUNTIME_CLASS":  "nvidia",
-		"CONTAINERD_SET_AS_DEFAULT": "true",
-	}
-	for _, e := range env {
-		em := e.(map[string]any)
-		if want, ok := wantEnv[em["name"].(string)]; !ok || em["value"] != want {
-			t.Fatalf("unexpected toolkit env var %v", em)
-		}
+	if _, ok := toolkit["env"]; ok {
+		t.Fatalf("preinstalled must not configure the toolkit daemonset env: %v", toolkit["env"])
 	}
 }
 
@@ -192,6 +180,23 @@ func TestRenderNvidiaOperator(t *testing.T) {
 	toolkit := values["toolkit"].(map[string]any)
 	if toolkit["enabled"] != true {
 		t.Fatalf("operator mode must keep toolkit.enabled=true, got %v", toolkit["enabled"])
+	}
+	// D2: operator-managed mode retains the k3s containerd wiring.
+	env := toolkit["env"].([]any)
+	if len(env) != 4 {
+		t.Fatalf("expected 4 toolkit env vars, got %d", len(env))
+	}
+	wantEnv := map[string]string{
+		"CONTAINERD_CONFIG":         "/var/lib/rancher/k3s/agent/etc/containerd/config.toml",
+		"CONTAINERD_SOCKET":         "/run/k3s/containerd/containerd.sock",
+		"CONTAINERD_RUNTIME_CLASS":  "nvidia",
+		"CONTAINERD_SET_AS_DEFAULT": "true",
+	}
+	for _, e := range env {
+		em := e.(map[string]any)
+		if want, ok := wantEnv[em["name"].(string)]; !ok || em["value"] != want {
+			t.Fatalf("unexpected toolkit env var %v", em)
+		}
 	}
 }
 
@@ -286,8 +291,9 @@ func TestRenderBothOperators(t *testing.T) {
 }
 
 func TestRenderValuesDeepMerge(t *testing.T) {
-	// User override must not wipe the baked-in k3s toolkit.env (risk table),
-	// while unrelated user keys land on top of the defaults.
+	// Operator mode: a user override must not wipe the baked-in k3s
+	// toolkit.env (risk table), while unrelated user keys land on top of the
+	// defaults.
 	user := `
 monitoring:
   enabled: true
@@ -296,7 +302,7 @@ toolkit:
     - name: CUSTOM_VAR
       value: custom
 `
-	manifest, _, err := Render([]core.ClusterAddon{nvidiaAddon(core.DriverModePreinstalled, user)})
+	manifest, _, err := Render([]core.ClusterAddon{nvidiaAddon(core.DriverModeOperator, user)})
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -308,8 +314,8 @@ toolkit:
 		t.Fatal("user key monitoring.enabled not merged")
 	}
 	driver := values["driver"].(map[string]any)
-	if driver["enabled"] != false {
-		t.Fatal("default driver.enabled=false must survive user override")
+	if driver["enabled"] != true {
+		t.Fatal("default driver.enabled=true must survive user override")
 	}
 	toolkit := values["toolkit"].(map[string]any)
 	if toolkit["enabled"] != true {

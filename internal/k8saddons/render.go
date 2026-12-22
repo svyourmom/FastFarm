@@ -78,9 +78,11 @@ const (
 	envCertManagerRep = "FF_HELM_CERTMANAGER_REPO"
 )
 
-// k3s containerd wiring for the NVIDIA toolkit (D2): k3s keeps its containerd
-// config under /var/lib/rancher/k3s and the toolkit must patch THAT config,
-// not /etc/containerd — the #1 real-world k3s GPU pitfall.
+// k3s containerd wiring for the operator-managed NVIDIA toolkit (D2): k3s
+// keeps its containerd config under /var/lib/rancher/k3s and the toolkit must
+// patch THAT config, not /etc/containerd — the #1 real-world k3s GPU pitfall.
+// Preinstalled-driver images bake the toolkit in and configure k3s directly,
+// so they must not run the toolkit daemonset (which would reload containerd).
 var nvidiaToolkitEnv = []any{
 	map[string]any{"name": "CONTAINERD_CONFIG", "value": "/var/lib/rancher/k3s/agent/etc/containerd/config.toml"},
 	map[string]any{"name": "CONTAINERD_SOCKET", "value": "/run/k3s/containerd/containerd.sock"},
@@ -202,21 +204,28 @@ func chartVersionOrPinned(override, pinned string) string {
 	return pinned
 }
 
-// nvidiaDoc renders the NVIDIA HelmChart with the k3s containerd wiring
-// (D2) and driver-mode defaults (D3), plus any user values deep-merged on
-// top (risk: user override must not wipe toolkit.env).
+// nvidiaDoc renders the NVIDIA HelmChart with driver-mode defaults (D3),
+// plus any user values deep-merged on top (risk: user override must not wipe
+// toolkit.env). Operator-managed mode retains the k3s containerd wiring (D2).
+// Preinstalled-driver images already contain the toolkit and let k3s detect
+// its runtime at startup; running the toolkit daemonset there would patch and
+// reload containerd after k3s has started.
 func nvidiaDoc(a core.ClusterAddon) (map[string]any, error) {
 	if !a.DriverMode.ValidFor(core.AddonNvidiaGPU) {
 		return nil, fmt.Errorf("k8saddons: nvidia: driver mode %q not valid for %s", a.DriverMode, core.AddonNvidiaGPU)
 	}
+	operatorManaged := a.DriverMode == core.DriverModeOperator
+	toolkit := map[string]any{
+		"enabled": operatorManaged,
+	}
+	if operatorManaged {
+		toolkit["env"] = nvidiaToolkitEnv
+	}
 	defaults := map[string]any{
 		"driver": map[string]any{
-			"enabled": a.DriverMode == core.DriverModeOperator,
+			"enabled": operatorManaged,
 		},
-		"toolkit": map[string]any{
-			"enabled": true,
-			"env":     nvidiaToolkitEnv,
-		},
+		"toolkit": toolkit,
 	}
 	values, err := renderValues(defaults, a.ValuesYAML)
 	if err != nil {

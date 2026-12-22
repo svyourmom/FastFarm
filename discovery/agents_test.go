@@ -749,9 +749,10 @@ func TestK8sAgentUnknownRoleExits(t *testing.T) {
 
 func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing.T) {
 	// Non-dry-run control-plane test using a fake k3s binary: verifies that
-	// k3s server receives --token, --tls-san, --node-ip, and a unique
-	// --node-name, and that upload_kubeconfig rewrites 127.0.0.1:6443 to the
-	// node's LAN IP and uploads via curl/wget without BusyBox --post-file.
+	// k3s server receives --token, --tls-san, --node-ip, the optional default
+	// runtime, and a unique --node-name, and that upload_kubeconfig rewrites
+	// 127.0.0.1:6443 to the node's LAN IP and uploads via curl/wget without
+	// BusyBox --post-file.
 	cs := newClusterTestServer(t,
 		[]int{http.StatusOK},
 		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
@@ -778,6 +779,7 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 		"FF_K8S_POLL_BASE_SEC=0",
 		"FF_K8S_POLL_MAX_SEC=0",
 		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_DEFAULT_RUNTIME=nvidia",
 		"FF_K3S_LOG_DIR="+tmp,
 		"FF_KUBECONFIG_FILE="+kcFile,
 		// One reconciler tick (unscripted manifests answer 204) so the CP
@@ -798,6 +800,7 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 		"--node-name ff-aabb15",
 		"--tls-san 10.0.0.55",
 		"--node-ip 10.0.0.55",
+		"--default-runtime nvidia",
 		"--write-kubeconfig-mode 644",
 	} {
 		if !strings.Contains(gotArgs, want) {
