@@ -330,6 +330,28 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A pre-seeded row has no architecture until Discovery reports it. Serve
+	// Discovery using the client-reported architecture, never an image selected
+	// with an empty architecture. Disabled is excluded first: the common path
+	// below renders ScriptExit, so it can never turn into Discovery OS.
+	if node.Status != core.StatusDisabled && node.Arch == "" {
+		disc, ok := s.resolveDiscovery(requestedArch, base)
+		if !ok {
+			s.serveArchMissing(w, r, mac, requestedArch)
+			return
+		}
+		log.Printf("boot: GET /boot/%s -> discovery (pre-seeded MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
+		s.publish(core.Event{
+			Type:    core.EventDiscovery,
+			Time:    s.now(),
+			NodeID:  node.ID,
+			MAC:     mac,
+			Message: fmt.Sprintf("pre-seeded MAC %s booted into Discovery OS", mac),
+		})
+		s.serveIPXEScript(w, pxe.RenderScript(pxe.ScriptDiscovery, disc, pxe.ImageParams{}))
+		return
+	}
+
 	// Known node: choose the desired image across pending/building/ready
 	// states. Ready artifacts boot immediately; a pending or building winner
 	// gets a bounded wait-and-retry script instead of the wrong OS.

@@ -93,6 +93,10 @@ func (s *Server) handleCreateImage(w http.ResponseWriter, r *http.Request) {
 		created = updated
 	}
 
+	if err := s.resolvePendingPinsAndQueue(r.Context(), *created); err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
 	writeJSON(w, http.StatusCreated, s.imageDTO(*created))
 }
 
@@ -158,6 +162,16 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 	updated, err := s.st.UpdateImage(ctx, id, patch)
 	if notFound(w, err) {
 		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	if updated.Name != existing.Name {
+		if err := s.resolvePendingPinsAndQueue(ctx, *updated); err != nil {
+			writeError(w, http.StatusInternalServerError, "%v", err)
+			return
+		}
 	}
 	writeJSON(w, http.StatusOK, s.imageDTO(*updated))
 }

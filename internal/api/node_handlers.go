@@ -83,11 +83,16 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 	}
 
 	patch := core.NodePatch{
-		Hostname:      req.Hostname,
-		PinnedImageID: req.PinnedImageID,
-		BMCIP:         req.BMCIP,
-		BMCUser:       req.BMCUser,
-		BMCPassword:   req.BMCPassword,
+		Hostname:           req.Hostname,
+		PinnedImageID:      req.PinnedImageID,
+		PendingPinnedImage: req.PendingPinnedImage,
+		BMCIP:              req.BMCIP,
+		BMCUser:            req.BMCUser,
+		BMCPassword:        req.BMCPassword,
+	}
+	if req.PinnedImageID != nil && req.PendingPinnedImage == nil {
+		clearPending := ""
+		patch.PendingPinnedImage = &clearPending
 	}
 
 	if req.Status != nil {
@@ -230,30 +235,31 @@ func (s *Server) nodeDTO(ctx context.Context, n core.Node, withHardware bool) (c
 // image ids simply leave the name fields empty.
 func renderNodeDTO(n core.Node, tags []core.NodeTag, imageNames map[string]string) core.NodeDTO {
 	dto := core.NodeDTO{
-		ID:                n.ID,
-		MAC:               n.MAC,
-		Hostname:          n.Hostname,
-		Status:            n.Status,
-		Arch:              n.Arch,
-		IPAddress:         n.IPAddress,
-		BMCIP:             n.BMCIP,
-		BMCUser:           n.BMCUser,
-		HasBMCPassword:    n.BMCPassword != "",
-		SystemUUID:        n.SystemUUID,
-		PinnedImageID:     n.PinnedImageID,
-		LastBootedImageID: n.LastBootedImageID,
-		ClusterID:         n.ClusterID,
-		ClusterRole:       n.ClusterRole,
-		K8sNode:           n.K8sNode,
-		K8sReady:          n.K8sReady,
-		ClockOffsetMS:     n.ClockOffsetMS,
-		ClockTZ:           n.ClockTZ,
-		RTCUtc:            n.RTCUtc,
-		LastSeenAt:        n.LastSeenAt,
-		CreatedAt:         n.CreatedAt,
-		Tags:              []string{},
-		AutoTags:          []string{},
-		ManualTags:        []string{},
+		ID:                 n.ID,
+		MAC:                n.MAC,
+		Hostname:           n.Hostname,
+		Status:             n.Status,
+		Arch:               n.Arch,
+		IPAddress:          n.IPAddress,
+		BMCIP:              n.BMCIP,
+		BMCUser:            n.BMCUser,
+		HasBMCPassword:     n.BMCPassword != "",
+		SystemUUID:         n.SystemUUID,
+		PinnedImageID:      n.PinnedImageID,
+		PendingPinnedImage: n.PendingPinnedImage,
+		LastBootedImageID:  n.LastBootedImageID,
+		ClusterID:          n.ClusterID,
+		ClusterRole:        n.ClusterRole,
+		K8sNode:            n.K8sNode,
+		K8sReady:           n.K8sReady,
+		ClockOffsetMS:      n.ClockOffsetMS,
+		ClockTZ:            n.ClockTZ,
+		RTCUtc:             n.RTCUtc,
+		LastSeenAt:         n.LastSeenAt,
+		CreatedAt:          n.CreatedAt,
+		Tags:               []string{},
+		AutoTags:           []string{},
+		ManualTags:         []string{},
 	}
 	for _, t := range tags {
 		switch t.Source {

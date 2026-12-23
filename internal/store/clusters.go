@@ -288,14 +288,16 @@ func (s *Store) AssignClusterNode(ctx context.Context, clusterID, mac string, ro
 
 	// Set membership (recording the effective image for pin rollback on
 	// unassign), clear stale k8s state, and pin to the effective image when
-	// there is one (COALESCE keeps any existing pin otherwise).
+	// there is one (COALESCE keeps any existing pin otherwise). A concrete
+	// cluster pin also replaces any pending image-name pin.
 	if _, err := tx.ExecContext(ctx, `
 		UPDATE nodes SET
 			cluster_id = ?, cluster_role = ?, cluster_image_id = ?,
 			k8s_node = NULL, k8s_ready = 0,
-			pinned_image_id = COALESCE(?, pinned_image_id)
+			pinned_image_id = COALESCE(?, pinned_image_id),
+			pending_pinned_image = CASE WHEN ? IS NOT NULL THEN '' ELSE pending_pinned_image END
 		WHERE id = ?`,
-		clusterID, string(role), nullString(effectiveImage), nullString(effectiveImage), nodeID); err != nil {
+		clusterID, string(role), nullString(effectiveImage), nullString(effectiveImage), nullString(effectiveImage), nodeID); err != nil {
 		return nil, fmt.Errorf("store: assign node %s: %w", nmac, err)
 	}
 	if err := tx.Commit(); err != nil {

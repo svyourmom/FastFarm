@@ -130,12 +130,22 @@ func newHarness(t *testing.T) *harness {
 	}
 	t.Cleanup(buildQueue.Close)
 
-	// Real gitsync service; no repos are registered, so its poll loop is
-	// idle. Started/stopped like main.go does. Git sync registers recipes
-	// lazily; builds are driven by the shared queue below.
+	// Real gitsync service with the same post-sync pending-pin and demand
+	// reconciliation order as cmd/fastfarm/main.go. The server is assigned
+	// before any test registers a repository and triggers a sync.
+	var srv *api.Server
 	gs := gitsync.New(st,
 		gitsync.WithEventBus(bus),
 		gitsync.WithWorkDir(filepath.Join(dataDir, "git")),
+		gitsync.WithOnSyncComplete(func(ctx context.Context, synced []core.Image) {
+			if srv == nil {
+				return
+			}
+			if err := srv.ResolvePendingPinsForImages(ctx, synced); err != nil {
+				t.Logf("api: resolve pending inventory pins after Git sync: %v", err)
+			}
+			srv.ReconcilePendingBuilds(ctx)
+		}),
 	)
 	if err := gs.Start(ctx); err != nil {
 		t.Fatalf("gitsync.Start: %v", err)
@@ -201,7 +211,7 @@ func newHarness(t *testing.T) *harness {
 		Counters:        h.counters,
 	})
 
-	h.srv = api.NewServer(st, bus,
+	srv = api.NewServer(st, bus,
 		api.WithBuilder(bld),
 		api.WithBuildQueue(buildQueue),
 		api.WithHostArch(core.HostArch()),
@@ -212,6 +222,7 @@ func newHarness(t *testing.T) *harness {
 		api.WithGitSync(gs),
 		api.WithBaseURL(h.baseURL),
 	)
+	h.srv = srv
 
 	h.httpSrv = &http.Server{Handler: h.srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
 	h.client = &http.Client{Timeout: 10 * time.Second}

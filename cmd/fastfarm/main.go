@@ -221,8 +221,11 @@ func run() error {
 	git := gitsync.New(st,
 		gitsync.WithEventBus(bus),
 		gitsync.WithWorkDir(cfg.GitWorkDir),
-		gitsync.WithOnSyncComplete(func(ctx context.Context, _ []core.Image) {
+		gitsync.WithOnSyncComplete(func(ctx context.Context, synced []core.Image) {
 			if srv != nil {
+				if err := srv.ResolvePendingPinsForImages(ctx, synced); err != nil {
+					log.Printf("api: resolve pending inventory pins after Git sync: %v", err)
+				}
 				srv.ReconcilePendingBuilds(ctx)
 			}
 		}),

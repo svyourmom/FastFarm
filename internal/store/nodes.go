@@ -129,6 +129,12 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 	}
 	if patch.PinnedImageID != nil {
 		add("pinned_image_id", nullString(*patch.PinnedImageID))
+		if patch.PendingPinnedImage == nil {
+			// A concrete pin replaces the pending name representation. An
+			// explicitly supplied pending value still takes precedence, matching
+			// the node PATCH API's patch-precedence contract.
+			add("pending_pinned_image", "")
+		}
 	}
 	if patch.PendingPinnedImage != nil {
 		add("pending_pinned_image", *patch.PendingPinnedImage)

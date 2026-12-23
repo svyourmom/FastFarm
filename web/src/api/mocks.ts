@@ -37,6 +37,7 @@ import type {
   GitRepo,
   GitRepoListResponse,
   HardwareReport,
+  InventoryImportResultDTO,
   ImageDTO,
   ImageLogsDTO,
   LogLine,
@@ -1064,6 +1065,222 @@ let idSeq = 100;
 const nextId = (prefix: string) => `${prefix}-${++idSeq}`;
 const nowISO = () => new Date().toISOString();
 
+// --- Portable inventory fixtures ------------------------------------------------
+
+interface MockInventoryEntry {
+  mac: string;
+  hostname: string;
+  manualTags: string[];
+  pinnedImage: string;
+  disabled: boolean;
+  bmc: { ip: string; user: string; password: string };
+}
+
+function mockScalar(raw: string): string {
+  const value = raw.trim();
+  if (value.length >= 2 && ((value.startsWith('"') && value.endsWith('"')) || (value.startsWith("'") && value.endsWith("'")))) {
+    return value.slice(1, -1);
+  }
+  return value;
+}
+
+function mockList(raw: string): string[] {
+  const value = raw.trim();
+  if (!value.startsWith('[') || !value.endsWith(']')) return [];
+  const inner = value.slice(1, -1).trim();
+  return inner ? inner.split(',').map((item) => mockScalar(item)) : [];
+}
+
+function mockMAC(raw: string): string | null {
+  const digits = raw.replace(/[^0-9a-fA-F]/g, '').toLowerCase();
+  if (digits.length !== 12 || !/^[0-9a-f]{12}$/.test(digits)) return null;
+  return digits.match(/.{2}/g)!.join(':');
+}
+
+function mockTags(tags: string[]): string[] {
+  return [...new Set(tags.map((tag) => {
+    const normalized = tag.trim().toLowerCase();
+    return normalized ? (normalized.startsWith('#') ? normalized : `#${normalized}`) : '';
+  }).filter(Boolean))];
+}
+
+function mockSameTags(a: string[], b: string[]): boolean {
+  const left = [...a].sort();
+  const right = [...b].sort();
+  return left.length === right.length && left.every((tag, index) => tag === right[index]);
+}
+
+function parseMockInventory(text: string): { entries: MockInventoryEntry[]; errors: InventoryImportResultDTO['errors'] } {
+  const entries: MockInventoryEntry[] = [];
+  const errors: InventoryImportResultDTO['errors'] = [];
+  let current: MockInventoryEntry | null = null;
+  let inManualTags = false;
+  let version = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith('#') || trimmed === 'nodes:') continue;
+    const versionMatch = line.match(/^version:\s*(.+)$/);
+    if (versionMatch) {
+      version = Number(mockScalar(versionMatch[1]));
+      continue;
+    }
+    const nodeStart = line.match(/^\s*-\s+mac:\s*(.+)$/);
+    if (nodeStart) {
+      current = { mac: mockScalar(nodeStart[1]), hostname: '', manualTags: [], pinnedImage: '', disabled: false, bmc: { ip: '', user: '', password: '' } };
+      entries.push(current);
+      inManualTags = false;
+      continue;
+    }
+    if (line.trim() === '-') {
+      current = { mac: '', hostname: '', manualTags: [], pinnedImage: '', disabled: false, bmc: { ip: '', user: '', password: '' } };
+      entries.push(current);
+      inManualTags = false;
+      continue;
+    }
+    if (!current) continue;
+    const field = line.match(/^\s+(mac|hostname|manual_tags|pinned_image|disabled|bmc|ip|user|password):\s*(.*)$/);
+    if (field) {
+      const [, key, raw] = field;
+      if (key === 'bmc') {
+        inManualTags = false;
+        continue;
+      }
+      if (key === 'manual_tags') {
+        inManualTags = !raw.trim().startsWith('[');
+        current.manualTags = raw.trim().startsWith('[') ? mockList(raw) : [];
+        continue;
+      }
+      inManualTags = false;
+      const value = mockScalar(raw);
+      if (key === 'mac') current.mac = value;
+      else if (key === 'hostname') current.hostname = value;
+      else if (key === 'pinned_image') current.pinnedImage = value;
+      else if (key === 'disabled') current.disabled = value === 'true';
+      else if (key === 'ip') current.bmc.ip = value;
+      else if (key === 'user') current.bmc.user = value;
+      else if (key === 'password') current.bmc.password = value;
+      continue;
+    }
+    const tag = line.match(/^\s*-\s+(.+)$/);
+    if (tag && inManualTags) current.manualTags.push(mockScalar(tag[1]));
+  }
+  if (version !== 1) errors.push({ field: 'version', message: `unsupported inventory version ${version}; expected 1` });
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    const mac = mockMAC(entry.mac);
+    if (!mac) {
+      errors.push({ mac: entry.mac, field: 'mac', message: 'invalid MAC address' });
+      continue;
+    }
+    if (seen.has(mac)) errors.push({ mac, field: 'mac', message: 'duplicate MAC address in inventory' });
+    seen.add(mac);
+    entry.mac = mac;
+    entry.manualTags = mockTags(entry.manualTags);
+    if (entry.bmc.ip && !/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$/.test(entry.bmc.ip)) {
+      errors.push({ mac, field: 'bmc.ip', message: 'BMC ip must be a valid IP address or empty' });
+    }
+  }
+  return { entries, errors };
+}
+
+function mockInventoryYAML(includePasswords: boolean): Blob {
+  const lines = ['# FastFarm Node Inventory Export', 'version: 1'];
+  const nodes = [...state.nodes].sort((a, b) => a.mac.localeCompare(b.mac));
+  if (nodes.length === 0) lines.push('nodes: []');
+  else lines.push('nodes:');
+  const quote = (value: string) => JSON.stringify(value);
+  for (const node of nodes) {
+    lines.push(`  - mac: ${quote(node.mac)}`);
+    if (node.hostname) lines.push(`    hostname: ${quote(node.hostname)}`);
+    const tags = mockTags(node.manual_tags).sort();
+    if (tags.length) {
+      lines.push('    manual_tags:');
+      for (const tag of tags) lines.push(`      - ${quote(tag)}`);
+    }
+    const image = state.images.find((candidate) => candidate.id === node.pinned_image_id);
+    const pin = image?.name ?? node.pending_pinned_image;
+    if (pin) lines.push(`    pinned_image: ${quote(pin)}`);
+    lines.push(`    disabled: ${node.status === 'disabled'}`);
+    const password = includePasswords ? bmcPasswords.get(node.id) ?? '' : '';
+    if (node.bmc_ip || node.bmc_user || password) {
+      lines.push('    bmc:');
+      if (node.bmc_ip) lines.push(`      ip: ${quote(node.bmc_ip)}`);
+      if (node.bmc_user) lines.push(`      user: ${quote(node.bmc_user)}`);
+      if (password) lines.push(`      password: ${quote(password)}`);
+    }
+  }
+  return new Blob([`${lines.join('\n')}\n`], { type: 'application/yaml' });
+}
+
+function mockImportInventory(text: string, dryRun: boolean): InventoryImportResultDTO {
+  const parsed = parseMockInventory(text);
+  const result: InventoryImportResultDTO = {
+    dry_run: dryRun,
+    created: 0,
+    updated: 0,
+    unchanged: 0,
+    builds_queued: [],
+    warnings: [],
+    errors: parsed.errors,
+    nodes: [],
+  };
+  if (result.errors.length) return result;
+  const builds = new Set<string>();
+  for (const entry of parsed.entries) {
+    const existing = state.nodes.find((node) => node.mac === entry.mac);
+    const image = state.images.find((candidate) => candidate.name === entry.pinnedImage);
+    const autoTags = existing?.auto_tags ?? [];
+    const manualTags = mockTags(entry.manualTags).filter((tag) => !autoTags.includes(tag));
+    const pinnedID = image?.id ?? '';
+    const pending = !image && entry.pinnedImage ? entry.pinnedImage : '';
+    const status: NodeDTO['status'] = entry.disabled
+      ? 'disabled'
+      : existing?.status === 'disabled'
+        ? existing.arch
+          ? 'offline'
+          : 'discovering'
+        : existing?.status ?? 'discovering';
+    const changed = !existing ||
+      (existing.hostname ?? '') !== entry.hostname ||
+      (existing.bmc_ip ?? '') !== entry.bmc.ip ||
+      (existing.bmc_user ?? '') !== entry.bmc.user ||
+      (existing.pinned_image_id ?? '') !== pinnedID ||
+      (existing.pending_pinned_image ?? '') !== pending ||
+      !mockSameTags(existing.manual_tags, manualTags) ||
+      (!!entry.bmc.password && (bmcPasswords.get(existing.id) ?? '') !== entry.bmc.password) ||
+      status !== existing.status;
+    const action = !existing ? 'create' : changed ? 'update' : 'unchanged';
+    result[action === 'create' ? 'created' : action === 'update' ? 'updated' : 'unchanged'] += 1;
+    result.nodes.push({ mac: entry.mac, action, hostname: entry.hostname || undefined, pinned_image: entry.pinnedImage || undefined, pending_pin: !!pending });
+    if (pending) result.warnings.push({ mac: entry.mac, field: 'pinned_image', message: `image "${pending}" does not exist yet; pin saved as pending` });
+    if (image?.build_status === 'pending' && pinnedID && status !== 'disabled') builds.add(image.name);
+
+    if (!dryRun) {
+      const node = existing ?? mkNode({ id: nextId('node'), mac: entry.mac, status, arch: '' });
+      if (!existing) state.nodes.push(node);
+      node.hostname = entry.hostname || undefined;
+      node.status = status;
+      node.bmc_ip = entry.bmc.ip || undefined;
+      node.bmc_user = entry.bmc.user || undefined;
+      node.pinned_image_id = pinnedID || undefined;
+      node.pinned_image_name = image?.name;
+      node.pending_pinned_image = pending || undefined;
+      node.manual_tags = manualTags;
+      refreshTags(node);
+      if (entry.bmc.password) {
+        bmcPasswords.set(node.id, entry.bmc.password);
+        node.has_bmc_password = true;
+      } else if (!existing) {
+        bmcPasswords.delete(node.id);
+        node.has_bmc_password = false;
+      }
+      if (image && pinnedID && status !== 'disabled') ensureOnDemandBuild(image, `inventory import ${entry.mac}`);
+    }
+  }
+  result.builds_queued = [...builds].sort();
+  return result;
+}
+
 /** Recompute a node's derived tag list from auto+manual. */
 function refreshTags(n: NodeDTO) {
   n.tags = [...new Set([...n.auto_tags, ...n.manual_tags])];
@@ -1397,6 +1614,10 @@ export const mockApi = {
       n.pinned_image_id = patch.pinned_image_id || undefined;
       const img = state.images.find((i) => i.id === patch.pinned_image_id);
       n.pinned_image_name = img?.name;
+      if (patch.pending_pinned_image === undefined) n.pending_pinned_image = undefined;
+    }
+    if (patch.pending_pinned_image !== undefined) {
+      n.pending_pinned_image = patch.pending_pinned_image || undefined;
     }
     if (patch.manual_tags !== undefined) {
       n.manual_tags = [...new Set(patch.manual_tags.map((t) => t.toLowerCase()))];
@@ -1425,6 +1646,17 @@ export const mockApi = {
     await delay();
     state.nodes = state.nodes.filter((n) => n.id !== id);
     bmcPasswords.delete(id);
+  },
+
+  // --- Portable node inventory -------------------------------------------------
+  async exportInventory(includeBMCPasswords = false): Promise<Blob> {
+    await delay();
+    return mockInventoryYAML(includeBMCPasswords);
+  },
+
+  async importInventory(yamlText: string, dryRun: boolean): Promise<InventoryImportResultDTO> {
+    await delay();
+    return mockImportInventory(yamlText, dryRun);
   },
 
   // --- Companion plugins ---------------------------------------------------

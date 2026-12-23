@@ -23,6 +23,7 @@ import type {
   ErrorResponse,
   GitRepo,
   GitRepoListResponse,
+  InventoryImportResultDTO,
   ImageDTO,
   ImageLogsDTO,
   LogsResponse,
@@ -53,9 +54,12 @@ export const USE_MOCKS = raw === 'true';
 /** Error carrying the HTTP status + ErrorResponse.message envelope. */
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  /** Structured error payload when the API returned one (notably YAML previews). */
+  payload?: unknown;
+  constructor(status: number, message: string, payload?: unknown) {
     super(message);
     this.status = status;
+    this.payload = payload;
   }
 }
 
@@ -71,14 +75,20 @@ async function request<T>(path: string, init?: RequestInit, raw = false): Promis
   });
   if (!res.ok) {
     let msg = `${res.status} ${res.statusText}`;
+    let payload: unknown;
     try {
-      const body = (await res.json()) as ErrorResponse & { detail?: string };
+      const body = (await res.json()) as ErrorResponse & {
+        detail?: string;
+        errors?: Array<{ message: string }>;
+      };
+      payload = body;
       if (body.error) msg = body.error;
       else if (body.detail) msg = body.detail;
+      else if (body.errors?.length) msg = body.errors.map((issue) => issue.message).join('; ');
     } catch {
       /* non-JSON error body */
     }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, payload);
   }
   if (res.status === 204) return undefined as T;
   if (raw) return (await res.blob()) as T;
@@ -96,6 +106,11 @@ const jsonPatch = (body: unknown): RequestInit => ({
 const jsonPut = (body: unknown): RequestInit => ({
   method: 'PUT',
   body: JSON.stringify(body),
+});
+const yamlPost = (body: string): RequestInit => ({
+  method: 'POST',
+  body,
+  headers: { 'Content-Type': 'application/yaml' },
 });
 
 // --- Nodes ---------------------------------------------------------------
@@ -117,6 +132,20 @@ export async function patchNode(id: string, req: PatchNodeRequest): Promise<Node
 export async function deleteNode(id: string): Promise<void> {
   if (USE_MOCKS) return mockApi.deleteNode(id);
   await request<void>(`/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
+// --- Portable node inventory -------------------------------------------------
+
+/** GET /api/v1/inventory/export — deterministic nodes-only YAML download. */
+export async function exportInventory(includeBMCPasswords = false): Promise<Blob> {
+  if (USE_MOCKS) return mockApi.exportInventory(includeBMCPasswords);
+  return request<Blob>('/inventory/export' + (includeBMCPasswords ? '?include_bmc_passwords=true' : ''), undefined, true);
+}
+
+/** POST /api/v1/inventory/import — strict YAML preview or atomic apply. */
+export async function importInventory(yamlText: string, dryRun: boolean): Promise<InventoryImportResultDTO> {
+  if (USE_MOCKS) return mockApi.importInventory(yamlText, dryRun);
+  return request<InventoryImportResultDTO>(`/inventory/import?dry_run=${dryRun}`, yamlPost(yamlText));
 }
 
 // --- Companion plugins -------------------------------------------------------

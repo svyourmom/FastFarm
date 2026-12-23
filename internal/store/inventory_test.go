@@ -62,6 +62,10 @@ func TestApplyInventoryImportPasswordStatusAndAutoTagCollision(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
 	n := mustUpsert(t, s, "aa:bb:cc:dd:ee:91")
+	keepSecret := "keep-secret"
+	if _, err := s.UpdateNode(ctx, n.ID, core.NodePatch{BMCPassword: &keepSecret}); err != nil {
+		t.Fatal(err)
+	}
 	if err := s.ReplaceAutoTags(ctx, n.ID, []string{"#rack-a"}); err != nil {
 		t.Fatal(err)
 	}
@@ -83,8 +87,8 @@ func TestApplyInventoryImportPasswordStatusAndAutoTagCollision(t *testing.T) {
 	if updated.Status != core.StatusOffline || updated.Hostname != "updated" {
 		t.Errorf("re-enabled node = status %q hostname %q", updated.Status, updated.Hostname)
 	}
-	if updated.BMCPassword != "" {
-		t.Errorf("blank import password overwrote stored password: %q", updated.BMCPassword)
+	if updated.BMCPassword != keepSecret {
+		t.Errorf("blank import password overwrote stored password: %q, want %q", updated.BMCPassword, keepSecret)
 	}
 	tags, err := s.ListNodeTags(ctx, n.ID)
 	if err != nil {
@@ -130,6 +134,30 @@ func TestApplyInventoryImportRollsBackAllEntries(t *testing.T) {
 	}
 	if _, err := s.GetNodeByMAC(ctx, entries[0].MAC); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("first entry survived rollback: %v", err)
+	}
+}
+
+func TestClusterPinReplacesPendingImageName(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	img, err := s.CreateImage(ctx, core.Image{Name: "cluster-pin", BuildStatus: core.BuildReady, Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster, err := s.CreateCluster(ctx, core.Cluster{Name: "pending-pin-cluster", ImageID: img.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const mac = "aa:bb:cc:dd:ee:96"
+	if _, err := s.ApplyInventoryImport(ctx, []core.InventoryNodeUpsert{{MAC: mac, PendingPinnedImage: "future"}}); err != nil {
+		t.Fatal(err)
+	}
+	node, err := s.AssignClusterNode(ctx, cluster.ID, mac, core.RoleWorker, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if node.PinnedImageID != img.ID || node.PendingPinnedImage != "" {
+		t.Errorf("cluster pin left stale pending state: %+v", node)
 	}
 }
 

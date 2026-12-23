@@ -35,17 +35,16 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-20 (companion plugins Tracks C/D): server
-	// 44 → 48 for the four plugin routes; client 31 → 34 when the plugin
-	// registry/action methods are wired into client.ts.
-	if len(clientRoutes) != 34 {
-		t.Fatalf("parsed %d client request() routes, want 34 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-23 (inventory YAML Track B/C): server
+	// 48 → 50 for export/import; client 34 → 36 when the YAML methods are wired.
+	if len(clientRoutes) != 36 {
+		t.Fatalf("parsed %d client request() routes, want 36 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 48 {
-		t.Fatalf("parsed %d server routes, want 48 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 50 {
+		t.Fatalf("parsed %d server routes, want 50 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -151,7 +150,7 @@ func parseClientRoutes(t *testing.T, path string) []tsRoute {
 		switch {
 		case strings.Contains(line, "jsonPatch"):
 			method = "PATCH"
-		case strings.Contains(line, "jsonPost"):
+		case strings.Contains(line, "jsonPost"), strings.Contains(line, "yamlPost"), strings.Contains(line, "method: 'POST'"):
 			method = "POST"
 		case strings.Contains(line, "jsonPut"):
 			method = "PUT"
