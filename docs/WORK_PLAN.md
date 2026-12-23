@@ -251,8 +251,8 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 ### On-Demand Image Builds & Serialized Build Queue (PR 1 of 2) *(Merged on `main`)*
 - Execution plan: [docs/PLANS/on-demand-builds.md](./PLANS/on-demand-builds.md) — ✅ **merged on `main`**: lazy Git recipe registration, a strictly single-worker FIFO build queue (`concurrency = 1`), demand-driven first builds for pins/clusters/check-ins/PXE boots, manual-only rebuilds for upstream commits (`built_commit` / `Update available`), and 30-second iPXE wait/retry behavior.
 
-### Inventory YAML Export / Import, Pending Pins & Pre-Seeded Nodes (PR 2 of 2)
-- Execution plan: [docs/PLANS/inventory-yaml.md](./PLANS/inventory-yaml.md) — implemented on the `e2e/inventory-yaml` review branch: deterministic nodes-only YAML export, strict bounded dry-run/atomic import, password-safe BMC backups, pending image-name pins resolved by image create/rename/Git sync, and pre-seeded Discovery that preserves operator configuration. The Inventory UI includes YAML dialogs, pending badges/clearing, and pre-seeded hardware placeholders.
+### Inventory YAML Export / Import, Pending Pins & Pre-Seeded Nodes (PR 2 of 2) *(Merged on `main`)*
+- Execution plan: [docs/PLANS/inventory-yaml.md](./PLANS/inventory-yaml.md) — ✅ **merged on `main`**: deterministic nodes-only YAML export, strict bounded dry-run/atomic import, password-safe BMC backups (IP/hostname), pending image-name pins resolved by image create/rename/Git sync, and pre-seeded Discovery that preserves operator configuration. The Inventory UI includes YAML dialogs, pending badges/clearing, and pre-seeded hardware placeholders.
 
 ### Small v1.0 Remaining Checks & QoL
 - ✅ Done: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** automated QEMU boot gates verified green in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml).
