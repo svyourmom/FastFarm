@@ -355,6 +355,9 @@ type ImageDTO struct {
 	Arch              string        `json:"arch"`
 	Source            ImageSource   `json:"source"`
 	GitCommit         string        `json:"git_commit,omitempty"`
+	BuiltCommit       string        `json:"built_commit,omitempty"`
+	UpdateAvailable   bool          `json:"update_available,omitempty"`
+	BuildQueued       bool          `json:"build_queued,omitempty"`
 	OCIRef            string        `json:"oci_ref,omitempty"`
 	ContainerfilePath string        `json:"containerfile_path,omitempty"`
 	BuildStatus       BuildStatus   `json:"build_status"`
@@ -432,6 +435,9 @@ type PreviewRowDTO struct {
 	Score        int      `json:"score"`
 	Reason       string   `json:"reason"` // e.g. "Pinned", "Score 30 (2 tags + pri 10)", "Fallback default", "No eligible image"
 	Changed      bool     `json:"changed"`
+
+	NextImageStatus BuildStatus `json:"next_image_status,omitempty"`
+	NextImageQueued bool        `json:"next_image_queued,omitempty"`
 }
 
 // --- Git repos -------------------------------------------------------------------

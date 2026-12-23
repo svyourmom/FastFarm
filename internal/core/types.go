@@ -687,6 +687,7 @@ type Image struct {
 	GitRepoURL        string      `json:"git_repo_url,omitempty"`
 	GitPath           string      `json:"git_path,omitempty"`
 	GitCommit         string      `json:"git_commit,omitempty"`
+	BuiltCommit       string      `json:"built_commit,omitempty"`
 	UpdatedAt         time.Time   `json:"updated_at"`
 
 	// Tags is populated by store methods that join image_tags; it is not a column.

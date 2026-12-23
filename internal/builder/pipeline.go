@@ -216,14 +216,18 @@ func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line str
 
 	paths := artifactPaths(finalDir)
 	lg.line("build complete: artifacts published to %s", finalDir)
-	if _, err := b.store.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{
+	patch := core.ImageBuildPatch{
 		Status:     statusPtr(core.BuildReady),
 		BuildLog:   strPtr(lg.text()),
 		OCIDigest:  strPtr(digest),
 		KernelPath: strPtr(paths.kernel),
 		InitrdPath: strPtr(paths.initrd),
 		RootfsPath: strPtr(paths.rootfs),
-	}); err != nil {
+	}
+	if img.GitCommit != "" {
+		patch.BuiltCommit = strPtr(img.GitCommit)
+	}
+	if _, err := b.store.UpdateImageBuild(ctx, img.ID, patch); err != nil {
 		return fmt.Errorf("builder: record ready for %s: %w", img.ID, err)
 	}
 	b.publish(img, fmt.Sprintf("build ready: %s", finalDir))

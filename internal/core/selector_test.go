@@ -582,3 +582,65 @@ func TestPreviewSelectionTagsNotMutated(t *testing.T) {
 		t.Fatal("PreviewSelection aliased the caller's tag slice")
 	}
 }
+
+func TestSelectDesiredImage(t *testing.T) {
+	pending := readyImage("pending", "pending-gpu", "x86_64", "#nvidia", "#cuda")
+	pending.BuildStatus = BuildPending
+	ready := readyImage("ready", "ready-cpu", "x86_64", "#x86_64")
+	defaultReady := withDefault(readyImage("default", "default", "x86_64"))
+
+	t.Run("pinned pending image wins over ready default", func(t *testing.T) {
+		got, _, reason, ok := SelectDesiredImage(nil, "x86_64", []Image{defaultReady, pending}, "pending")
+		if !ok || got.ID != "pending" || reason != ReasonPinned {
+			t.Fatalf("SelectDesiredImage = (%v, %q, %v), want pinned pending", got, reason, ok)
+		}
+	})
+
+	t.Run("tag matched pending image beats lower scoring ready image", func(t *testing.T) {
+		got, score, _, ok := SelectDesiredImage([]string{"#nvidia", "#cuda", "#x86_64"}, "x86_64", []Image{ready, pending}, "")
+		if !ok || got.ID != "pending" || score != 20 {
+			t.Fatalf("SelectDesiredImage = (%v, %d, %v), want pending score 20", got, score, ok)
+		}
+	})
+
+	t.Run("failed pinned image falls back to ready default", func(t *testing.T) {
+		failed := pending
+		failed.ID = "failed"
+		failed.BuildStatus = BuildFailed
+		got, _, _, ok := SelectDesiredImage(nil, "x86_64", []Image{failed, defaultReady}, "failed")
+		if !ok || got.ID != "default" {
+			t.Fatalf("SelectDesiredImage = (%v, %v), want ready default", got, ok)
+		}
+	})
+
+	t.Run("failed matched image falls back to ready default", func(t *testing.T) {
+		failed := pending
+		failed.ID = "failed"
+		failed.BuildStatus = BuildFailed
+		got, _, _, ok := SelectDesiredImage([]string{"#nvidia", "#cuda"}, "x86_64", []Image{failed, defaultReady}, "")
+		if !ok || got.ID != "default" {
+			t.Fatalf("SelectDesiredImage = (%v, %v), want ready default", got, ok)
+		}
+	})
+
+	t.Run("higher scoring ready image beats pending image", func(t *testing.T) {
+		highReady := ready
+		highReady.Tags = []ImageTag{{ImageID: highReady.ID, Tag: "#nvidia"}, {ImageID: highReady.ID, Tag: "#cuda"}}
+		highReady.Priority = 1
+		got, score, _, ok := SelectDesiredImage([]string{"#nvidia", "#cuda", "#x86_64"}, "x86_64", []Image{pending, highReady}, "")
+		if !ok || got.ID != "ready" || score != 21 {
+			t.Fatalf("SelectDesiredImage = (%v, %d, %v), want ready score 21", got, score, ok)
+		}
+	})
+}
+
+func TestPreviewDesiredSelectionIncludesQueueState(t *testing.T) {
+	pending := readyImage("pending", "pending-image", "x86_64", "#x86_64")
+	pending.BuildStatus = BuildPending
+	nodes := []PreviewNode{{Node: Node{ID: "n1", MAC: "m", Arch: "x86_64"}, Tags: []string{"#x86_64"}}}
+	got := PreviewDesiredSelection(nodes, []Image{pending}, map[string]bool{"pending": true}, epoch)
+	row := got.Rows[0]
+	if row.NextImageStatus != BuildPending || !row.NextImageQueued {
+		t.Fatalf("preview queue state = (%q, %v), want (pending, true): %+v", row.NextImageStatus, row.NextImageQueued, row)
+	}
+}

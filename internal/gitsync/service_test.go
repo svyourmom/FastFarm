@@ -104,11 +104,9 @@ func TestSyncFirstSyncCreatesImages(t *testing.T) {
 		t.Errorf("repo bookkeeping = commit %q synced %v err %q", updated.LastCommit, updated.LastSyncedAt, updated.LastError)
 	}
 
-	// Both images were queued for build, in discovery (RelDir sorted) order.
-	gotCPU := trigger.recv(t, waitTimeout)
-	gotGPU := trigger.recv(t, waitTimeout)
-	if gotCPU.Name != "cpu-base" || gotGPU.Name != "gpu-cuda-ubuntu24" {
-		t.Errorf("trigger order = %v, want cpu then gpu (RelDir sorted)", trigger.names())
+	// Lazy registration must not invoke the legacy build trigger at all.
+	if got := trigger.names(); len(got) != 0 || !trigger.drainEmpty() {
+		t.Errorf("Sync dispatched eager builds: %v", got)
 	}
 }
 
@@ -118,7 +116,7 @@ func TestSyncSecondSyncIsNoOpForBuilds(t *testing.T) {
 	repo := newTestRepo(t)
 	repo.write("gpu/image.yaml", gpuYAML)
 	repo.write("gpu/Containerfile", "FROM scratch\n")
-	repo.commitAll("initial")
+	sha := repo.commitAll("initial")
 
 	gr := createGitRepoRow(t, st, repo.bare)
 	trigger := newRecordingTrigger(8)
@@ -127,11 +125,14 @@ func TestSyncSecondSyncIsNoOpForBuilds(t *testing.T) {
 	if err := svc.Sync(ctx, gr.ID); err != nil {
 		t.Fatalf("first Sync: %v", err)
 	}
-	img := trigger.recv(t, waitTimeout)
+	img, err := st.GetImageByName(ctx, "gpu-cuda-ubuntu24")
+	if err != nil {
+		t.Fatalf("GetImageByName: %v", err)
+	}
 
 	// Simulate the build pipeline finishing, then re-sync with no new commit.
 	built := core.BuildReady
-	if _, err := st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &built}); err != nil {
+	if _, err := st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &built, BuiltCommit: &sha}); err != nil {
 		t.Fatalf("UpdateImageBuild: %v", err)
 	}
 	before, err := st.GetGitRepoByID(ctx, gr.ID)
@@ -162,7 +163,7 @@ func TestSyncSecondSyncIsNoOpForBuilds(t *testing.T) {
 	}
 }
 
-func TestSyncCommitChangeUpdatesAndTriggers(t *testing.T) {
+func TestSyncCommitChangePreservesReadyImageAndCallsOnSyncComplete(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	repo := newTestRepo(t)
@@ -172,12 +173,27 @@ func TestSyncCommitChangeUpdatesAndTriggers(t *testing.T) {
 
 	gr := createGitRepoRow(t, st, repo.bare)
 	trigger := newRecordingTrigger(8)
-	svc := New(st, WithWorkDir(t.TempDir()), WithBuildTrigger(trigger.Run))
+	var callback []core.Image
+	svc := New(st,
+		WithWorkDir(t.TempDir()),
+		WithBuildTrigger(trigger.Run),
+		WithOnSyncComplete(func(_ context.Context, synced []core.Image) {
+			callback = append([]core.Image(nil), synced...)
+		}),
+	)
 
 	if err := svc.Sync(ctx, gr.ID); err != nil {
 		t.Fatalf("first Sync: %v", err)
 	}
-	trigger.recv(t, waitTimeout)
+	img, err := st.GetImageByName(ctx, "gpu-cuda-ubuntu24")
+	if err != nil {
+		t.Fatalf("GetImageByName: %v", err)
+	}
+	built := core.BuildReady
+	if _, err := st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &built, BuiltCommit: &sha1}); err != nil {
+		t.Fatalf("mark image ready: %v", err)
+	}
+	callback = nil
 
 	// Change the definition and push a new commit.
 	repo.write("gpu/image.yaml", strings.Replace(gpuYAML, "priority: 20", "priority: 99", 1))
@@ -187,9 +203,12 @@ func TestSyncCommitChangeUpdatesAndTriggers(t *testing.T) {
 		t.Fatalf("second Sync: %v", err)
 	}
 
-	img, err := st.GetImageByName(ctx, "gpu-cuda-ubuntu24")
+	img, err = st.GetImageByName(ctx, "gpu-cuda-ubuntu24")
 	if err != nil {
 		t.Fatalf("GetImageByName: %v", err)
+	}
+	if img.BuildStatus != core.BuildReady || img.BuiltCommit != sha1 {
+		t.Errorf("ready image status/built commit = %q/%q, want ready/%q", img.BuildStatus, img.BuiltCommit, sha1)
 	}
 	if img.Priority != 99 {
 		t.Errorf("priority = %d after update, want 99", img.Priority)
@@ -213,9 +232,11 @@ func TestSyncCommitChangeUpdatesAndTriggers(t *testing.T) {
 	if updated.LastCommit != sha2 {
 		t.Errorf("repo LastCommit = %q, want %q", updated.LastCommit, sha2)
 	}
-	got := trigger.recv(t, waitTimeout)
-	if got.Name != "gpu-cuda-ubuntu24" || got.Priority != 99 {
-		t.Errorf("re-triggered build = %+v", got)
+	if got := trigger.names(); len(got) != 0 || !trigger.drainEmpty() {
+		t.Errorf("commit sync dispatched an eager rebuild: %v", got)
+	}
+	if len(callback) != 1 || callback[0].ID != img.ID || callback[0].GitCommit != sha2 || callback[0].Priority != 99 {
+		t.Errorf("OnSyncComplete synced = %+v, want updated image at %s", callback, sha2)
 	}
 }
 
@@ -344,7 +365,7 @@ func TestSyncCorruptManifestRecordsFailure(t *testing.T) {
 	}
 }
 
-func TestSyncSkipsForeignArchContainerfileBuilds(t *testing.T) {
+func TestSyncRegistersMixedArchRecipesWithoutBuilding(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	repo := newTestRepo(t)
@@ -368,7 +389,6 @@ func TestSyncSkipsForeignArchContainerfileBuilds(t *testing.T) {
 	if err := svc.Sync(ctx, gr.ID); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
-	svc.Stop() // drain background build goroutine
 
 	// All 3 images are registered in SQLite.
 	for _, name := range []string{"alpine-x86_64", "alpine-arm64", "oci-arm64"} {
@@ -381,15 +401,9 @@ func TestSyncSkipsForeignArchContainerfileBuilds(t *testing.T) {
 		}
 	}
 
-	// Only the native Containerfile and the foreign oci_ref were dispatched;
-	// the foreign Containerfile was skipped cleanly.
-	built := trigger.names()
-	if len(built) != 2 {
-		t.Fatalf("dispatched builds = %v, want [oci-arm64, alpine-x86_64] (2 builds)", built)
-	}
-	for _, name := range built {
-		if name == "alpine-arm64" {
-			t.Errorf("foreign-arch Containerfile alpine-arm64 was unexpectedly dispatched for build")
-		}
+	// Metadata registration is architecture-neutral; the build queue applies
+	// the host-architecture guard only when a node actually demands an image.
+	if built := trigger.names(); len(built) != 0 || !trigger.drainEmpty() {
+		t.Errorf("mixed-arch sync dispatched builds: %v", built)
 	}
 }

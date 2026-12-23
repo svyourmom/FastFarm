@@ -62,6 +62,7 @@ func TestBuildOCISuccess(t *testing.T) {
 	}
 
 	img := testImage()
+	img.GitCommit = "abc123"
 	if err := b.Build(context.Background(), img, onLog); err != nil {
 		t.Fatalf("Build: %v", err)
 	}
@@ -110,6 +111,9 @@ func TestBuildOCISuccess(t *testing.T) {
 	}
 	if patch.Patch.BuildLog == nil || !strings.Contains(*patch.Patch.BuildLog, "build complete") {
 		t.Error("BuildLog missing completion line")
+	}
+	if patch.Patch.BuiltCommit == nil || *patch.Patch.BuiltCommit != "abc123" {
+		t.Errorf("BuiltCommit = %v, want abc123", patch.Patch.BuiltCommit)
 	}
 
 	// The runner saw the expected invocations.

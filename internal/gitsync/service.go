@@ -5,10 +5,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
@@ -29,12 +27,8 @@ const (
 	minDefaultPollInterval = time.Second
 )
 
-// BuildTrigger runs the build for one synced image. It is the injection seam
-// for the build stage: production wires it to core.ImageBuilder.Build (see
-// WithBuilder), tests record calls, and a Wave 2C queue could substitute its
-// own dispatcher. Implementations are called from a dedicated goroutine (one
-// per sync batch, images in deterministic order) and must not block the Sync
-// caller.
+// BuildTrigger is retained for source compatibility with older integrations.
+// Git sync no longer dispatches builds; on-demand builds use builder.Queue.
 type BuildTrigger func(ctx context.Context, img core.Image) error
 
 // Option configures a Service at construction time.
@@ -48,21 +42,16 @@ func WithWorkDir(dir string) Option { return func(s *Service) { s.workDir = dir 
 // may inject a fake to exercise error paths deterministically.
 func WithGitRunner(r GitRunner) Option { return func(s *Service) { s.git = &gitClient{runner: r} } }
 
-// WithEventBus enables activity events (EventBuild when builds are queued,
+// WithEventBus enables activity events (EventBuild after a successful sync,
 // EventError when a sync fails).
 func WithEventBus(b core.EventBus) Option { return func(s *Service) { s.bus = b } }
 
-// WithBuilder wires builds to a core.ImageBuilder: each queued image is
-// built via Build, streaming progress lines to the event bus (when set) as
-// EventBuild entries. Ignored when WithBuildTrigger is also given.
-func WithBuilder(b core.ImageBuilder) Option {
-	return func(s *Service) { s.builder = b }
-}
+// WithBuilder is deprecated. Git repositories register recipes lazily and do
+// not invoke an ImageBuilder during Sync; use builder.Queue for on-demand builds.
+func WithBuilder(core.ImageBuilder) Option { return func(*Service) {} }
 
-// WithBuildTrigger overrides the build dispatch entirely (takes precedence
-// over WithBuilder). Without a trigger or builder, syncing still marks
-// images pending and publishes EventBuild events, but nothing runs.
-func WithBuildTrigger(fn BuildTrigger) Option { return func(s *Service) { s.trigger = fn } }
+// WithBuildTrigger is deprecated. Git sync never invokes build triggers.
+func WithBuildTrigger(BuildTrigger) Option { return func(*Service) {} }
 
 // WithPollInterval overrides the per-repo poll cadence (used by tests to
 // avoid real-interval sleeps). The default derives the interval from
@@ -81,46 +70,33 @@ func WithReconcileInterval(d time.Duration) Option {
 // (default time.Now).
 func WithNow(fn func() time.Time) Option { return func(s *Service) { s.now = fn } }
 
-// WithHostArch configures the FastFarm host's normalized architecture
-// ("x86_64" or "arm64"). When set, Sync still upserts every image.yaml in a
-// mixed-arch Git repo (so operators see all recipes in the Images UI), but
-// skips auto-building Containerfile recipes whose arch differs from the host
-// (leaving them pending with a clear log/event note instead of failing them
-// via cross-arch buildah). OCI-ref images of any arch are always built.
-// Empty disables the guard (default, preserving test fixtures across hosts).
-func WithHostArch(arch string) Option {
-	return func(s *Service) {
-		if norm, ok := core.NormalizeArch(arch); ok {
-			s.hostArch = norm
-		} else {
-			s.hostArch = ""
-		}
-	}
+// WithHostArch is deprecated. Architecture guards now run when the build
+// queue receives on-demand work, not while registering Git metadata.
+func WithHostArch(string) Option { return func(*Service) {} }
+
+// WithOnSyncComplete registers a callback invoked after a changed commit's
+// image definitions have been upserted successfully. The callback can reconcile
+// existing node demand without making Git sync wait for image builds.
+func WithOnSyncComplete(fn func(ctx context.Context, synced []core.Image)) Option {
+	return func(s *Service) { s.onSyncComplete = fn }
 }
 
-// Service synchronizes declarative Git image repositories into core.Store
-// and queues builds for changed definitions. It is the Track 2B engine:
+// Service synchronizes declarative Git image repositories into core.Store as
+// a lazy catalog. Sync never builds images or resets their build status.
 //
-//   - Sync(ctx, repoID) is the synchronous manual/webhook trigger (Wave 2C
-//     calls it for POST /api/v1/git/sync and webhooks). It returns after the
-//     store reflects the new commit; builds run in the background.
-//   - Start(ctx) launches the per-repo poll loop (each repo at its
-//     PollIntervalSec); Stop() shuts it down cleanly, waiting for in-flight
-//     syncs and builds.
+//   - Sync(ctx, repoID) returns after the store reflects the new commit and
+//     invokes the optional post-sync reconciliation callback.
+//   - Start(ctx) launches the per-repo poll loop; Stop shuts it down cleanly.
 //
-// A Service is safe for concurrent use: Sync calls for the same repo
-// serialize on a per-repo mutex, and builds for one batch run in a single
-// ordered goroutine tracked by the service so Stop never leaks them.
+// A Service is safe for concurrent use: Sync calls for the same repo serialize
+// on a per-repo mutex.
 type Service struct {
 	store core.Store
 	git   *gitClient
 	bus   core.EventBus
 
-	builder core.ImageBuilder
-	trigger BuildTrigger
-
+	onSyncComplete    func(context.Context, []core.Image)
 	workDir           string
-	hostArch          string
 	pollInterval      func(core.GitRepo) time.Duration
 	reconcileInterval time.Duration
 	now               func() time.Time
@@ -134,12 +110,7 @@ type Service struct {
 	stopped          bool
 	supervisorCancel context.CancelFunc
 
-	// svcCtx bounds background work (build dispatch); svcCancel is invoked by
-	// Stop so shutdown never leaves a build goroutine behind.
-	svcCtx    context.Context
-	svcCancel context.CancelFunc
-	wg        sync.WaitGroup // supervisor + poll workers
-	buildWG   sync.WaitGroup // build dispatch goroutines
+	wg sync.WaitGroup // supervisor + poll workers
 }
 
 // New returns a Service backed by st. All dependencies are optional; see the
@@ -157,24 +128,18 @@ func New(st core.Store, opts ...Option) *Service {
 	for _, opt := range opts {
 		opt(s)
 	}
-	if s.trigger == nil && s.builder != nil {
-		s.trigger = builderTrigger(s.builder, s.bus, s.now)
-	}
-	s.svcCtx, s.svcCancel = context.WithCancel(context.Background())
 	return s
 }
 
 // Sync synchronizes one repo: it shallow-clones or fetches+resets the repo's
-// work dir, parses every image.yaml, and — when the remote commit differs
-// from the stored LastCommit — upserts the images (source=git), marks them
-// build-pending, publishes EventBuild activity, and queues builds in the
-// background. LastCommit/LastSyncedAt are recorded on success (LastError
-// cleared); any failure records LastError and returns the cause.
+// work dir, parses every image.yaml, and — when the remote commit differs from
+// the stored LastCommit — upserts image metadata without changing build status.
+// New rows are pending; existing ready/failed rows keep their artifacts and
+// verdicts. LastCommit/LastSyncedAt are recorded on success (LastError cleared);
+// any failure records LastError and returns the cause.
 //
-// The ctx bounds the git and store operations; queued builds run under the
-// service's own lifetime so they survive the calling request ending. Sync is
-// safe to call concurrently for the same repo (serialized) and for different
-// repos (parallel).
+// The ctx bounds git, store, and post-sync reconciliation work. Sync is safe to
+// call concurrently for the same repo (serialized) and for different repos.
 func (s *Service) Sync(ctx context.Context, repoID string) error {
 	mu, _ := s.repoMu.LoadOrStore(repoID, &sync.Mutex{})
 	mu.(*sync.Mutex).Lock()
@@ -208,14 +173,15 @@ func (s *Service) Sync(ctx context.Context, repoID string) error {
 			s.recordFailure(ctx, repo, err)
 			return err
 		}
-		if err := s.markPending(ctx, synced); err != nil {
-			s.recordFailure(ctx, repo, err)
-			return err
+		s.publish(core.Event{
+			ID:      core.NewEventID(),
+			Type:    core.EventBuild,
+			Time:    s.now(),
+			Message: fmt.Sprintf("synced %d image definitions from %s at %s (on-demand builds)", len(synced), repo.URL, shortSHA(sha)),
+		})
+		if s.onSyncComplete != nil {
+			s.onSyncComplete(ctx, synced)
 		}
-		buildable, skipped := s.partitionBuildable(synced)
-		s.publishSkippedForeign(skipped)
-		s.publishQueued(repo, sha, buildable)
-		s.dispatchBuilds(buildable)
 	}
 
 	now := s.now()
@@ -255,9 +221,9 @@ func (s *Service) Start(ctx context.Context) error {
 }
 
 // Stop shuts the service down cleanly and is idempotent: it stops the poll
-// supervisor and every per-repo worker, cancels in-flight builds, and waits
-// for all of them to exit so no goroutine is leaked. After Stop the service
-// is terminal (Start returns an error); construct a new Service to resume.
+// supervisor and every per-repo worker and waits for them to exit. After Stop
+// the service is terminal (Start returns an error); construct a new Service to
+// resume.
 func (s *Service) Stop() {
 	s.mu.Lock()
 	cancel := s.supervisorCancel
@@ -270,8 +236,6 @@ func (s *Service) Stop() {
 		cancel()
 	}
 	s.wg.Wait()
-	s.svcCancel()
-	s.buildWG.Wait()
 }
 
 // supervise is the poll supervisor loop: reconcile workers against the
@@ -517,112 +481,6 @@ func (s *Service) upsertImage(ctx context.Context, repo core.GitRepo, sha string
 	return created, nil
 }
 
-// markPending resets every synced image's build status to pending so the UI
-// reflects that a new commit needs a build.
-func (s *Service) markPending(ctx context.Context, imgs []core.Image) error {
-	pending := core.BuildPending
-	for _, img := range imgs {
-		if _, err := s.store.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &pending}); err != nil {
-			return fmt.Errorf("gitsync: mark image %q pending: %w", img.Name, err)
-		}
-	}
-	return nil
-}
-
-// isForeignContainerfile reports whether img is a Containerfile-based recipe
-// targeting an architecture other than s.hostArch. OCI-ref images pull and
-// pack cross-arch natively via skopeo, so they always return false.
-func (s *Service) isForeignContainerfile(img core.Image) bool {
-	if s.hostArch == "" || img.ContainerfilePath == "" || img.OCIRef != "" {
-		return false
-	}
-	arch, ok := core.NormalizeArch(img.Arch)
-	return ok && arch != s.hostArch
-}
-
-// partitionBuildable splits synced images into those eligible for automatic
-// building on this host and foreign-arch Containerfile recipes to skip.
-func (s *Service) partitionBuildable(imgs []core.Image) (buildable, skipped []core.Image) {
-	for _, img := range imgs {
-		if s.isForeignContainerfile(img) {
-			skipped = append(skipped, img)
-		} else {
-			buildable = append(buildable, img)
-		}
-	}
-	return buildable, skipped
-}
-
-// publishSkippedForeign logs and emits an informational EventBuild for each
-// foreign-arch Containerfile skipped by the host-arch guard.
-func (s *Service) publishSkippedForeign(imgs []core.Image) {
-	for _, img := range imgs {
-		log.Printf("gitsync: skipping auto-build of %s (arch=%s Containerfile on %s host; use oci_ref for cross-arch or build on a matching host)",
-			img.Name, img.Arch, s.hostArch)
-		s.publish(core.Event{
-			ID:      core.NewEventID(),
-			Type:    core.EventBuild,
-			Time:    s.now(),
-			Image:   img.Name,
-			Message: fmt.Sprintf("skipped auto-build for %s (%s Containerfile on %s host)", img.Name, img.Arch, s.hostArch),
-		})
-	}
-}
-
-// publishQueued emits one EventBuild per image announcing the queued build.
-func (s *Service) publishQueued(repo core.GitRepo, sha string, imgs []core.Image) {
-	for _, img := range imgs {
-		s.publish(core.Event{
-			ID:      core.NewEventID(),
-			Type:    core.EventBuild,
-			Time:    s.now(),
-			Image:   img.Name,
-			Message: fmt.Sprintf("build queued for %s at commit %s (repo %s)", img.Name, shortSHA(sha), repo.URL),
-		})
-	}
-}
-
-// dispatchBuilds runs the trigger for each synced image in one background
-// goroutine, in deterministic order, so Sync returns without waiting for
-// builds and Stop can wait for them.
-func (s *Service) dispatchBuilds(imgs []core.Image) {
-	if len(imgs) == 0 || s.trigger == nil {
-		return
-	}
-	s.buildWG.Add(1)
-	go func() {
-		defer s.buildWG.Done()
-		for _, img := range imgs {
-			if s.svcCtx.Err() != nil {
-				return // service shutting down: drop the remaining builds
-			}
-			if err := s.trigger(s.svcCtx, img); err != nil {
-				s.buildFailed(img, err)
-			}
-		}
-	}()
-}
-
-// buildFailed records a failed build (unless the service is shutting down,
-// which cancels builds without a verdict) and publishes an EventError.
-func (s *Service) buildFailed(img core.Image, cause error) {
-	if errors.Is(cause, context.Canceled) {
-		return
-	}
-	ctx := context.WithoutCancel(s.svcCtx)
-	failed := core.BuildFailed
-	if _, err := s.store.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &failed}); err != nil {
-		return
-	}
-	s.publish(core.Event{
-		ID:      core.NewEventID(),
-		Type:    core.EventError,
-		Time:    s.now(),
-		Image:   img.Name,
-		Message: fmt.Sprintf("build of %s failed: %s", img.Name, truncate(cause.Error(), 512)),
-	})
-}
-
 // recordFailure stores cause as the repo's LastError (detached from ctx so a
 // cancelled caller still records it) and publishes an EventError. When the
 // caller's context is already cancelled the sync is shutting down rather
@@ -650,27 +508,6 @@ func (s *Service) recordFailure(ctx context.Context, repo core.GitRepo, cause er
 func (s *Service) publish(ev core.Event) {
 	if s.bus != nil {
 		s.bus.Publish(ev)
-	}
-}
-
-// builderTrigger adapts a core.ImageBuilder to a BuildTrigger, streaming
-// build log lines to the event bus as EventBuild entries when one is set.
-func builderTrigger(b core.ImageBuilder, bus core.EventBus, now func() time.Time) BuildTrigger {
-	return func(ctx context.Context, img core.Image) error {
-		onLog := func(line string) {
-			line = strings.TrimSpace(line)
-			if bus == nil || line == "" {
-				return
-			}
-			bus.Publish(core.Event{
-				ID:      core.NewEventID(),
-				Type:    core.EventBuild,
-				Time:    now(),
-				Image:   img.Name,
-				Message: line,
-			})
-		}
-		return b.Build(ctx, img, onLog)
 	}
 }
 

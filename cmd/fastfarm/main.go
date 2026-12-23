@@ -211,9 +211,7 @@ func run() error {
 
 	git := gitsync.New(st,
 		gitsync.WithEventBus(bus),
-		gitsync.WithBuilder(imgBuilder),
 		gitsync.WithWorkDir(cfg.GitWorkDir),
-		gitsync.WithHostArch(core.HostArch()),
 	)
 
 	opts := []api.Option{

@@ -104,6 +104,7 @@ func TestCreateImageExplicitFields(t *testing.T) {
 		GitRepoURL:    "https://example.com/repo.git",
 		GitPath:       "images/custom",
 		GitCommit:     "abc123",
+		BuiltCommit:   "abc123",
 		IsDiagnostics: true,
 	})
 	if err != nil {
@@ -111,7 +112,7 @@ func TestCreateImageExplicitFields(t *testing.T) {
 	}
 	if img.ID != "fixed-id" || img.Arch != "arm64" || img.BuildStatus != core.BuildReady ||
 		img.Source != core.SourceGit || img.GitRepoURL != "https://example.com/repo.git" ||
-		img.GitPath != "images/custom" || img.GitCommit != "abc123" || !img.IsDiagnostics {
+		img.GitPath != "images/custom" || img.GitCommit != "abc123" || img.BuiltCommit != "abc123" || !img.IsDiagnostics {
 		t.Errorf("explicit fields not preserved: %+v", img)
 	}
 }
@@ -358,6 +359,35 @@ func TestUpdateImageBuildPointerSemantics(t *testing.T) {
 
 	if _, err := s.UpdateImageBuild(ctx, "ghost", core.ImageBuildPatch{Status: &ready}); !errors.Is(err, sql.ErrNoRows) {
 		t.Errorf("UpdateImageBuild(missing) = %v, want sql.ErrNoRows", err)
+	}
+}
+
+func TestUpdateImageBuildBuiltCommit(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	img := mustCreateImage(t, s, core.Image{
+		Name:        "git-image",
+		Source:      core.SourceGit,
+		GitCommit:   "upstream-new",
+		BuiltCommit: "upstream-old",
+	})
+
+	commit := "upstream-new"
+	updated, err := s.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{BuiltCommit: &commit})
+	if err != nil {
+		t.Fatalf("UpdateImageBuild(built commit): %v", err)
+	}
+	if updated.BuiltCommit != commit || updated.GitCommit != commit {
+		t.Errorf("built/git commits = %q/%q, want %q/%q", updated.BuiltCommit, updated.GitCommit, commit, commit)
+	}
+
+	empty := ""
+	updated, err = s.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{BuiltCommit: &empty})
+	if err != nil {
+		t.Fatalf("UpdateImageBuild(clear built commit): %v", err)
+	}
+	if updated.BuiltCommit != "" {
+		t.Errorf("BuiltCommit = %q after explicit clear, want empty", updated.BuiltCommit)
 	}
 }
 

@@ -69,20 +69,33 @@ type candidate struct {
 // readable reason, and ok=false when nothing is eligible. nodeTags are
 // compared case-insensitively (trimmed); the arch must match exactly.
 func SelectImage(nodeTags []string, arch string, images []Image, pinnedImageID string) (Image, int, string, bool) {
-	// 1. Manual pin — explicit operator override; only build readiness gates.
+	return selectImage(nodeTags, arch, images, pinnedImageID, false)
+}
+
+// SelectDesiredImage picks the image a node wants next, including images that
+// are pending or currently building. It uses the same precedence and scoring
+// as SelectImage, but failed images are never desired so callers can fall back
+// to a ready image instead of retrying a broken build.
+func SelectDesiredImage(nodeTags []string, arch string, images []Image, pinnedImageID string) (Image, int, string, bool) {
+	return selectImage(nodeTags, arch, images, pinnedImageID, true)
+}
+
+func selectImage(nodeTags []string, arch string, images []Image, pinnedImageID string, desired bool) (Image, int, string, bool) {
+	// 1. Manual pin — explicit operator override; enabled/arch/required-tag
+	// gating does not apply. Failed images are never selected.
 	if pinnedImageID != "" {
 		for _, img := range images {
 			if img.ID == pinnedImageID {
-				if img.BuildStatus == BuildReady {
+				if selectableBuildStatus(img.BuildStatus, desired) {
 					return img, 0, ReasonPinned, true
 				}
-				break // pinned image exists but is not ready: fall through to scoring
+				break // pinned image exists but is ineligible: fall through to scoring
 			}
 		}
 	}
 
 	// 2/3. Tag scoring + deterministic tie-breaking.
-	cands := eligibleCandidates(nodeTags, arch, images)
+	cands := eligibleCandidates(nodeTags, arch, images, desired)
 	if len(cands) == 0 {
 		return Image{}, 0, ReasonNoEligibleImage, false
 	}
@@ -93,6 +106,13 @@ func SelectImage(nodeTags []string, arch string, images []Image, pinnedImageID s
 		}
 	}
 	return best.img, best.score, selectionReason(best), true
+}
+
+func selectableBuildStatus(status BuildStatus, desired bool) bool {
+	if status == BuildReady {
+		return true
+	}
+	return desired && (status == BuildPending || status == BuildBuilding)
 }
 
 // PreviewNode is the per-node input for PreviewSelection: the node row plus
@@ -114,6 +134,19 @@ type PreviewNode struct {
 // Node lifecycle state is intentionally not consulted here: the disabled →
 // iPXE exit override is a PXE-track concern (docs/WORK_PLAN.md §4 Track 1D).
 func PreviewSelection(nodes []PreviewNode, images []Image, generatedAt time.Time) SelectionPreviewDTO {
+	return previewSelection(nodes, images, generatedAt, SelectImage, nil)
+}
+
+// PreviewDesiredSelection computes desired-image selection outcomes and marks
+// images waiting in the in-memory build queue. The existing PreviewSelection
+// helper retains its signature for bootable-only callers.
+func PreviewDesiredSelection(nodes []PreviewNode, allImages []Image, queued map[string]bool, generatedAt time.Time) SelectionPreviewDTO {
+	return previewSelection(nodes, allImages, generatedAt, SelectDesiredImage, queued)
+}
+
+type imageSelector func(nodeTags []string, arch string, images []Image, pinnedImageID string) (Image, int, string, bool)
+
+func previewSelection(nodes []PreviewNode, images []Image, generatedAt time.Time, selectImage imageSelector, queued map[string]bool) SelectionPreviewDTO {
 	dto := SelectionPreviewDTO{
 		GeneratedAt: generatedAt,
 		Rows:        make([]PreviewRowDTO, 0, len(nodes)),
@@ -133,10 +166,12 @@ func PreviewSelection(nodes []PreviewNode, images []Image, generatedAt time.Time
 				}
 			}
 		}
-		sel, score, reason, ok := SelectImage(pn.Tags, pn.Node.Arch, images, pn.Node.PinnedImageID)
+		sel, score, reason, ok := selectImage(pn.Tags, pn.Node.Arch, images, pn.Node.PinnedImageID)
 		if ok {
 			row.NextImage = sel.Name
 			row.NextImageID = sel.ID
+			row.NextImageStatus = sel.BuildStatus
+			row.NextImageQueued = queued[sel.ID]
 		}
 		row.Score = score
 		row.Reason = reason
@@ -150,10 +185,10 @@ func PreviewSelection(nodes []PreviewNode, images []Image, generatedAt time.Time
 // each one. An image is eligible when it is enabled, build-ready, arch-matched,
 // and carries every required tag among nodeTags; additionally it must match at
 // least one node tag unless it is the is_default image.
-func eligibleCandidates(nodeTags []string, arch string, images []Image) []candidate {
+func eligibleCandidates(nodeTags []string, arch string, images []Image, desired bool) []candidate {
 	cands := make([]candidate, 0, len(images))
 	for _, img := range images {
-		if !img.Enabled || img.BuildStatus != BuildReady {
+		if !img.Enabled || !selectableBuildStatus(img.BuildStatus, desired) {
 			continue
 		}
 		if img.Arch != arch {

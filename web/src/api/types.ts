@@ -480,6 +480,12 @@ export interface ImageDTO {
   source: ImageSource;
   /** git_commit,omitempty */
   git_commit?: string;
+  /** built_commit,omitempty */
+  built_commit?: string;
+  /** update_available,omitempty */
+  update_available?: boolean;
+  /** build_queued,omitempty */
+  build_queued?: boolean;
   /** oci_ref,omitempty */
   oci_ref?: string;
   /** containerfile_path,omitempty */
@@ -572,6 +578,10 @@ export interface PreviewRowDTO {
   /** e.g. "Pinned", "Score 30 (2 tags + pri 10)", "Fallback default", "No eligible image" */
   reason: string;
   changed: boolean;
+  /** next_image_status,omitempty */
+  next_image_status?: BuildStatus;
+  /** next_image_queued,omitempty */
+  next_image_queued?: boolean;
 }
 
 // ---------------------------------------------------------------------------

@@ -14,7 +14,7 @@ import (
 const imageColumns = `id, name, arch, oci_ref, containerfile_path, oci_digest,
 	build_status, build_log, kernel_path, initrd_path, rootfs_path, kernel_args,
 	priority, is_default, is_diagnostics, enabled, source,
-	git_repo_url, git_path, git_commit, updated_at`
+	git_repo_url, git_path, git_commit, built_commit, updated_at`
 
 // CreateImage inserts a new image row together with its tags, in one
 // transaction. An empty ID is replaced with a generated one; empty Arch,
@@ -49,8 +49,8 @@ func (s *Store) CreateImage(ctx context.Context, img core.Image) (*core.Image, e
 		INSERT INTO images (id, name, arch, oci_ref, containerfile_path, oci_digest,
 			build_status, build_log, kernel_path, initrd_path, rootfs_path, kernel_args,
 			priority, is_default, is_diagnostics, enabled, source,
-			git_repo_url, git_path, git_commit, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			git_repo_url, git_path, git_commit, built_commit, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		id, img.Name, arch,
 		nullString(img.OCIRef), nullString(img.ContainerfilePath), nullString(img.OCIDigest),
 		string(buildStatus), nullString(img.BuildLog),
@@ -59,7 +59,7 @@ func (s *Store) CreateImage(ctx context.Context, img core.Image) (*core.Image, e
 		boolInt(img.IsDefault), boolInt(img.IsDiagnostics), boolInt(img.Enabled),
 		string(source),
 		nullString(img.GitRepoURL), nullString(img.GitPath), nullString(img.GitCommit),
-		nowString())
+		nullString(img.BuiltCommit), nowString())
 	if err != nil {
 		return nil, fmt.Errorf("store: create image %q: %w", img.Name, err)
 	}
@@ -188,13 +188,14 @@ func scanImage(row rowScanner) (core.Image, error) {
 		ociRef, containerfile, digest, buildLog sql.NullString
 		kernel, initrd, rootfs, kernelArgs      sql.NullString
 		gitRepoURL, gitPath, gitCommit          sql.NullString
+		builtCommit                             sql.NullString
 		buildStatus, source, updatedAt          string
 		isDefault, isDiagnostics, enabled       int64
 	)
 	if err := row.Scan(&img.ID, &img.Name, &img.Arch, &ociRef, &containerfile, &digest,
 		&buildStatus, &buildLog, &kernel, &initrd, &rootfs, &kernelArgs,
 		&img.Priority, &isDefault, &isDiagnostics, &enabled, &source,
-		&gitRepoURL, &gitPath, &gitCommit, &updatedAt); err != nil {
+		&gitRepoURL, &gitPath, &gitCommit, &builtCommit, &updatedAt); err != nil {
 		return core.Image{}, err
 	}
 	img.OCIRef = ociRef.String
@@ -213,6 +214,7 @@ func scanImage(row rowScanner) (core.Image, error) {
 	img.GitRepoURL = gitRepoURL.String
 	img.GitPath = gitPath.String
 	img.GitCommit = gitCommit.String
+	img.BuiltCommit = builtCommit.String
 	updated, err := parseTime(updatedAt)
 	if err != nil {
 		return core.Image{}, err
@@ -367,6 +369,9 @@ func (s *Store) UpdateImageBuild(ctx context.Context, id string, patch core.Imag
 	}
 	if patch.RootfsPath != nil {
 		add("rootfs_path", nullString(*patch.RootfsPath))
+	}
+	if patch.BuiltCommit != nil {
+		add("built_commit", nullString(*patch.BuiltCommit))
 	}
 	if len(sets) > 0 {
 		sets = append(sets, "updated_at = ?")

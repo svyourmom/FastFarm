@@ -309,12 +309,13 @@ type ImagePatch struct {
 // ImageBuildPatch carries build pipeline updates. String pointers distinguish
 // "set to empty" (explicit clear) from "leave unchanged".
 type ImageBuildPatch struct {
-	Status     *BuildStatus
-	BuildLog   *string // full log text (capped by store)
-	OCIDigest  *string
-	KernelPath *string
-	InitrdPath *string
-	RootfsPath *string
+	Status      *BuildStatus
+	BuildLog    *string // full log text (capped by store)
+	OCIDigest   *string
+	KernelPath  *string
+	InitrdPath  *string
+	RootfsPath  *string
+	BuiltCommit *string
 }
 
 // GitRepoPatch carries optional git repo field updates (nil = leave unchanged).

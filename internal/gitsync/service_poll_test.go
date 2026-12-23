@@ -133,9 +133,10 @@ func TestPollLoopStopsDeletedRepo(t *testing.T) {
 	}, "git activity to stop after repo deletion")
 }
 
-// TestSyncBuilderStreamsBuildLogEvents exercises WithBuilder: the adapter
-// calls core.ImageBuilder.Build and streams log lines to the bus.
-func TestSyncBuilderStreamsBuildLogEvents(t *testing.T) {
+// TestSyncPublishesSummaryWithoutCallingBuilder verifies lazy registration:
+// the deprecated builder injection is never invoked and the bus receives a
+// concise on-demand sync summary instead of per-image build events.
+func TestSyncPublishesSummaryWithoutCallingBuilder(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	repo := newTestRepo(t)
@@ -148,78 +149,70 @@ func TestSyncBuilderStreamsBuildLogEvents(t *testing.T) {
 	defer sub.Close()
 
 	builder := newFakeBuilder(4)
-	builder.log = "step 1/2: fetching rootfs"
 	svc := New(st, WithWorkDir(t.TempDir()), WithEventBus(bus), WithBuilder(builder))
-
 	if err := svc.Sync(ctx, gr.ID); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
-
-	img := builder.recvImage(t)
-	if img.Name != "cpu-base" {
-		t.Errorf("built %q, want cpu-base", img.Name)
+	if got := builder.names(); len(got) != 0 {
+		t.Errorf("Sync invoked builder for %v", got)
+	}
+	img, err := st.GetImageByName(ctx, "cpu-base")
+	if err != nil || img.BuildStatus != core.BuildPending {
+		t.Errorf("registered image = %+v, err = %v; want pending", img, err)
 	}
 
-	// Expect the queued event plus the builder's log line.
-	var sawQueued, sawLog bool
 	deadline := time.After(waitTimeout)
-	for !sawQueued || !sawLog {
+	for {
 		select {
 		case ev := <-sub.Events():
-			if ev.Type != core.EventBuild {
-				continue
-			}
-			switch {
-			case strings.Contains(ev.Message, "build queued") && ev.Image == "cpu-base":
-				sawQueued = true
-			case strings.Contains(ev.Message, "fetching rootfs") && ev.Image == "cpu-base":
-				sawLog = true
+			if ev.Type == core.EventBuild && strings.Contains(ev.Message, "synced 1 image definitions") && strings.Contains(ev.Message, "on-demand builds") {
+				return
 			}
 		case <-deadline:
-			t.Fatalf("missing events (queued=%v log=%v)", sawQueued, sawLog)
+			t.Fatal("missing lazy sync summary EventBuild")
 		}
 	}
 }
 
-// TestSyncBuildFailureMarksImageFailed verifies trigger errors are recorded
-// as BuildFailed and surfaced as EventError.
-func TestSyncBuildFailureMarksImageFailed(t *testing.T) {
+// TestSyncPreservesFailedImageWithoutRetry verifies that a newer upstream
+// commit does not clear a failed verdict or dispatch another eager build.
+func TestSyncPreservesFailedImageWithoutRetry(t *testing.T) {
 	ctx := context.Background()
 	st := openTestStore(t)
 	repo := newTestRepo(t)
 	repo.write("cpu/image.yaml", cpuYAML)
 	repo.commitAll("initial")
 	gr := createGitRepoRow(t, st, repo.bare)
-
-	bus := events.New()
-	sub := bus.Subscribe()
-	defer sub.Close()
-
 	trigger := newRecordingTrigger(4)
 	trigger.err = errBuildBoom
-	svc := New(st, WithWorkDir(t.TempDir()), WithEventBus(bus), WithBuildTrigger(trigger.Run))
+	svc := New(st, WithWorkDir(t.TempDir()), WithBuildTrigger(trigger.Run))
 
 	if err := svc.Sync(ctx, gr.ID); err != nil {
-		t.Fatalf("Sync: %v", err)
+		t.Fatalf("first Sync: %v", err)
 	}
-	img := trigger.recv(t, waitTimeout)
+	img, err := st.GetImageByName(ctx, "cpu-base")
+	if err != nil {
+		t.Fatalf("GetImageByName: %v", err)
+	}
+	failed := core.BuildFailed
+	if _, err := st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &failed}); err != nil {
+		t.Fatalf("mark failed: %v", err)
+	}
+	repo.write("cpu/image.yaml", strings.Replace(cpuYAML, ":1", ":2", 1))
+	repo.commitAll("update OCI tag")
+	if err := svc.Sync(ctx, gr.ID); err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
 
-	waitFor(t, func() bool {
-		got, err := st.GetImageByID(ctx, img.ID)
-		return err == nil && got.BuildStatus == core.BuildFailed
-	}, "build failure to be recorded")
-
-	var sawError bool
-	deadline := time.After(waitTimeout)
-	for !sawError {
-		select {
-		case ev := <-sub.Events():
-			if ev.Type == core.EventError && strings.Contains(ev.Message, "build of cpu-base failed") {
-				sawError = true
-			}
-		case <-deadline:
-			t.Fatal("missing EventError for failed build")
-		}
+	got, err := st.GetImageByID(ctx, img.ID)
+	if err != nil {
+		t.Fatalf("GetImageByID: %v", err)
+	}
+	if got.BuildStatus != core.BuildFailed {
+		t.Errorf("BuildStatus = %q after commit sync, want failed", got.BuildStatus)
+	}
+	if built := trigger.names(); len(built) != 0 || !trigger.drainEmpty() {
+		t.Errorf("failed image was automatically retried: %v", built)
 	}
 }
 
