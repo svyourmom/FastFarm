@@ -163,10 +163,6 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 	if notFound(w, err) {
 		return
 	}
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "%v", err)
-		return
-	}
 	if updated.Name != existing.Name {
 		if err := s.resolvePendingPinsAndQueue(ctx, *updated); err != nil {
 			writeError(w, http.StatusInternalServerError, "%v", err)

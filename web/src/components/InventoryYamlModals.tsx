@@ -196,6 +196,7 @@ export function ImportInventoryModal({
               className="w-full text-xs text-slate-400 file:mr-2 file:rounded-lg file:border-0 file:bg-slate-800 file:px-2.5 file:py-1.5 file:text-slate-200"
               onChange={(event) => {
                 const file = event.target.files?.[0];
+                event.target.value = '';
                 if (!file) return;
                 void file.text().then((text) => changeYaml(text));
               }}

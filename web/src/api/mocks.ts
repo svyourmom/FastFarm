@@ -1230,8 +1230,13 @@ function parseMockInventory(text: string): { entries: MockInventoryEntry[]; erro
     seen.add(mac);
     entry.mac = mac;
     entry.manualTags = mockTags(entry.manualTags);
-    if (entry.bmc.ip && !/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$/.test(entry.bmc.ip)) {
-      errors.push({ mac, field: 'bmc.ip', message: 'BMC ip must be a valid IP address or empty' });
+    if (
+      entry.bmc.ip &&
+      !/^(?:\d{1,3}\.){3}\d{1,3}$|^[0-9a-fA-F:]+$|^(?=.{1,253}$)(?=.*[a-zA-Z])[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*\.?$/.test(
+        entry.bmc.ip,
+      )
+    ) {
+      errors.push({ mac, field: 'bmc.ip', message: 'BMC ip must be a valid IP address, hostname, or empty' });
     }
   }
   return { entries, errors };

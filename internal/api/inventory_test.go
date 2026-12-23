@@ -76,7 +76,9 @@ func TestInventoryImportRejectsInvalidDocumentsWithoutWrites(t *testing.T) {
 		{name: "duplicate normalized MAC", body: "version: 1\nnodes:\n  - mac: AA-BB-CC-DD-EE-01\n  - mac: aa:bb:cc:dd:ee:01\n"},
 		{name: "bad MAC", body: "version: 1\nnodes:\n  - mac: not-a-mac\n"},
 		{name: "version", body: "version: 2\nnodes: []\n"},
-		{name: "BMC IP", body: "version: 1\nnodes:\n  - mac: aa:bb:cc:dd:ee:01\n    bmc:\n      ip: not-an-ip\n"},
+		{name: "BMC invalid whitespace", body: "version: 1\nnodes:\n  - mac: aa:bb:cc:dd:ee:01\n    bmc:\n      ip: \"192.0.2.1 extra\"\n"},
+		{name: "BMC invalid numeric IP", body: "version: 1\nnodes:\n  - mac: aa:bb:cc:dd:ee:01\n    bmc:\n      ip: 999.999.999.999\n"},
+		{name: "BMC URL scheme rejected", body: "version: 1\nnodes:\n  - mac: aa:bb:cc:dd:ee:01\n    bmc:\n      ip: \"https://idrac-01.lab\"\n"},
 		{name: "multiple documents", body: "version: 1\nnodes: []\n---\nversion: 1\nnodes: []\n"},
 	}
 	for _, tt := range tests {
@@ -389,5 +391,101 @@ func TestInventoryNodeDTOAndPatchClearPendingPin(t *testing.T) {
 	node, _ = st.GetNodeByMAC(context.Background(), node.MAC)
 	if node.PendingPinnedImage != "" {
 		t.Errorf("pending pin was not cleared: %+v", node)
+	}
+}
+
+func TestInventoryBMCHostnameRoundTrip(t *testing.T) {
+	st := openTestStore(t)
+	srv := newTestServer(t, st, newTestBus(t))
+	ts := newTestAPIServer(t, srv)
+	ctx := context.Background()
+	node, err := st.UpsertDiscoveredNode(ctx, "aa:bb:cc:dd:ee:41", "uuid-bmc-host", core.ArchX86_64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bmcHost := "idrac-gpu01.oob.lab"
+	bmcUser := "admin"
+	if _, err := st.UpdateNode(ctx, node.ID, core.NodePatch{BMCIP: &bmcHost, BMCUser: &bmcUser}); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := request(t, ts, http.MethodGet, "/api/v1/inventory/export", nil)
+	if exp.Code != http.StatusOK {
+		t.Fatalf("export: %d %s", exp.Code, exp.Body.String())
+	}
+	if !strings.Contains(exp.Body.String(), "ip: "+bmcHost) {
+		t.Fatalf("exported YAML missing BMC hostname %q:\n%s", bmcHost, exp.Body.String())
+	}
+
+	// Wipe and re-import the exact exported YAML to confirm hostname round-trip.
+	if err := st.DeleteNode(ctx, node.ID); err != nil {
+		t.Fatal(err)
+	}
+	imp := inventoryYAMLRequest(t, ts, "/api/v1/inventory/import?dry_run=false", exp.Body.String())
+	if imp.Code != http.StatusOK {
+		t.Fatalf("re-import hostname export: %d %s", imp.Code, imp.Body.String())
+	}
+	reimported, err := st.GetNodeByMAC(ctx, "aa:bb:cc:dd:ee:41")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reimported.BMCIP != bmcHost || reimported.BMCUser != bmcUser {
+		t.Errorf("re-imported BMC = (%q, %q), want (%q, %q)", reimported.BMCIP, reimported.BMCUser, bmcHost, bmcUser)
+	}
+}
+
+func TestInventoryDryRunSkipsBuiltinAndForeignContainerfileBuilds(t *testing.T) {
+	st := openTestStore(t)
+	builder := newOndemandTestBuilder()
+	srv := newTestServer(t, st, newTestBus(t), WithBuilder(builder), WithHostArch(core.ArchX86_64))
+	ts := newTestAPIServer(t, srv)
+
+	createImage(t, st, core.Image{
+		Name: "builtin-pending", Arch: core.ArchX86_64, BuildStatus: core.BuildPending,
+		Enabled: true, Source: core.SourceBuiltin, OCIRef: "example.invalid/builtin:latest",
+	})
+	createImage(t, st, core.Image{
+		Name: "foreign-cf-pending", Arch: core.ArchARM64, BuildStatus: core.BuildPending,
+		Enabled: true, Source: core.SourceGit, ContainerfilePath: "/repo/arm64/Containerfile",
+	})
+	createImage(t, st, core.Image{
+		Name: "foreign-oci-pending", Arch: core.ArchARM64, BuildStatus: core.BuildPending,
+		Enabled: true, Source: core.SourceGit, OCIRef: "example.invalid/arm64-oci:latest",
+	})
+
+	document := `version: 1
+nodes:
+  - mac: aa:bb:cc:dd:ee:42
+    pinned_image: builtin-pending
+  - mac: aa:bb:cc:dd:ee:43
+    pinned_image: foreign-cf-pending
+  - mac: aa:bb:cc:dd:ee:44
+    pinned_image: foreign-oci-pending
+`
+	w := inventoryYAMLRequest(t, ts, "/api/v1/inventory/import?dry_run=true", document)
+	if w.Code != http.StatusOK {
+		t.Fatalf("dry run: %d %s", w.Code, w.Body.String())
+	}
+	preview := decode[core.InventoryImportResultDTO](t, w)
+	if len(preview.BuildsQueued) != 1 || preview.BuildsQueued[0] != "foreign-oci-pending" {
+		t.Errorf("dry run BuildsQueued = %v, want [foreign-oci-pending]", preview.BuildsQueued)
+	}
+	var sawForeignWarn bool
+	for _, warn := range preview.Warnings {
+		if warn.MAC == "aa:bb:cc:dd:ee:43" && strings.Contains(warn.Message, "foreign-cf-pending") {
+			sawForeignWarn = true
+		}
+	}
+	if !sawForeignWarn {
+		t.Errorf("expected foreign Containerfile warning in preview, got %+v", preview.Warnings)
+	}
+
+	w = inventoryYAMLRequest(t, ts, "/api/v1/inventory/import?dry_run=false", document)
+	if w.Code != http.StatusOK {
+		t.Fatalf("apply: %d %s", w.Code, w.Body.String())
+	}
+	applied := decode[core.InventoryImportResultDTO](t, w)
+	if len(applied.BuildsQueued) != 1 || applied.BuildsQueued[0] != "foreign-oci-pending" {
+		t.Errorf("apply BuildsQueued = %v, want [foreign-oci-pending] (matching dry run)", applied.BuildsQueued)
 	}
 }

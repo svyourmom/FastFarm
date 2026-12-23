@@ -333,8 +333,17 @@ func (s *Server) handleImportInventory(w http.ResponseWriter, r *http.Request) {
 			arch = entry.existing.Arch
 		}
 		desired, _, _, selected := core.SelectDesiredImage(entry.desiredTags, arch, images, entry.upsert.PinnedImageID)
-		if selected && desired.BuildStatus == core.BuildPending {
-			buildImages[desired.Name] = desired
+		if selected && desired.BuildStatus == core.BuildPending && desired.Source != core.SourceBuiltin {
+			if s.isForeignContainerfile(desired) {
+				result.Warnings = append(result.Warnings, core.InventoryImportIssueDTO{
+					MAC:   entry.upsert.MAC,
+					Field: "builds_queued",
+					Message: fmt.Sprintf("image %q is a %s Containerfile on a %s host and will not auto-build",
+						desired.Name, desired.Arch, s.hostArch),
+				})
+			} else {
+				buildImages[desired.Name] = desired
+			}
 		}
 	}
 
@@ -452,9 +461,9 @@ func (s *Server) parseInventoryEntries(rawNodes []inventoryYAMLNode) ([]inventor
 			entry.upsert.BMCPassword = raw.BMC.Password
 			entry.upsert.UpdateBMCPassword = raw.BMC.Password != ""
 		}
-		if entry.upsert.BMCIP != "" && net.ParseIP(entry.upsert.BMCIP) == nil {
+		if entry.upsert.BMCIP != "" && !validBMCAddress(entry.upsert.BMCIP) {
 			errorsOut = append(errorsOut, core.InventoryImportIssueDTO{
-				MAC: mac, Field: "bmc.ip", Message: "BMC ip must be a valid IP address or empty",
+				MAC: mac, Field: "bmc.ip", Message: "BMC ip must be a valid IP address, hostname, or empty",
 			})
 			continue
 		}
@@ -497,6 +506,50 @@ func equalInventoryStrings(a, b []string) bool {
 		}
 	}
 	return true
+}
+
+// validBMCAddress accepts IPv4/IPv6 addresses or RFC 1123 hostnames (matching
+// docs/PLUGINS.md §3 and PATCH /api/v1/nodes/{id}) so exported BMC hostnames
+// round-trip cleanly while rejecting whitespace, URLs, and malformed numeric
+// IP-like strings such as "999.999.999.999".
+func validBMCAddress(raw string) bool {
+	if net.ParseIP(raw) != nil {
+		return true
+	}
+	host := strings.TrimSuffix(raw, ".")
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	hasAlpha := false
+	labels := strings.Split(host, ".")
+	for _, label := range labels {
+		if len(label) == 0 || len(label) > 63 {
+			return false
+		}
+		for i := 0; i < len(label); i++ {
+			c := label[i]
+			isDigit := c >= '0' && c <= '9'
+			isAlpha := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+			if isAlpha {
+				hasAlpha = true
+			}
+			if !isDigit && !isAlpha && c != '-' {
+				return false
+			}
+			if (i == 0 || i == len(label)-1) && c == '-' {
+				return false
+			}
+		}
+	}
+	return hasAlpha
+}
+
+func (s *Server) isForeignContainerfile(img core.Image) bool {
+	if s.hostArch == "" || img.ContainerfilePath == "" || img.OCIRef != "" {
+		return false
+	}
+	arch, ok := core.NormalizeArch(img.Arch)
+	return ok && arch != s.hostArch
 }
 
 // inventoryYAMLDecodeMessage deliberately does not return yaml.v3's error
