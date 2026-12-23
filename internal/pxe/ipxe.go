@@ -175,6 +175,18 @@ func RenderArchMissing(requestedArch string, availableArches []string) string {
 	return b.String()
 }
 
+// sanitizeBuildWaitRetryURL keeps the chain argument to one safe URL token.
+// Truncate at the first character that could terminate or extend an iPXE
+// command, including whitespace, command separators, and variable expansion.
+// Normal build-wait retries only need a single normalized arch parameter.
+func sanitizeBuildWaitRetryURL(retryURL string) string {
+	const unsafe = "\r\n\t ;&|${}'\"\\"
+	if i := strings.IndexAny(retryURL, unsafe); i >= 0 {
+		return retryURL[:i]
+	}
+	return retryURL
+}
+
 // RenderBuildWait renders a clean iPXE wait-and-retry loop for a desired
 // image whose artifacts are not ready yet. The image name is sanitized with
 // the same safe charset rule as architecture diagnostics so it cannot inject
@@ -184,7 +196,7 @@ func RenderBuildWait(imageName, retryURL string, retrySec int) string {
 		retrySec = 30
 	}
 	return fmt.Sprintf("#!ipxe\necho FastFarm: building image \"%s\" -- retrying in %ds...\nsleep %d\nchain %s",
-		sanitizeArchForEcho(imageName), retrySec, retrySec, retryURL)
+		sanitizeArchForEcho(imageName), retrySec, retrySec, sanitizeBuildWaitRetryURL(retryURL))
 }
 
 // RenderScript dispatches on kind. ScriptDiscovery (and any unrecognized

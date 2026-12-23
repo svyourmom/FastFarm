@@ -79,6 +79,16 @@ func newQueueTestStore(t *testing.T) *storepkg.Store {
 	return st
 }
 
+// queueClaimLostStore simulates another claimant winning the atomic
+// ClaimImageBuild race after EnsurePending has read a pending image.
+type queueClaimLostStore struct {
+	core.Store
+}
+
+func (queueClaimLostStore) ClaimImageBuild(context.Context, string) (*core.Image, bool, error) {
+	return nil, false, nil
+}
+
 func createQueueImage(t *testing.T, st core.Store, img core.Image) core.Image {
 	t.Helper()
 	if img.OCIRef == "" && img.ContainerfilePath == "" {
@@ -206,6 +216,7 @@ func TestQueueEnsurePendingEligibilityAndArchitectureGuard(t *testing.T) {
 	st := newQueueTestStore(t)
 	native := createQueueImage(t, st, core.Image{Name: "native", Enabled: true})
 	ready := createQueueImage(t, st, core.Image{Name: "ready", Enabled: true, BuildStatus: core.BuildReady})
+	building := createQueueImage(t, st, core.Image{Name: "building", Enabled: true, BuildStatus: core.BuildBuilding})
 	failed := createQueueImage(t, st, core.Image{Name: "failed", Enabled: true, BuildStatus: core.BuildFailed})
 	builtin := createQueueImage(t, st, core.Image{Name: "builtin", Enabled: true, Source: core.SourceBuiltin})
 	foreignCF := createQueueImage(t, st, core.Image{
@@ -227,9 +238,14 @@ func TestQueueEnsurePendingEligibilityAndArchitectureGuard(t *testing.T) {
 	if got := receiveQueueBuild(t, builder.started); got != native.ID {
 		t.Errorf("native build = %s, want %s", got, native.ID)
 	}
-	for _, img := range []core.Image{ready, failed, builtin} {
+	for _, img := range []core.Image{ready, building} {
 		if enqueued, skipped, err := queue.EnsurePending(ctx, img.ID, "test"); err != nil || enqueued || skipped {
 			t.Errorf("EnsurePending(%s) = (%v, %v, %v), want no-op", img.Name, enqueued, skipped, err)
+		}
+	}
+	for _, img := range []core.Image{failed, builtin} {
+		if enqueued, skipped, err := queue.EnsurePending(ctx, img.ID, "test"); err != nil || enqueued || !skipped {
+			t.Errorf("EnsurePending(%s) = (%v, %v, %v), want skipped", img.Name, enqueued, skipped, err)
 		}
 	}
 	if enqueued, skipped, err := queue.EnsurePending(ctx, foreignCF.ID, "test"); err != nil || enqueued || !skipped {
@@ -247,6 +263,28 @@ func TestQueueEnsurePendingEligibilityAndArchitectureGuard(t *testing.T) {
 	}, "foreign OCI build to finish")
 	if got := builder.builds(); len(got) != 2 || got[0] != native.ID || got[1] != foreignOCI.ID {
 		t.Errorf("builds = %v, want native and foreign OCI only", got)
+	}
+}
+
+func TestQueueEnsurePendingClaimRaceIsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	st := newQueueTestStore(t)
+	img := createQueueImage(t, st, core.Image{Name: "claim-race", Enabled: true})
+	builder := &queueTestBuilder{st: st, started: make(chan string, 1)}
+	queue := NewQueue(queueClaimLostStore{Store: st}, builder)
+	if err := queue.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(queue.Close)
+
+	enqueued, skipped, err := queue.EnsurePending(ctx, img.ID, "concurrent claim")
+	if err != nil || enqueued || skipped {
+		t.Fatalf("EnsurePending after lost claim = (%v, %v, %v), want (false, false, nil)", enqueued, skipped, err)
+	}
+	select {
+	case id := <-builder.started:
+		t.Fatalf("lost claim unexpectedly started build %s", id)
+	default:
 	}
 }
 
@@ -419,7 +457,7 @@ func TestQueueFinishBuildPersistsTerminalStatusWithoutBuilderWrites(t *testing.T
 	t.Run("success", func(t *testing.T) {
 		ctx := context.Background()
 		st := newQueueTestStore(t)
-		img := createQueueImage(t, st, core.Image{Name: "success", Enabled: true})
+		img := createQueueImage(t, st, core.Image{Name: "success", Enabled: true, GitCommit: "commit-123"})
 		b := &queueStatusLessBuilder{started: make(chan string, 1)}
 		queue := NewQueue(st, b)
 		if err := queue.Start(ctx); err != nil {
@@ -439,6 +477,13 @@ func TestQueueFinishBuildPersistsTerminalStatusWithoutBuilderWrites(t *testing.T
 			queue.mu.Unlock()
 			return err == nil && stored.BuildStatus == core.BuildReady && idle
 		}, "queue to persist successful build")
+		stored, err := st.GetImageByID(ctx, img.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.BuildStatus != core.BuildReady || stored.BuiltCommit != img.GitCommit {
+			t.Errorf("successful build = status %q built_commit %q, want ready and %q", stored.BuildStatus, stored.BuiltCommit, img.GitCommit)
+		}
 	})
 
 	t.Run("cancelled", func(t *testing.T) {

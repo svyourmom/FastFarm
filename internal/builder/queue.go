@@ -214,7 +214,13 @@ func (q *Queue) EnsurePending(ctx context.Context, imageID, reason string) (bool
 	if err != nil {
 		return false, false, err
 	}
-	if img.BuildStatus != core.BuildPending || img.Source == core.SourceBuiltin {
+	if img.BuildStatus == core.BuildReady || img.BuildStatus == core.BuildBuilding {
+		return false, false, nil
+	}
+	if img.BuildStatus == core.BuildFailed || img.Source == core.SourceBuiltin {
+		return false, true, nil
+	}
+	if img.BuildStatus != core.BuildPending {
 		return false, false, nil
 	}
 	if q.activeID == imageID || q.queued[imageID] {
@@ -244,7 +250,10 @@ func (q *Queue) EnsurePending(ctx context.Context, imageID, reason string) (bool
 			return false, false, err
 		}
 		if !ok {
-			return false, false, ErrAlreadyBuilding
+			// Another claim won between the read and this conditional update.
+			// Treat demand as already satisfied rather than surfacing a spurious
+			// internal error to node-facing API callers.
+			return false, false, nil
 		}
 		q.activeID, q.active = claimed.ID, claimed
 		q.signalLocked()
@@ -406,13 +415,24 @@ func (q *Queue) finishBuildLocked(img core.Image, buildErr error) {
 	if buildErr != nil {
 		status = core.BuildFailed
 	}
+	patch := core.ImageBuildPatch{Status: &status}
 	if buildErr == nil {
+		if img.GitCommit != "" {
+			commit := img.GitCommit
+			patch.BuiltCommit = &commit
+		}
 		current, err := q.st.GetImageByID(ctx, img.ID)
-		if err != nil || current.BuildStatus == core.BuildReady {
+		if err != nil {
+			return
+		}
+		// A real builder may already have persisted ready and its commit. Do
+		// not overwrite an existing commit, but fill an empty one even when the
+		// status write itself would be a no-op.
+		if current.BuildStatus == core.BuildReady && (patch.BuiltCommit == nil || current.BuiltCommit != "") {
 			return
 		}
 	}
-	_, _ = q.st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &status})
+	_, _ = q.st.UpdateImageBuild(ctx, img.ID, patch)
 }
 
 func (q *Queue) buildLog(imageName string) func(string) {

@@ -345,9 +345,12 @@ func TestOnDemandFailedAndForeignImagesFallBack(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
 		foreign bool
+		failed  bool
+		builtin bool
 	}{
-		{name: "failed"},
+		{name: "failed", failed: true},
 		{name: "foreign Containerfile", foreign: true},
+		{name: "pending builtin", builtin: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			st := openTestStore(t)
@@ -358,8 +361,17 @@ func TestOnDemandFailedAndForeignImagesFallBack(t *testing.T) {
 				Enabled: true, IsDefault: true, Source: core.SourceBuiltin,
 				OCIRef: "example.invalid/default:latest",
 			})
-			desired := createOnDemandImage(t, st, "desired", core.BuildPending)
-			if tc.foreign {
+			var desired *core.Image
+			if tc.builtin {
+				desired = createImage(t, st, core.Image{
+					Name: "desired", Arch: core.ArchX86_64, BuildStatus: core.BuildPending,
+					Enabled: true, Source: core.SourceBuiltin, OCIRef: "example.invalid/desired:latest",
+				})
+			} else {
+				desired = createOnDemandImage(t, st, "desired", core.BuildPending)
+			}
+			switch {
+			case tc.foreign:
 				desired.Arch = core.ArchARM64
 				desired.OCIRef = ""
 				desired.ContainerfilePath = "/repo/Containerfile"
@@ -368,7 +380,7 @@ func TestOnDemandFailedAndForeignImagesFallBack(t *testing.T) {
 				}); err != nil {
 					t.Fatal(err)
 				}
-			} else {
+			case tc.failed:
 				failed := core.BuildFailed
 				if _, err := st.UpdateImageBuild(context.Background(), desired.ID, core.ImageBuildPatch{Status: &failed}); err != nil {
 					t.Fatal(err)
@@ -404,6 +416,39 @@ func TestOnDemandFailedAndForeignImagesFallBack(t *testing.T) {
 				t.Errorf("unbuildable desired image triggered builds: %v", got)
 			}
 		})
+	}
+}
+
+func TestOnDemandBuildWaitRetryURLDropsUntrustedQuery(t *testing.T) {
+	st := openTestStore(t)
+	bus := newTestBus(t)
+	builder := newOndemandTestBuilder()
+	desired := createOnDemandImage(t, st, "desired", core.BuildPending)
+	srv := newTestServer(t, st, bus, WithBuilder(builder), WithHostArch(core.ArchX86_64))
+	ts := newTestAPIServer(t, srv)
+	const mac = "aa:bb:cc:00:20:02"
+	node, err := st.UpsertDiscoveredNode(context.Background(), mac, "uuid-retry-query", core.ArchX86_64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.UpdateNode(context.Background(), node.ID, core.NodePatch{PinnedImageID: &desired.ID}); err != nil {
+		t.Fatal(err)
+	}
+
+	w := request(t, ts, http.MethodGet, "/boot/"+mac+".ipxe?arch=x86_64&evil=foo%0Aboot", nil)
+	if w.Code != http.StatusOK {
+		t.Fatalf("build-wait iPXE: %d %s", w.Code, w.Body.String())
+	}
+	retryURL := pxe.JoinURL(ts.URL, "/boot/"+mac+".ipxe") + "?arch=x86_64"
+	want := pxe.RenderBuildWait(desired.Name, retryURL, 30)
+	if got := w.Body.String(); got != want {
+		t.Errorf("sanitized build-wait script mismatch\ngot:\n%s\nwant:\n%s", got, want)
+	}
+	if lines := strings.Split(w.Body.String(), "\n"); len(lines) != 4 {
+		t.Errorf("hostile query injected script lines: %q", w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "evil") || strings.Contains(w.Body.String(), "%0A") {
+		t.Errorf("untrusted query reached retry URL: %s", w.Body.String())
 	}
 }
 

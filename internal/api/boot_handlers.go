@@ -425,8 +425,11 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 	}
 	if kind == pxe.ScriptBuildWait {
 		retryURL := pxe.JoinURL(base, "/boot/"+mac+".ipxe")
-		if r.URL.RawQuery != "" {
-			retryURL += "?" + r.URL.RawQuery
+		// Forward only the one supported, normalized architecture parameter.
+		// Raw query strings are client-controlled and must never be interpolated
+		// into an iPXE chain command.
+		if norm, ok := core.NormalizeArch(requestedArch); requestedArch != "" && ok {
+			retryURL += "?arch=" + norm
 		}
 		s.serveIPXEScript(w, pxe.RenderBuildWait(waitImage.Name, retryURL, buildWaitRetrySec))
 		return

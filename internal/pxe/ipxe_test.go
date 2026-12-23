@@ -189,6 +189,32 @@ func TestRenderBuildWaitDefaultsAndSanitizes(t *testing.T) {
 	}
 }
 
+func TestRenderBuildWaitSanitizesRetryURL(t *testing.T) {
+	const base = "http://h:8080/boot/node.ipxe"
+	for _, tc := range []struct {
+		name     string
+		retryURL string
+		want     string
+	}{
+		{name: "newline", retryURL: base + "\nboot", want: base},
+		{name: "space", retryURL: base + " boot", want: base},
+		{name: "semicolon", retryURL: base + ";shell", want: base},
+		{name: "query separator", retryURL: base + "?arch=x86_64&evil=foo", want: base + "?arch=x86_64"},
+		{name: "variable expansion", retryURL: base + "?arch=x86_64${net0/mac}", want: base + "?arch=x86_64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := RenderBuildWait("image", tc.retryURL, 30)
+			lines := strings.Split(got, "\n")
+			if len(lines) != 4 {
+				t.Fatalf("hostile retry URL injected lines: %q", got)
+			}
+			if lines[3] != "chain "+tc.want {
+				t.Errorf("chain line = %q, want %q", lines[3], "chain "+tc.want)
+			}
+		})
+	}
+}
+
 func TestRenderScriptDispatch(t *testing.T) {
 	disc := DiscoveryParams{BaseURL: "http://b:8080", KernelPath: "/d/k", InitrdPath: "/d/i"}
 	img := ImageParams{KernelURL: "http://b:8080/k", InitrdURL: "http://b:8080/i", RootfsURL: "http://b:8080/r"}
