@@ -1110,6 +1110,60 @@ function mockSameTags(a: string[], b: string[]): boolean {
   return left.length === right.length && left.every((tag, index) => tag === right[index]);
 }
 
+/** Mirror core.SelectDesiredImage for inventory import and node mutations. */
+function mockDesiredImage(tags: string[], arch: string, pinnedID: string): ImageDTO | undefined {
+  const tagSet = new Set(tags.map((tag) => tag.trim().toLowerCase()));
+  const selectable = (img: ImageDTO) => img.build_status === 'ready' || img.build_status === 'pending' || img.build_status === 'building';
+  if (pinnedID) {
+    const pinned = state.images.find((img) => img.id === pinnedID);
+    if (pinned && selectable(pinned)) return pinned;
+  }
+
+  let best: ImageDTO | undefined;
+  let bestScore = 0;
+  let bestMatched = 0;
+  for (const img of state.images) {
+    if (!img.enabled || img.arch !== arch || !selectable(img)) continue;
+    let matched = 0;
+    let eligible = true;
+    for (const required of img.tags) {
+      const present = tagSet.has(required.tag.trim().toLowerCase());
+      if (required.required && !present) {
+        eligible = false;
+        break;
+      }
+      if (present) matched += 1;
+    }
+    if (!eligible || (matched === 0 && !img.is_default)) continue;
+    const score = matched * 10 + img.priority;
+    const updated = Date.parse(img.updated_at);
+    const bestUpdated = best ? Date.parse(best.updated_at) : 0;
+    if (!best || score > bestScore ||
+      (score === bestScore && matched > bestMatched) ||
+      (score === bestScore && matched === bestMatched && img.priority > best.priority) ||
+      (score === bestScore && matched === bestMatched && img.priority === best.priority && updated > bestUpdated) ||
+      (score === bestScore && matched === bestMatched && img.priority === best.priority && updated === bestUpdated && img.is_default && !best.is_default)) {
+      best = img;
+      bestScore = score;
+      bestMatched = matched;
+    }
+  }
+  return best;
+}
+
+/** Bind matching pending names without displacing an explicit concrete pin. */
+function resolveMockPendingPins(img: ImageDTO) {
+  for (const node of state.nodes) {
+    if (node.pending_pinned_image === img.name && !node.pinned_image_id) {
+      node.pinned_image_id = img.id;
+      node.pinned_image_name = img.name;
+      node.pending_pinned_image = undefined;
+    }
+  }
+  const activeDemand = state.nodes.some((node) => node.pinned_image_id === img.id && node.status !== 'disabled');
+  if (activeDemand) ensureOnDemandBuild(img, `pending inventory pin resolved for ${img.name}`);
+}
+
 function parseMockInventory(text: string): { entries: MockInventoryEntry[]; errors: InventoryImportResultDTO['errors'] } {
   const entries: MockInventoryEntry[] = [];
   const errors: InventoryImportResultDTO['errors'] = [];
@@ -1253,9 +1307,10 @@ function mockImportInventory(text: string, dryRun: boolean): InventoryImportResu
     result[action === 'create' ? 'created' : action === 'update' ? 'updated' : 'unchanged'] += 1;
     result.nodes.push({ mac: entry.mac, action, hostname: entry.hostname || undefined, pinned_image: entry.pinnedImage || undefined, pending_pin: !!pending });
     if (pending) result.warnings.push({ mac: entry.mac, field: 'pinned_image', message: `image "${pending}" does not exist yet; pin saved as pending` });
-    if (image?.build_status === 'pending' && pinnedID && status !== 'disabled') builds.add(image.name);
+    const desired = mockDesiredImage([...autoTags, ...manualTags], existing?.arch ?? '', pinnedID);
+    if (desired?.build_status === 'pending' && desired.source !== 'builtin' && status !== 'disabled') builds.add(desired.name);
 
-    if (!dryRun) {
+    if (!dryRun && action !== 'unchanged') {
       const node = existing ?? mkNode({ id: nextId('node'), mac: entry.mac, status, arch: '' });
       if (!existing) state.nodes.push(node);
       node.hostname = entry.hostname || undefined;
@@ -1274,7 +1329,14 @@ function mockImportInventory(text: string, dryRun: boolean): InventoryImportResu
         bmcPasswords.delete(node.id);
         node.has_bmc_password = false;
       }
-      if (image && pinnedID && status !== 'disabled') ensureOnDemandBuild(image, `inventory import ${entry.mac}`);
+    }
+  }
+  // Queue only after the complete preview has been computed, so an early
+  // build cannot change the selection or counts of later entries.
+  if (!dryRun) {
+    for (const name of builds) {
+      const img = state.images.find((candidate) => candidate.name === name);
+      if (img) ensureOnDemandBuild(img, `inventory import ${name}`);
     }
   }
   result.builds_queued = [...builds].sort();
@@ -1634,11 +1696,10 @@ export const mockApi = {
         n.has_bmc_password = true;
       }
     }
-    if (n.pinned_image_id) {
-      const pinned = state.images.find((i) => i.id === n.pinned_image_id);
-      if (pinned) ensureOnDemandBuild(pinned, `node pin ${n.mac}`);
+    if ((patch.pinned_image_id !== undefined || patch.manual_tags !== undefined) && n.status !== 'disabled') {
+      const desired = mockDesiredImage(n.tags, n.arch, n.pinned_image_id ?? '');
+      if (desired) ensureOnDemandBuild(desired, `node pin ${n.mac}`);
     }
-    n.last_seen_at = nowISO();
     return clone(n);
   },
 
@@ -1726,12 +1787,15 @@ export const mockApi = {
     };
     if (img.is_default) state.images.forEach((i) => (i.is_default = false));
     state.images.push(img);
-    return clone(img);
+    const response = clone(img);
+    resolveMockPendingPins(img);
+    return response;
   },
 
   async updateImage(id: string, patch: UpdateImageRequest): Promise<ImageDTO> {
     await delay();
     const img = findImageOrThrow(id);
+    const previousName = img.name;
     if (patch.name !== undefined) img.name = patch.name;
     if (patch.arch !== undefined) img.arch = patch.arch;
     if (patch.oci_ref !== undefined) img.oci_ref = patch.oci_ref || undefined;
@@ -1745,7 +1809,9 @@ export const mockApi = {
     }
     if (patch.enabled !== undefined) img.enabled = patch.enabled;
     img.updated_at = nowISO();
-    return clone(img);
+    const response = clone(img);
+    if (previousName !== img.name) resolveMockPendingPins(img);
+    return response;
   },
 
   async deleteImage(id: string): Promise<void> {

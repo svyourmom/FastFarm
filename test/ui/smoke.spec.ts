@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
 
 interface CompanionRequest {
   path: string;
@@ -254,6 +255,76 @@ test.describe('FastFarm Web UI smoke suite', () => {
     } finally {
       if (imageID) await request.delete(`/api/v1/images/${imageID}`).catch(() => undefined);
       if (nodeID) await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
+    }
+  });
+
+  test('Inventory YAML import previews, applies, and exports without passwords', async ({ page, request }) => {
+    const errs = trackErrors(page);
+    const mac = '52:54:00:aa:bb:44';
+    const hostname = 'yaml-smoke-01';
+    const imageName = 'smoke-future-image';
+    const password = 'yaml-smoke-plaintext-canary';
+    const document = `version: 1
+nodes:
+  - mac: "${mac}"
+    hostname: "${hostname}"
+    manual_tags: ["#Rack-Smoke"]
+    pinned_image: "${imageName}"
+    bmc:
+      ip: "192.0.2.44"
+      user: "smoke-admin"
+      password: "${password}"
+`;
+
+    try {
+      await page.goto('/inventory');
+      await page.getByRole('button', { name: 'Import YAML', exact: true }).click();
+      const importDialog = page.getByRole('dialog', { name: 'Import Inventory YAML', exact: true });
+      await importDialog.getByLabel('Inventory YAML', { exact: true }).fill(document);
+      await importDialog.getByRole('button', { name: 'Preview Import', exact: true }).click();
+      await expect(importDialog).toContainText('does not exist yet');
+      await expect(importDialog).toContainText('Created');
+      await expect(importDialog).toContainText(hostname);
+      await expect(importDialog.getByRole('button', { name: 'Apply Import', exact: true })).toBeEnabled();
+
+      const applied = page.waitForResponse(
+        (response) => response.url().includes('/api/v1/inventory/import') && response.request().method() === 'POST',
+      );
+      await importDialog.getByRole('button', { name: 'Apply Import', exact: true }).click();
+      expect((await applied).ok()).toBeTruthy();
+      await expect(importDialog).toHaveCount(0);
+      const row = page.getByRole('row').filter({ hasText: mac });
+      await expect(row).toBeVisible();
+      await expect(row).toContainText(hostname);
+      await expect(row).toContainText(`pending: ${imageName}`);
+      await expect(row.getByTitle('Pre-seeded — awaits first Discovery PXE boot').first()).toBeVisible();
+
+      await page.getByRole('button', { name: 'Export YAML', exact: true }).click();
+      const exportDialog = page.getByRole('dialog', { name: 'Export Inventory YAML', exact: true });
+      const passwordCheckbox = exportDialog.getByRole('checkbox', { name: /Include BMC passwords/ });
+      await expect(passwordCheckbox).not.toBeChecked();
+      const downloaded = page.waitForEvent('download');
+      await exportDialog.getByRole('button', { name: 'Download fastfarm-nodes.yaml', exact: true }).click();
+      const download = await downloaded;
+      expect(download.suggestedFilename()).toBe('fastfarm-nodes.yaml');
+      const path = await download.path();
+      expect(path).toBeTruthy();
+      const yaml = await readFile(path!, 'utf8');
+      expect(yaml).toContain(mac);
+      expect(yaml).toContain(hostname);
+      expect(yaml).toContain('#rack-smoke');
+      expect(yaml).toMatch(new RegExp(`pinned_image:\\s*["']?${imageName}`));
+      expect(yaml).not.toContain(password);
+      expect(yaml).not.toMatch(/password:/);
+
+      errs.assertClean();
+    } finally {
+      const response = await request.get('/api/v1/nodes').catch(() => null);
+      if (response?.ok()) {
+        const payload = (await response.json()) as { nodes: Array<{ id: string; mac: string }> };
+        const node = payload.nodes.find((candidate) => candidate.mac === mac);
+        if (node) await request.delete(`/api/v1/nodes/${node.id}`).catch(() => undefined);
+      }
     }
   });
 

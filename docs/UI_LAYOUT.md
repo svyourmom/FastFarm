@@ -163,11 +163,11 @@ Build status and queue badges (Image Management):
 
 ### 4.3 Node Inventory (`/inventory`)
 
-**Layout**: Searchable/filterable full-width **Hardware Inventory Table** (Hostname/MAC, Status, Arch, CPU Summary, RAM, GPUs/Accelerators, Storage Summary, `#tags`, Pinned Image) + a right-hand **Node Inspector Drawer** (`480px–560px` wide) when any node is selected.
+**Layout**: Searchable/filterable full-width **Hardware Inventory Table** (Hostname/MAC, Status, Arch, CPU Summary, RAM, GPUs/Accelerators, Storage Summary, `#tags`, Pinned Image) + a right-hand **Node Inspector Drawer** (`480px–560px` wide) when any node is selected. The toolbar also provides **Export YAML** and **Import YAML** actions next to Search and Tag Filter.
 
 ```text
 +-----------------------------------------------+------------------------------+
-| Node Inventory   [Search...] [Tag Filter ▾]   | NODE INSPECTOR: node-01  [✕] |
+| Node Inventory   [Export YAML] [Import YAML] [Search...] [Tag Filter ▾] | NODE INSPECTOR: node-01  [✕] |
 +-----------------------------------------------+------------------------------+
 | NODE       ARCH   CPU         RAM    GPUS     | Status: ● Online             |
 | ───────────────────────────────────────────── | IP: 192.168.1.41 [Copy ssh ⧉]|
@@ -202,6 +202,9 @@ Build status and queue badges (Image Management):
   - **Manual Tags Editor**: Auto tags shown as read-only chips; manual tags can be added/removed (`PATCH /api/v1/nodes/{id}`).
   - **Out-of-Band / BMC Editor**: `BMC IP`, `BMC Username`, and a write-only `BMC Password` input. Saving patches the node; a configured password is represented only by `has_bmc_password: true`, with an explicit **Clear** action to send `bmc_password: ""`. Omitting a new password preserves the stored secret.
   - **Conditional Plugins UI**: when `GET /api/v1/plugins` returns at least one manifest, a **Plugins** status/remove card shows liveness, last-seen time, and global actions; matching node capabilities appear in the inspector with tag filtering, offline-disabled buttons, confirmation, and dynamic parameter forms. With `{"plugins": []}`, the card, badges, and action buttons render nothing.
+  - **Pending image pin**: an amber `pending: <image-name>` badge appears in the table and inspector while an imported image name has not been created or synced yet. The inspector offers **Clear** (`pending_pinned_image: ""`); selecting a concrete image also clears a stale pending pin.
+  - **Pre-seeded nodes**: rows with `arch === ''` show `—` for Arch/CPU/RAM/GPUs/Storage with the tooltip *"Pre-seeded — awaits first Discovery PXE boot"*; the inspector explains that hardware collection is still pending.
+  - **YAML dialogs**: **Export YAML** summarizes the nodes-only download and has an unchecked **Include BMC passwords (plaintext)** checkbox with a safety warning. **Import YAML** accepts a `.yaml`/`.yml` file or pasted text, previews create/update/unchanged counts, per-node actions, warnings, queued builds, and validation errors, then applies only a valid preview and refreshes the table.
   - **Delete Node Button**: Confirmation dialog explaining *"Deleting this node removes its record and forces Discovery OS auto-re-scan on its next PXE boot."* Calls `DELETE /api/v1/nodes/{id}`.
 
 ---
@@ -303,6 +306,7 @@ web/
     │   ├── CopyButton.tsx        # One-click copy with toast feedback
     │   ├── ConfirmDialog.tsx     # Confirmation dialog for destructive actions
     │   ├── EditImageModal.tsx    # Edit image metadata/tags/default modal
+    │   ├── InventoryYamlModals.tsx # Export/import YAML dialogs and validation preview
     │   ├── GitRepos.tsx          # Connected Git repositories panel & sync trigger
     │   ├── Icons.tsx             # Inline SVG icon set
     │   ├── PreviewSelection.tsx  # Live tag-selection preview drawer

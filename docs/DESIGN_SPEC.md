@@ -225,11 +225,33 @@ FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`
 - **Core Views**:
   1. **Node Status Dashboard**: Live overview of all cluster nodes showing hostname/MAC, explicit lifecycle badge (`Discovering` / `Booting` / `Online` / `Offline` / `Disabled`), live IP address with copyable `ssh root@<ip>` command, derived `#tags`, active image, and a **Live PXE Activity Feed** streaming boot transitions in real time.
   2. **Image Management**: Create, edit, enable/disable, and delete custom images; configure OCI refs or lazily synced Git repositories (`image.yaml` + `Containerfile`); edit `#tags`, `required_tags`, priority, and default image; trigger queued builds and view build logs; see `queued` and `update available` states; run the live tag-selection preview against discovered nodes.
-  3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot.
+  3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, export/import portable YAML configuration, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot.
   4. **PXE Management**: Detailed PXE service health panel showing TFTP (`UDP/69`) and HTTP (`TCP/8080`) listener status, detected interface/IP, staged bootloaders (`undionly.kpxe`, `ipxe-x86_64.efi`, `ipxe-arm64.efi`), Discovery OS & Default Image readiness, live TFTP/iPXE request counters & recent errors, a copy-ready **Router DHCP Settings** card (Options `66`, `67`, `93`), and the optional **Head-Node Mode** gateway panel when `FF_DHCP_ENABLED=true`. *(v2 Roadmap: interactive router DHCP/PXE setup guides and vendor API integrations.)*
   5. **Clustering**: Dedicated top-level page for **Kubernetes (k3s) cluster bootstrapping** (Slices A + B): create clusters, assign nodes to `control-plane`/`worker` roles (bulk `#k8s` add), enable NVIDIA CUDA / AMD ROCm GPU Operator add-ons, watch server-computed formation status, download the CP-uploaded kubeconfig, and rotate join tokens — see [KUBERNETES.md](./KUBERNETES.md) and [UI_LAYOUT.md §4.5](./UI_LAYOUT.md).
   6. **Logs (`/logs`)**: Live server-log tail backed by a bounded in-memory log ring (`GET /api/v1/logs`), surfacing TFTP `RRQ`/`OACK`, HTTP boot/checkin/ready events, and `buildah`/`skopeo` image-build output with pause/resume, substring filter, and copy/download controls.
   7. **Time (`/time`)**: Cluster time source of truth, per-node clock skew telemetry, stateless NTP config, and opt-in (off by default) hardware RTC sync.
+
+### Portable node inventory YAML
+
+The Inventory page can download and restore a nodes-only `version: 1` YAML document. Export is deterministic and MAC-sorted; image pins use image **names**, never internal SQLite IDs:
+
+```yaml
+# FastFarm Node Inventory Export
+version: 1
+nodes:
+  - mac: "aa:bb:cc:dd:ee:ff"
+    hostname: "gpu-01"
+    manual_tags: ["#k8s", "#rack-a"]
+    pinned_image: "k8s-nvidia-x86_64"
+    disabled: false
+    bmc:
+      ip: "192.168.10.150"
+      user: "root"
+```
+
+`GET /api/v1/inventory/export` downloads `fastfarm-nodes.yaml`. BMC passwords are omitted unless the explicit `?include_bmc_passwords=true` opt-in is used; the UI checkbox is unchecked by default and warns that the resulting file contains plaintext secrets. `POST /api/v1/inventory/import?dry_run=true|false` strictly validates the same schema (including unknown fields, MACs, duplicates, and BMC IPs), previews creates/updates/unchanged rows and warnings, and applies valid changes in one SQLite transaction. Imports upsert by MAC and never delete omitted nodes. Blank or omitted `bmc.password` preserves an existing password; a non-empty value replaces it.
+
+An unknown `pinned_image` is saved as an amber `pending: <name>` pin. Creating, renaming, or Git-syncing that image binds the pin and queues its on-demand build when needed. A newly imported, never-seen MAC has `arch = ""`, no `last_seen_at`, and no hardware reports; its first PXE boot enters Discovery OS using the requested architecture, then fills hardware fields without overwriting imported hostname, tags, pins, disabled state, or BMC configuration.
 
 ---
 
@@ -327,7 +349,7 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 ## 7. API Surface (MVP)
 
 ### Boot & Discovery Endpoints (Node-Facing)
-- `GET /boot/{mac}.ipxe` — Returns dynamic iPXE boot script based on node state and image selection (transitions unknown node to `discovering`, known node to `booting`). The optional `?arch=<arch>` query (sent by `autoexec.ipxe`) selects the Discovery bundle for the client's architecture; an unsupported or unstaged arch receives the `arch_missing` diagnostic script and publishes `EventError`.
+- `GET /boot/{mac}.ipxe` — Returns dynamic iPXE boot script based on node state and image selection (transitions unknown node to `discovering`, known node to `booting`). A disabled node exits to local disk; a pre-seeded non-disabled node (`arch = ""`) enters Discovery OS before image selection. The optional `?arch=<arch>` query (sent by `autoexec.ipxe`) selects the Discovery bundle for the client's architecture; an unsupported or unstaged arch receives the `arch_missing` diagnostic script and publishes `EventError`.
 - `GET /boot/ssh_pubkey` — Returns the operator SSH public key as plain text for boot-time injection (`fastfarm-ready.sh`); 404 when no key is configured.
 - `POST /api/v1/checkin` — Accepts hardware JSON from Discovery OS, updates node/tags, returns selected image info.
 - `POST /api/v1/nodes/{mac}/ready` — Called on boot completion and as a 30s heartbeat by the booted OS with its live IP and booted image name; transitions node to `online`.
@@ -337,8 +359,10 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 - `GET /api/v1/pxe/health` — Returns detailed PXE health (detected interface/IP, TFTP/HTTP listener status, staged bootloaders incl. per-arch UEFI bootfiles, per-arch Discovery OS & Default Image readiness, request counters, and router Option 66/67 values). Mixed-arch additions (additive, `omitempty`): `option_67_uefi_x86_64`, `option_67_uefi_arm64`, `bootloaders_uefi_x86_64`, `bootloaders_uefi_arm64`, `discovery_os_by_arch`, `default_image_by_arch`.
 - `GET /api/v1/events` — Server-Sent Events (SSE) stream for the Live PXE Activity Feed and real-time node state updates.
 - `GET /api/v1/logs` — Returns recent server log lines from the bounded in-memory log ring (backing the **Logs** view).
-- `GET /api/v1/nodes` / `GET /api/v1/nodes/{id}` — List nodes, status, live IP, derived tags, latest hardware report, and selected image.
-- `PATCH /api/v1/nodes/{id}` — Update `hostname`, `status`, `pinned_image_id`, or manual `tags`.
+- `GET /api/v1/nodes` / `GET /api/v1/nodes/{id}` — List nodes, status, live IP, derived tags, latest hardware report, selected image, and any `pending_pinned_image` name.
+- `PATCH /api/v1/nodes/{id}` — Update `hostname`, `status`, `pinned_image_id`, `pending_pinned_image`, BMC fields, or manual `tags`. Setting a concrete pin also clears a stale pending pin unless explicitly supplied otherwise.
+- `GET /api/v1/inventory/export` — Download deterministic, MAC-sorted nodes-only YAML; `?include_bmc_passwords=true` is the sole password opt-in.
+- `POST /api/v1/inventory/import?dry_run=true|false` — Strict YAML preview/atomic upsert-by-MAC with validation issues, warnings, per-node actions, and pending-build preview. Request bodies are capped at 4 MiB.
 - `DELETE /api/v1/nodes/{id}` — Delete node record to force Discovery OS auto-re-explore on next boot.
 - `GET /api/v1/images` / `POST /api/v1/images` — List or create custom OCI images with tags and priority.
 - `PATCH /api/v1/images/{id}` / `DELETE /api/v1/images/{id}` — Update tags/priority/default flag or remove image.

@@ -112,8 +112,11 @@ You know with certainty that a node has booted into at least the default image w
 ## 5. Inspect Inventory or Force Re-Discovery
 
 1. Open the **Node Inventory** page and click any node to inspect its full hardware report (CPU model/cores, RAM, GPUs/PCI devices, NICs, disks) and auto-derived `#tags`.
-2. To add a manual tag (e.g., `#rack-1`) or pin a specific image, edit directly in the node drawer.
-3. If you change hardware (e.g., install a GPU or NIC) or want a clean re-scan, click **Delete Node**. On its next PXE boot, FastFarm treats it as unknown and automatically runs the Discovery OS again.
+2. To add a manual tag (e.g., `#rack-1`) or pin a specific image, edit directly in the node drawer. An imported image name that does not exist yet appears as an amber `pending: <name>` badge; creating, renaming, or Git-syncing that image binds it and queues the required on-demand build.
+3. Use **Export YAML** to back up portable node configuration. The download is deterministic and MAC-sorted and contains hostnames, manual tags, image-name pins, disabled state, and BMC details. **BMC passwords are omitted by default**. If you explicitly check **Include BMC passwords (plaintext)** for a private full backup, the YAML will contain plaintext secrets—do not commit that file to a shared repository.
+4. Use **Import YAML** to restore a backup or pre-seed a rack before machines PXE-boot. Choose a `.yaml`/`.yml` file or paste the document, then click **Preview Import**. Review creates, updates, unchanged rows, warnings, queued builds, and any validation errors; **Apply Import** is enabled only for a valid preview. Import is atomic and upserts by MAC without deleting nodes omitted from the file.
+5. A newly imported MAC is pre-seeded with no architecture or hardware report. Its first PXE boot runs Discovery OS and fills in hardware details while preserving the imported hostname, tags, pins, disabled state, and BMC settings. Blank or omitted BMC passwords preserve an existing stored password; a non-empty password replaces it. See the [portable YAML schema and API contract](./DESIGN_SPEC.md#5-web-interface-mvp).
+6. If you change hardware (e.g., install a GPU or NIC) or want a clean re-scan, click **Delete Node**. On its next PXE boot, FastFarm treats it as unknown and automatically runs the Discovery OS again.
 
 ---
 

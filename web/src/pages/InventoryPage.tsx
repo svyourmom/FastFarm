@@ -6,12 +6,20 @@
 
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
-import { deleteNode, getNode, listImages, listNodes, listPlugins, patchNode } from '../api/client';
-import type { NodeDTO, PluginDTO } from '../api/types';
+import {
+  deleteNode,
+  getNode,
+  listImages,
+  listNodes,
+  listPlugins,
+  patchNode,
+} from '../api/client';
+import type { InventoryImportResultDTO, NodeDTO, PluginDTO } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
 import { bytes, linkSpeed, mibToGiB, relTime } from '../lib/format';
 import { ConfirmDialog } from '../components/ConfirmDialog';
 import { CopyButton } from '../components/CopyButton';
+import { ExportInventoryModal, ImportInventoryModal } from '../components/InventoryYamlModals';
 import { IconTrash, IconX } from '../components/Icons';
 import { NodePluginActions, PluginsStatusCard } from '../components/PluginActions';
 import { NodeStatusBadge } from '../components/StatusBadge';
@@ -35,17 +43,25 @@ function storage(n: NodeDTO): string {
   return `${bytes(total)}${nvme ? ` (${nvme}× nvme)` : ''}`;
 }
 
+const preseededTitle = 'Pre-seeded — awaits first Discovery PXE boot';
+
+function PreseededDash() {
+  return <span title={preseededTitle}>—</span>;
+}
+
 // --- Node Inspector Drawer ------------------------------------------------------
 
 function NodeDrawer({
   nodeId,
   plugins,
   onPluginsChanged,
+  onNodeChanged,
   onClose,
 }: {
   nodeId: string;
   plugins: PluginDTO[];
   onPluginsChanged: () => void;
+  onNodeChanged: () => void;
   onClose: () => void;
 }) {
   const { data: node, loading, refresh } = useQuery(() => getNode(nodeId), [nodeId], { pollMs: 15_000 });
@@ -118,6 +134,7 @@ function NodeDrawer({
       await patchNode(nodeId, patch);
       toast(msg, 'success');
       refresh();
+      onNodeChanged();
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Update failed', 'error');
     }
@@ -199,6 +216,11 @@ function NodeDrawer({
                   <span className="text-xs text-slate-500">Status:</span>
                   <NodeStatusBadge status={node.status} />
                 </div>
+                {node.arch === '' && (
+                  <p className="mt-2 text-xs text-slate-500" title={preseededTitle}>
+                    {preseededTitle}
+                  </p>
+                )}
                 <div className="mt-2 flex items-center gap-1 text-xs">
                   <span className="w-8 text-slate-500">IP:</span>
                   <span className="font-mono text-slate-300">{node.ip_address ?? '—'}</span>
@@ -268,6 +290,21 @@ function NodeDrawer({
                       ))}
                     </select>
                   </div>
+                  {node.pending_pinned_image && (
+                    <div className="flex items-center gap-2 rounded-lg border border-amber-900/50 bg-amber-950/20 px-2.5 py-2">
+                      <span className="min-w-0 flex-1 font-mono text-xs text-amber-300">
+                        pending: {node.pending_pinned_image}
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Clear pending pin ${node.pending_pinned_image}`}
+                        className="rounded-lg border border-amber-700/50 px-2 py-1 text-xs text-amber-200 hover:bg-amber-900/30"
+                        onClick={() => void apply({ pending_pinned_image: '' }, 'Pending image pin cleared')}
+                      >
+                        Clear
+                      </button>
+                    </div>
+                  )}
                   <div className="flex items-center gap-2">
                     <span className="w-24 shrink-0 text-xs text-slate-500">Boot State</span>
                     <select
@@ -423,8 +460,7 @@ function NodeDrawer({
                 <h3 className={sectionTitle}>Hardware Report</h3>
                 {!node.hardware ? (
                   <p className="text-xs text-slate-500">
-                    No hardware report yet — discovery scan still running (node appears after the
-                    Discovery OS checkin).
+                    No hardware report yet — the first Discovery PXE boot and checkin are still pending.
                   </p>
                 ) : (
                   <div className="flex flex-col gap-3 text-xs">
@@ -562,11 +598,21 @@ function NodeDrawer({
 export function InventoryPage() {
   const [params, setParams] = useSearchParams();
   const selected = params.get('node');
-  const { data, loading } = useQuery(listNodes, [], { pollMs: 15_000 });
+  const { data, loading, refresh } = useQuery(listNodes, [], { pollMs: 15_000 });
   const { data: pluginData, refresh: refreshPlugins } = useQuery(listPlugins, [], { pollMs: 15_000 });
   const plugins = pluginData?.plugins ?? [];
   const [search, setSearch] = useState('');
   const [tagFilter, setTagFilter] = useState('');
+  const [exportOpen, setExportOpen] = useState(false);
+  const [importOpen, setImportOpen] = useState(false);
+
+  const inventoryImported = (result: InventoryImportResultDTO) => {
+    refresh();
+    toast(
+      `Inventory import: ${result.created} created, ${result.updated} updated, ${result.unchanged} unchanged`,
+      'success',
+    );
+  };
 
   const nodes = useMemo(() => data?.nodes ?? [], [data]);
   const allTags = useMemo(
@@ -601,7 +647,21 @@ export function InventoryPage() {
             Hardware reports collected by the Discovery OS on first PXE boot.
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+            onClick={() => setExportOpen(true)}
+          >
+            Export YAML
+          </button>
+          <button
+            type="button"
+            className="rounded-lg border border-slate-700 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
+            onClick={() => setImportOpen(true)}
+          >
+            Import YAML
+          </button>
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
@@ -669,24 +729,37 @@ export function InventoryPage() {
                       <td className="px-4 py-2.5">
                         <NodeStatusBadge status={n.status} />
                       </td>
-                      <td className="px-4 py-2.5 font-mono text-xs text-slate-400">{n.arch}</td>
-                      <td className="px-4 py-2.5 text-xs text-slate-400">
-                        {n.hardware ? `${n.hardware.cpu_cores}c/${n.hardware.cpu_threads}t` : '—'}
+                      <td className="px-4 py-2.5 font-mono text-xs text-slate-400">
+                        {n.arch === '' ? <PreseededDash /> : n.arch}
                       </td>
                       <td className="px-4 py-2.5 text-xs text-slate-400">
-                        {n.hardware ? mibToGiB(n.hardware.memory_mib) : '—'}
+                        {n.arch === '' ? <PreseededDash /> : n.hardware ? `${n.hardware.cpu_cores}c/${n.hardware.cpu_threads}t` : '—'}
                       </td>
-                      <td className="px-4 py-2.5 text-xs text-slate-400">{gpus(n)}</td>
-                      <td className="px-4 py-2.5 text-xs text-slate-400">{storage(n)}</td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">
+                        {n.arch === '' ? <PreseededDash /> : n.hardware ? mibToGiB(n.hardware.memory_mib) : '—'}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">
+                        {n.arch === '' ? <PreseededDash /> : gpus(n)}
+                      </td>
+                      <td className="px-4 py-2.5 text-xs text-slate-400">
+                        {n.arch === '' ? <PreseededDash /> : storage(n)}
+                      </td>
                       <td className="px-4 py-2.5">
                         <TagList tags={n.tags} manualTags={n.manual_tags} max={3} />
                       </td>
                       <td className="px-4 py-2.5 text-xs">
-                        {n.pinned_image_name ? (
-                          <span className="font-mono text-cyan-300">{n.pinned_image_name}</span>
-                        ) : (
-                          <span className="text-slate-600">auto</span>
-                        )}
+                        <div className="flex flex-col items-start gap-1">
+                          {n.pinned_image_name ? (
+                            <span className="font-mono text-cyan-300">{n.pinned_image_name}</span>
+                          ) : !n.pending_pinned_image ? (
+                            <span className="text-slate-600">auto</span>
+                          ) : null}
+                          {n.pending_pinned_image && (
+                            <span className="rounded-full bg-amber-500/10 px-2 py-0.5 font-mono text-[10px] text-amber-300 ring-1 ring-amber-500/30">
+                              pending: {n.pending_pinned_image}
+                            </span>
+                          )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -709,13 +782,25 @@ export function InventoryPage() {
                       </span>
                       <NodeStatusBadge status={n.status} />
                     </div>
-                    <div className="mt-1 font-mono text-[10px] text-slate-500">
-                      {n.mac} · {n.arch}
-                      {n.hardware ? ` · ${n.hardware.cpu_cores}c/${n.hardware.cpu_threads}t · ${mibToGiB(n.hardware.memory_mib)}` : ''}
+                    <div className="mt-1 font-mono text-[10px] text-slate-500" title={n.arch === '' ? preseededTitle : undefined}>
+                      {n.mac} · {n.arch === '' ? '—' : n.arch}
+                      {n.arch !== '' && n.hardware ? ` · ${n.hardware.cpu_cores}c/${n.hardware.cpu_threads}t · ${mibToGiB(n.hardware.memory_mib)}` : ''}
                     </div>
+                    {n.arch === '' && (
+                      <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-slate-500">
+                        {['CPU', 'RAM', 'GPUs', 'Storage'].map((label) => (
+                          <span key={label} title={preseededTitle}>
+                            {label}: <PreseededDash />
+                          </span>
+                        ))}
+                      </div>
+                    )}
                     <div className="mt-2">
                       <TagList tags={n.tags} manualTags={n.manual_tags} max={4} />
                     </div>
+                    {n.pending_pinned_image && (
+                      <div className="mt-2 font-mono text-[10px] text-amber-300">pending: {n.pending_pinned_image}</div>
+                    )}
                   </button>
                 </li>
               ))}
@@ -729,9 +814,12 @@ export function InventoryPage() {
           nodeId={selected}
           plugins={plugins}
           onPluginsChanged={refreshPlugins}
+          onNodeChanged={refresh}
           onClose={closeDrawer}
         />
       )}
+      {exportOpen && <ExportInventoryModal onClose={() => setExportOpen(false)} />}
+      {importOpen && <ImportInventoryModal onClose={() => setImportOpen(false)} onApplied={inventoryImported} />}
     </div>
   );
 }
