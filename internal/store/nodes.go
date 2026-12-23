@@ -16,7 +16,7 @@ import (
 // matters for scanNode).
 const nodeColumns = `id, mac, system_uuid, hostname, arch, status, ip_address,
 	bmc_ip, bmc_user, bmc_password,
-	pinned_image_id, last_booted_image_id, cluster_id, cluster_role, cluster_image_id, k8s_node, k8s_ready,
+	pinned_image_id, pending_pinned_image, last_booted_image_id, cluster_id, cluster_role, cluster_image_id, k8s_node, k8s_ready,
 	clock_offset_ms, clock_tz, rtc_utc,
 	last_seen_at, created_at`
 
@@ -38,7 +38,10 @@ func (s *Store) UpsertDiscoveredNode(ctx context.Context, mac, systemUUID, arch 
 	_, err = s.db.ExecContext(ctx, `
 		INSERT INTO nodes (id, mac, system_uuid, arch, status, last_seen_at, created_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(mac) DO UPDATE SET last_seen_at = excluded.last_seen_at`,
+		ON CONFLICT(mac) DO UPDATE SET
+			last_seen_at = excluded.last_seen_at,
+			arch = CASE WHEN nodes.arch = '' THEN excluded.arch ELSE nodes.arch END,
+			system_uuid = COALESCE(NULLIF(nodes.system_uuid, ''), excluded.system_uuid)`,
 		id, nmac, nullString(systemUUID), arch, string(core.StatusDiscovering), now, now)
 	if err != nil {
 		return nil, fmt.Errorf("store: upsert discovered node %s: %w", nmac, err)
@@ -126,6 +129,9 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 	}
 	if patch.PinnedImageID != nil {
 		add("pinned_image_id", nullString(*patch.PinnedImageID))
+	}
+	if patch.PendingPinnedImage != nil {
+		add("pending_pinned_image", *patch.PendingPinnedImage)
 	}
 	if patch.LastBootedID != nil {
 		add("last_booted_image_id", nullString(*patch.LastBootedID))
@@ -218,20 +224,20 @@ func (s *Store) MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, e
 // scanNode scans one nodes row (see nodeColumns) into a core.Node.
 func scanNode(row rowScanner) (*core.Node, error) {
 	var (
-		n                               core.Node
-		systemUUID, hostname, ipAddress sql.NullString
-		pinned, lastBooted, lastSeen    sql.NullString
-		clusterID, clusterRole          sql.NullString
-		clusterImageID                  sql.NullString
-		k8sNode                         sql.NullString
-		k8sReady                        int64
-		clockOffset                     sql.NullInt64
-		clockTZ                         sql.NullString
-		rtcUTC                          sql.NullBool
-		status, createdAt               string
+		n                                        core.Node
+		systemUUID, hostname, ipAddress          sql.NullString
+		pinned, pendingPin, lastBooted, lastSeen sql.NullString
+		clusterID, clusterRole                   sql.NullString
+		clusterImageID                           sql.NullString
+		k8sNode                                  sql.NullString
+		k8sReady                                 int64
+		clockOffset                              sql.NullInt64
+		clockTZ                                  sql.NullString
+		rtcUTC                                   sql.NullBool
+		status, createdAt                        string
 	)
 	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status,
-		&ipAddress, &n.BMCIP, &n.BMCUser, &n.BMCPassword, &pinned, &lastBooted,
+		&ipAddress, &n.BMCIP, &n.BMCUser, &n.BMCPassword, &pinned, &pendingPin, &lastBooted,
 		&clusterID, &clusterRole, &clusterImageID, &k8sNode, &k8sReady,
 		&clockOffset, &clockTZ, &rtcUTC, &lastSeen, &createdAt); err != nil {
 		return nil, err
@@ -241,6 +247,7 @@ func scanNode(row rowScanner) (*core.Node, error) {
 	n.Hostname = hostname.String
 	n.IPAddress = ipAddress.String
 	n.PinnedImageID = pinned.String
+	n.PendingPinnedImage = pendingPin.String
 	n.LastBootedImageID = lastBooted.String
 	n.ClusterID = clusterID.String
 	n.ClusterRole = core.ClusterRole(clusterRole.String)

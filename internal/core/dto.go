@@ -89,6 +89,7 @@ type NodeDTO struct {
 	AutoTags            []string   `json:"auto_tags"`
 	ManualTags          []string   `json:"manual_tags"`
 	PinnedImageID       string     `json:"pinned_image_id,omitempty"`
+	PendingPinnedImage  string     `json:"pending_pinned_image,omitempty"`
 	PinnedImageName     string     `json:"pinned_image_name,omitempty"`
 	LastBootedImageID   string     `json:"last_booted_image_id,omitempty"`
 	LastBootedImageName string     `json:"last_booted_image_name,omitempty"`
@@ -119,13 +120,42 @@ type NodeDTO struct {
 // PatchNodeRequest is the PATCH /api/v1/nodes/{id} body. Nil fields are left
 // unchanged. PinnedImageID "" clears the pin (back to tag scoring).
 type PatchNodeRequest struct {
-	Hostname      *string     `json:"hostname,omitempty"`
-	Status        *NodeStatus `json:"status,omitempty"`
-	PinnedImageID *string     `json:"pinned_image_id,omitempty"`
-	ManualTags    *[]string   `json:"manual_tags,omitempty"`
-	BMCIP         *string     `json:"bmc_ip,omitempty"`
-	BMCUser       *string     `json:"bmc_user,omitempty"`
-	BMCPassword   *string     `json:"bmc_password,omitempty"`
+	Hostname           *string     `json:"hostname,omitempty"`
+	Status             *NodeStatus `json:"status,omitempty"`
+	PinnedImageID      *string     `json:"pinned_image_id,omitempty"`
+	PendingPinnedImage *string     `json:"pending_pinned_image,omitempty"`
+	ManualTags         *[]string   `json:"manual_tags,omitempty"`
+	BMCIP              *string     `json:"bmc_ip,omitempty"`
+	BMCUser            *string     `json:"bmc_user,omitempty"`
+	BMCPassword        *string     `json:"bmc_password,omitempty"`
+}
+
+// InventoryImportIssueDTO describes one import validation error or warning.
+type InventoryImportIssueDTO struct {
+	MAC     string `json:"mac,omitempty"`
+	Field   string `json:"field,omitempty"`
+	Message string `json:"message"`
+}
+
+// InventoryImportItemDTO previews the desired action for one imported node.
+type InventoryImportItemDTO struct {
+	MAC         string `json:"mac"`
+	Action      string `json:"action"` // create | update | unchanged
+	Hostname    string `json:"hostname,omitempty"`
+	PinnedImage string `json:"pinned_image,omitempty"`
+	PendingPin  bool   `json:"pending_pin,omitempty"`
+}
+
+// InventoryImportResultDTO is the dry-run preview and applied-import summary.
+type InventoryImportResultDTO struct {
+	DryRun       bool                      `json:"dry_run"`
+	Created      int                       `json:"created"`
+	Updated      int                       `json:"updated"`
+	Unchanged    int                       `json:"unchanged"`
+	BuildsQueued []string                  `json:"builds_queued"`
+	Warnings     []InventoryImportIssueDTO `json:"warnings"`
+	Errors       []InventoryImportIssueDTO `json:"errors"`
+	Nodes        []InventoryImportItemDTO  `json:"nodes"`
 }
 
 // NodeListResponse wraps GET /api/v1/nodes.

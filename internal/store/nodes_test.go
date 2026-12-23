@@ -107,9 +107,10 @@ func TestUpsertDiscoveredNodeRefreshesLastSeen(t *testing.T) {
 	if n2.Status != core.StatusDiscovering {
 		t.Errorf("status = %q, want discovering", n2.Status)
 	}
-	// The upsert refreshes only last_seen_at: other attributes stay put.
-	if n2.SystemUUID != "" || n2.Arch != "x86_64" {
-		t.Errorf("re-upsert mutated attributes: system_uuid=%q arch=%q", n2.SystemUUID, n2.Arch)
+	// The upsert refreshes last_seen_at and fills previously empty discovery
+	// attributes, while a non-empty architecture remains authoritative.
+	if n2.SystemUUID != "uuid-later" || n2.Arch != "x86_64" {
+		t.Errorf("re-upsert discovery merge = system_uuid %q arch %q", n2.SystemUUID, n2.Arch)
 	}
 }
 

@@ -239,8 +239,8 @@ func TestMigration005FromExistingV4Database(t *testing.T) {
 		t.Fatalf("Open(existing v4 database): %v", err)
 	}
 	defer s.Close()
-	if n := queryInt(t, s, `SELECT COUNT(*) FROM schema_migrations`); n != 6 {
-		t.Errorf("schema_migrations rows = %d, want 6", n)
+	if n := queryInt(t, s, `SELECT COUNT(*) FROM schema_migrations`); n != 7 {
+		t.Errorf("schema_migrations rows = %d, want 7", n)
 	}
 	if n := queryInt(t, s, `SELECT COUNT(*) FROM schema_migrations WHERE version = 5 AND filename = '005_plugins.sql'`); n != 1 {
 		t.Errorf("migration 005 records = %d, want 1", n)
@@ -276,8 +276,8 @@ func TestMigration005FromExistingV4Database(t *testing.T) {
 		t.Fatalf("second Open(existing v4 database): %v", err)
 	}
 	defer reopened.Close()
-	if n := queryInt(t, reopened, `SELECT COUNT(*) FROM schema_migrations`); n != 6 {
-		t.Errorf("schema_migrations rows after reopen = %d, want 6", n)
+	if n := queryInt(t, reopened, `SELECT COUNT(*) FROM schema_migrations`); n != 7 {
+		t.Errorf("schema_migrations rows after reopen = %d, want 7", n)
 	}
 	if _, err := reopened.GetPluginByName(ctx, "after-v4"); err != nil {
 		t.Errorf("plugin did not survive reopen: %v", err)

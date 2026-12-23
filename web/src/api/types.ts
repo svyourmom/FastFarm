@@ -212,6 +212,8 @@ export interface NodeDTO {
   manual_tags: string[];
   /** pinned_image_id,omitempty */
   pinned_image_id?: string;
+  /** pending_pinned_image,omitempty — image name awaiting creation or sync */
+  pending_pinned_image?: string;
   /** pinned_image_name,omitempty */
   pinned_image_name?: string;
   /** last_booted_image_id,omitempty */
@@ -248,11 +250,41 @@ export interface PatchNodeRequest {
   status?: NodeStatus;
   /** "" clears the pin (back to tag scoring) */
   pinned_image_id?: string;
+  /** "" clears a pending image-name pin */
+  pending_pinned_image?: string;
   manual_tags?: string[];
   bmc_ip?: string;
   bmc_user?: string;
   /** Write-only password: omitted keeps the stored value; "" clears it. */
   bmc_password?: string;
+}
+
+/** InventoryImportIssueDTO — one import validation error or warning. */
+export interface InventoryImportIssueDTO {
+  mac?: string;
+  field?: string;
+  message: string;
+}
+
+/** InventoryImportItemDTO — desired action for one imported node. */
+export interface InventoryImportItemDTO {
+  mac: string;
+  action: 'create' | 'update' | 'unchanged';
+  hostname?: string;
+  pinned_image?: string;
+  pending_pin?: boolean;
+}
+
+/** InventoryImportResultDTO — dry-run preview and applied-import summary. */
+export interface InventoryImportResultDTO {
+  dry_run: boolean;
+  created: number;
+  updated: number;
+  unchanged: number;
+  builds_queued: string[];
+  warnings: InventoryImportIssueDTO[];
+  errors: InventoryImportIssueDTO[];
+  nodes: InventoryImportItemDTO[];
 }
 
 /** NodeListResponse — wraps GET /api/v1/nodes. */

@@ -26,6 +26,14 @@ type Store interface {
 	GetNodeByID(ctx context.Context, id string) (*Node, error)
 	ListNodes(ctx context.Context) ([]Node, error)
 
+	// ApplyInventoryImport atomically upserts validated node configuration by
+	// MAC and replaces manual tags. It returns the resulting rows in input order.
+	ApplyInventoryImport(ctx context.Context, entries []InventoryNodeUpsert) ([]Node, error)
+
+	// ResolvePendingPinsForImage binds matching pending pins to imageID and
+	// returns the number of nodes resolved.
+	ResolvePendingPinsForImage(ctx context.Context, imageName, imageID string) (int, error)
+
 	// UpdateNode applies the non-nil fields of patch to the node and returns
 	// the updated row. Used by PATCH /api/v1/nodes/{id} (hostname, status,
 	// pinned image) and lifecycle transitions.
@@ -264,14 +272,31 @@ type Store interface {
 
 // NodePatch carries optional node field updates (nil = leave unchanged).
 type NodePatch struct {
-	Hostname      *string
-	Status        *NodeStatus
-	IPAddress     *string
-	BMCIP         *string
-	BMCUser       *string
-	BMCPassword   *string // nil keeps the stored password; "" clears it
-	PinnedImageID *string // "" clears the pin
-	LastBootedID  *string
+	Hostname           *string
+	Status             *NodeStatus
+	IPAddress          *string
+	BMCIP              *string
+	BMCUser            *string
+	BMCPassword        *string // nil keeps the stored password; "" clears it
+	PinnedImageID      *string // "" clears the pin
+	PendingPinnedImage *string // "" clears a pending pin
+	LastBootedID       *string
+}
+
+// InventoryNodeUpsert is one validated portable-inventory node entry. The API
+// resolves PinnedImageID by image name before calling the store; an unknown
+// image is represented by PendingPinnedImage instead.
+type InventoryNodeUpsert struct {
+	MAC                string
+	Hostname           string
+	ManualTags         []string
+	PinnedImageID      string
+	PendingPinnedImage string
+	Disabled           bool
+	BMCIP              string
+	BMCUser            string
+	BMCPassword        string
+	UpdateBMCPassword  bool // false preserves the stored password, including for blank input
 }
 
 // ClusterPatch carries optional cluster field updates (nil = leave

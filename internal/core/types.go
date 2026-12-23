@@ -451,8 +451,9 @@ type Node struct {
 	BMCUser     string `json:"bmc_user,omitempty"`
 	BMCPassword string `json:"-"`
 
-	PinnedImageID     string `json:"pinned_image_id,omitempty"`
-	LastBootedImageID string `json:"last_booted_image_id,omitempty"`
+	PinnedImageID      string `json:"pinned_image_id,omitempty"`
+	PendingPinnedImage string `json:"pending_pinned_image,omitempty"`
+	LastBootedImageID  string `json:"last_booted_image_id,omitempty"`
 
 	// Cluster membership (migration 002, docs/PLANS/kubernetes-clustering.md);
 	// empty when the node is not assigned to a cluster.

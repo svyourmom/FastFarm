@@ -31,10 +31,13 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		tsName     string
 		wantFields int // sanity: catches vacuous parses
 	}{
-		{core.NodeDTO{}, "NodeDTO", 29},
+		{core.NodeDTO{}, "NodeDTO", 30},
 		{core.ImageDTO{}, "ImageDTO", 18},
 		{core.PreviewRowDTO{}, "PreviewRowDTO", 12},
-		{core.PatchNodeRequest{}, "PatchNodeRequest", 7},
+		{core.PatchNodeRequest{}, "PatchNodeRequest", 8},
+		{core.InventoryImportResultDTO{}, "InventoryImportResultDTO", 8},
+		{core.InventoryImportItemDTO{}, "InventoryImportItemDTO", 5},
+		{core.InventoryImportIssueDTO{}, "InventoryImportIssueDTO", 3},
 		{core.HardwareReport{}, "HardwareReport", 16},
 		{core.PXEHealth{}, "PXEHealth", 20},
 		{core.NodeListResponse{}, "NodeListResponse", 1},
