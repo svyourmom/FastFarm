@@ -1,6 +1,6 @@
 # Plan: Inventory YAML Export / Import, Pending Pins & Pre-Seeded Nodes (PR 2 of 2)
 
-> **Status**: 📋 **Planned (Queued behind PR 1)** — depends on [PLANS/on-demand-builds.md](./on-demand-builds.md) (PR 1) merging to `main` first so imported / auto-bound pins seamlessly trigger the 1-at-a-time on-demand build queue.
+> **Status**: 📋 **Planned (Ready for Implementation)** — PR 1 ([PLANS/on-demand-builds.md](./on-demand-builds.md)) is now merged on `main`, so imported / auto-bound pins seamlessly trigger the 1-at-a-time on-demand build queue.
 > **Scope**: [docs/DESIGN_SPEC.md](../DESIGN_SPEC.md) · [docs/UI_LAYOUT.md](../UI_LAYOUT.md) · [docs/GETTING_STARTED.md](../GETTING_STARTED.md) · [docs/WORK_PLAN.md](../WORK_PLAN.md) · [docs/website/getting-started.html](../website/getting-started.html) · [docs/website/index.html](../website/index.html)
 
 ---

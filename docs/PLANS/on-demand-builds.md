@@ -1,6 +1,6 @@
 # Plan: On-Demand Image Builds & Serialized Build Queue (PR 1 of 2)
 
-> **Status**: 📋 **Planned (Ready for Implementation)** — PR 1 of the two-PR workflow paired with [PLANS/inventory-yaml.md](./inventory-yaml.md) (PR 2).
+> **Status**: ✅ **Merged on `main`** — Tracks 0 and A–C complete + review hardening (`3805798`). Paired with [PLANS/inventory-yaml.md](./inventory-yaml.md) (PR 2). Optional homelab smoke check (§5.3) remains open.
 > **Scope**: [docs/CUSTOM_IMAGES.md](../CUSTOM_IMAGES.md) · [docs/DESIGN_SPEC.md](../DESIGN_SPEC.md) · [docs/UI_LAYOUT.md](../UI_LAYOUT.md) · [docs/website/custom-images.html](../website/custom-images.html) · [docs/website/getting-started.html](../website/getting-started.html)
 
 ---
