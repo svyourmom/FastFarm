@@ -1,15 +1,14 @@
 package api
 
 import (
-	"context"
 	"database/sql"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 
+	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
 )
 
@@ -22,7 +21,7 @@ func (s *Server) handleListImages(w http.ResponseWriter, r *http.Request) {
 	}
 	dtos := make([]core.ImageDTO, 0, len(images))
 	for _, img := range images {
-		dtos = append(dtos, imageDTO(img))
+		dtos = append(dtos, s.imageDTO(img))
 	}
 	writeJSON(w, http.StatusOK, core.ImageListResponse{Images: dtos})
 }
@@ -94,7 +93,7 @@ func (s *Server) handleCreateImage(w http.ResponseWriter, r *http.Request) {
 		created = updated
 	}
 
-	writeJSON(w, http.StatusCreated, imageDTO(*created))
+	writeJSON(w, http.StatusCreated, s.imageDTO(*created))
 }
 
 // handleUpdateImage answers PATCH /api/v1/images/{id}. A non-nil Tags slice
@@ -160,7 +159,7 @@ func (s *Server) handleUpdateImage(w http.ResponseWriter, r *http.Request) {
 	if notFound(w, err) {
 		return
 	}
-	writeJSON(w, http.StatusOK, imageDTO(*updated))
+	writeJSON(w, http.StatusOK, s.imageDTO(*updated))
 }
 
 // handleDeleteImage answers DELETE /api/v1/images/{id}. Builtin images
@@ -200,95 +199,32 @@ func (s *Server) handleDeleteImage(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// handleBuildImage answers POST /api/v1/images/{id}/build: flips the image to
-// building, answers 202 with the updated DTO immediately, and runs the build
-// in the background (surviving client disconnects) with log lines streamed as
-// build events on the bus.
+// handleBuildImage answers POST /api/v1/images/{id}/build through the shared
+// FIFO queue. An idle request is claimed synchronously and returns building;
+// a busy request returns 202 with build_queued while preserving a ready row's
+// existing artifacts until its turn begins.
 func (s *Server) handleBuildImage(w http.ResponseWriter, r *http.Request) {
-	if s.builder == nil {
+	if s.buildQueue == nil {
 		writeError(w, http.StatusNotImplemented, "image builder not wired")
 		return
 	}
-	ctx := r.Context()
-	id := r.PathValue("id")
-	img, err := s.st.GetImageByID(ctx, id)
-	if notFound(w, err) {
-		return
-	}
-	// Builtin images are built by the appliance itself (EnsureDefault runs
-	// the bundled Containerfile on startup); an operator-triggered build of
-	// the builtin row would race that managed build and its artifacts are
-	// not operator-editable.
-	if img.Source == core.SourceBuiltin {
-		writeError(w, http.StatusConflict, "builtin image %q cannot be built manually", img.Name)
-		return
-	}
-	if img.BuildStatus == core.BuildBuilding {
-		writeError(w, http.StatusConflict, "image %s is already building", img.Name)
-		return
-	}
-
-	// Claim the build atomically. The pre-check above is only a cheap fast
-	// path: two concurrent requests can both pass it, so the store's
-	// conditional UPDATE (WHERE build_status <> 'building') is what actually
-	// guarantees a single build per image.
-	updated, claimed, err := s.st.ClaimImageBuild(ctx, id)
+	img, queued, err := s.buildQueue.EnqueueManual(r.Context(), r.PathValue("id"))
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
 			writeError(w, http.StatusNotFound, "not found")
-			return
+		case errors.Is(err, builder.ErrBuiltinImage), errors.Is(err, builder.ErrAlreadyBuilding):
+			writeError(w, http.StatusConflict, "%v", err)
+		case errors.Is(err, builder.ErrQueueClosed):
+			writeError(w, http.StatusServiceUnavailable, "%v", err)
+		default:
+			writeError(w, http.StatusInternalServerError, "%v", err)
 		}
-		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	if !claimed {
-		// Lost the race: a concurrent request claimed the build first.
-		writeError(w, http.StatusConflict, "image %s is already building", img.Name)
-		return
-	}
-	writeJSON(w, http.StatusAccepted, imageDTO(*updated))
-
-	// The build outlives the request: WithoutCancel keeps the context alive
-	// after the handler returns; cancellation is then the server shutdown's
-	// job (cmd/fastfarm drains on SIGINT/SIGTERM).
-	buildCtx := context.WithoutCancel(r.Context())
-	go s.runBuild(buildCtx, *updated)
-}
-
-// runBuild drives one background build: streams onLog lines as build events,
-// then records ready (success) or failed + an error event.
-func (s *Server) runBuild(ctx context.Context, img core.Image) {
-	onLog := func(line string) {
-		s.publish(core.Event{
-			Type:    core.EventBuild,
-			Time:    s.now(),
-			Image:   img.Name,
-			Message: line,
-		})
-	}
-	err := s.builder.Build(ctx, img, onLog)
-	if err != nil {
-		failed := core.BuildFailed
-		if _, uerr := s.st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &failed}); uerr != nil {
-			// Best effort: the row may be gone (image deleted mid-build).
-			_ = uerr
-		}
-		s.publish(core.Event{
-			Type:    core.EventError,
-			Time:    s.now(),
-			Image:   img.Name,
-			Message: fmt.Sprintf("build of %s failed: %v", img.Name, err),
-		})
-		return
-	}
-	// Success: ensure the row ends up ready (the builder may already have set
-	// it; only patch when it is not).
-	current, err := s.st.GetImageByID(ctx, img.ID)
-	if err != nil || current.BuildStatus == core.BuildReady {
-		return
-	}
-	ready := core.BuildReady
-	_, _ = s.st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &ready})
+	dto := s.imageDTO(*img)
+	dto.BuildQueued = queued
+	writeJSON(w, http.StatusAccepted, dto)
 }
 
 // handleImageLogs answers GET /api/v1/images/{id}/logs.
@@ -345,11 +281,14 @@ func isInlineContainerfile(v string) bool {
 // excluded — nodes fetch assets via GET /assets/{image_id}/{file}).
 func imageDTO(img core.Image) core.ImageDTO {
 	dto := core.ImageDTO{
-		ID:                img.ID,
-		Name:              img.Name,
-		Arch:              img.Arch,
-		Source:            img.Source,
-		GitCommit:         img.GitCommit,
+		ID:          img.ID,
+		Name:        img.Name,
+		Arch:        img.Arch,
+		Source:      img.Source,
+		GitCommit:   img.GitCommit,
+		BuiltCommit: img.BuiltCommit,
+		UpdateAvailable: img.Source == core.SourceGit && img.BuildStatus == core.BuildReady &&
+			img.GitCommit != "" && img.BuiltCommit != "" && img.GitCommit != img.BuiltCommit,
 		OCIRef:            img.OCIRef,
 		ContainerfilePath: img.ContainerfilePath,
 		BuildStatus:       img.BuildStatus,
@@ -363,6 +302,16 @@ func imageDTO(img core.Image) core.ImageDTO {
 	}
 	for _, t := range img.Tags {
 		dto.Tags = append(dto.Tags, core.ImageTagDTO{Tag: t.Tag, Required: t.Required})
+	}
+	return dto
+}
+
+// imageDTO renders the queue's computed, in-memory waiting state alongside
+// the persisted image row.
+func (s *Server) imageDTO(img core.Image) core.ImageDTO {
+	dto := imageDTO(img)
+	if s.buildQueue != nil {
+		dto.BuildQueued = s.buildQueue.IsQueued(img.ID)
 	}
 	return dto
 }

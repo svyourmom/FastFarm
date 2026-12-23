@@ -122,6 +122,10 @@ func (s *Server) handleCreateCluster(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	if err := s.ensureImageDemand(ctx, created.ImageID, "cluster image selected"); err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
 	dto, err := s.clusterDTO(ctx, *created)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
@@ -189,6 +193,10 @@ func (s *Server) handleUpdateCluster(w http.ResponseWriter, r *http.Request) {
 		default:
 			writeError(w, http.StatusInternalServerError, "%v", err)
 		}
+		return
+	}
+	if err := s.ensureImageDemand(ctx, updated.ImageID, "cluster image updated"); err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
 	dto, err := s.clusterDTO(ctx, *updated)
@@ -357,6 +365,10 @@ func (s *Server) handleAssignClusterNode(w http.ResponseWriter, r *http.Request)
 		default:
 			writeError(w, http.StatusInternalServerError, "%v", err)
 		}
+		return
+	}
+	if err := s.ensureImageDemand(ctx, effectiveImageID, "cluster node assigned"); err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
 	s.emitNodeHook(plugins.HookClusterAssigned, *node)

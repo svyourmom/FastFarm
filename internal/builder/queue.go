@@ -151,8 +151,21 @@ func (q *Queue) EnqueueManual(ctx context.Context, imageID string) (*core.Image,
 	if img.Source == core.SourceBuiltin {
 		return nil, false, ErrBuiltinImage
 	}
-	if q.activeID == imageID || q.queued[imageID] || img.BuildStatus == core.BuildBuilding {
+	if q.queued[imageID] || img.BuildStatus == core.BuildBuilding {
 		return nil, false, ErrAlreadyBuilding
+	}
+	var retired *core.Image
+	if q.activeID == imageID {
+		if img.BuildStatus != core.BuildReady && img.BuildStatus != core.BuildFailed {
+			return nil, false, ErrAlreadyBuilding
+		}
+		// The real builder persists its terminal status just before Build
+		// returns. Treat that as completion even if the worker has not cleaned
+		// up its active entry yet, so an immediate rebuild is not a spurious
+		// duplicate. The worker uses pointer ownership to avoid finishing or
+		// clearing a newer build generation.
+		retired = q.active
+		q.activeID, q.active = "", nil
 	}
 	if q.activeID != "" || len(q.pending) > 0 {
 		q.pending = append(q.pending, imageID)
@@ -169,9 +182,15 @@ func (q *Queue) EnqueueManual(ctx context.Context, imageID string) (*core.Image,
 
 	claimed, ok, err := q.st.ClaimImageBuild(ctx, imageID)
 	if err != nil {
+		if retired != nil {
+			q.activeID, q.active = imageID, retired
+		}
 		return nil, false, err
 	}
 	if !ok {
+		if retired != nil {
+			q.activeID, q.active = imageID, retired
+		}
 		return nil, false, ErrAlreadyBuilding
 	}
 	q.activeID, q.active = claimed.ID, claimed
@@ -343,19 +362,27 @@ func (q *Queue) run(ctx context.Context, done chan struct{}) {
 			}
 			q.activeID, q.active = img.ID, img
 		}
-		img := *q.active
+		active := q.active
+		img := *active
 		q.mu.Unlock()
 
 		err := q.builder.Build(ctx, img, q.buildLog(img.Name))
 
 		q.mu.Lock()
-		q.activeID, q.active = "", nil
+		// A manual rebuild may have observed a terminal status persisted by
+		// the builder and retired this generation before Build returned. Only
+		// the worker owning the current pointer may publish final status or
+		// clear active state; otherwise it could clobber the newer generation.
+		if q.active == active {
+			q.finishBuildLocked(img, err)
+			q.activeID, q.active = "", nil
+		}
 		closed := q.closed
 		q.mu.Unlock()
 		if err != nil && !errors.Is(err, context.Canceled) {
 			q.publish(core.Event{
 				ID:      core.NewEventID(),
-				Type:    core.EventBuild,
+				Type:    core.EventError,
 				Time:    q.now(),
 				Image:   img.Name,
 				Message: fmt.Sprintf("build of %s failed: %v", img.Name, err),
@@ -365,6 +392,27 @@ func (q *Queue) run(ctx context.Context, done chan struct{}) {
 			return
 		}
 	}
+}
+
+// finishBuildLocked preserves the Builder port's historical status contract
+// for simple ImageBuilder implementations as well as the real pipeline. The
+// real builder has usually already persisted the terminal status, making these
+// updates no-ops. A detached context ensures a cancelled build request or
+// server shutdown cannot leave the row stuck in building. The caller holds q.mu
+// and has verified that img still owns the active build generation.
+func (q *Queue) finishBuildLocked(img core.Image, buildErr error) {
+	ctx := context.WithoutCancel(q.ctx)
+	status := core.BuildReady
+	if buildErr != nil {
+		status = core.BuildFailed
+	}
+	if buildErr == nil {
+		current, err := q.st.GetImageByID(ctx, img.ID)
+		if err != nil || current.BuildStatus == core.BuildReady {
+			return
+		}
+	}
+	_, _ = q.st.UpdateImageBuild(ctx, img.ID, core.ImageBuildPatch{Status: &status})
 }
 
 func (q *Queue) buildLog(imageName string) func(string) {

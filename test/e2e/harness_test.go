@@ -120,14 +120,23 @@ func newHarness(t *testing.T) *harness {
 		builder.WithEventBus(bus),
 	)
 
+	ctx := context.Background()
+	buildQueue := builder.NewQueue(st, bld,
+		builder.WithQueueEventBus(bus),
+		builder.WithQueueHostArch(core.HostArch()),
+	)
+	if err := buildQueue.Start(ctx); err != nil {
+		t.Fatalf("build queue Start: %v", err)
+	}
+	t.Cleanup(buildQueue.Close)
+
 	// Real gitsync service; no repos are registered, so its poll loop is
-	// idle. Started/stopped like main.go does.
+	// idle. Started/stopped like main.go does. Git sync registers recipes
+	// lazily; builds are driven by the shared queue below.
 	gs := gitsync.New(st,
 		gitsync.WithEventBus(bus),
-		gitsync.WithBuilder(bld),
 		gitsync.WithWorkDir(filepath.Join(dataDir, "git")),
 	)
-	ctx := context.Background()
 	if err := gs.Start(ctx); err != nil {
 		t.Fatalf("gitsync.Start: %v", err)
 	}
@@ -194,6 +203,8 @@ func newHarness(t *testing.T) *harness {
 
 	h.srv = api.NewServer(st, bus,
 		api.WithBuilder(bld),
+		api.WithBuildQueue(buildQueue),
+		api.WithHostArch(core.HostArch()),
 		api.WithHealth(health),
 		api.WithWebFS(web.FS()),
 		api.WithImageDir(imageDir),

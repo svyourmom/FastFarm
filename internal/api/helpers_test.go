@@ -45,6 +45,7 @@ func newTestBus(t *testing.T) *events.Bus {
 func newTestServer(t *testing.T, st core.Store, bus core.EventBus, opts ...Option) *Server {
 	t.Helper()
 	srv := NewServer(st, bus, opts...)
+	t.Cleanup(srv.Close)
 	srv.imageDir = t.TempDir()
 	srv.sourcesDir = t.TempDir()
 	srv.discoveryDir = t.TempDir()

@@ -1,6 +1,7 @@
 package pxe
 
 import (
+	"fmt"
 	"strings"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -54,6 +55,9 @@ const (
 	// supported arch with no matching Discovery bundle staged on this
 	// host. Rendered by RenderArchMissing, not RenderScript.
 	ScriptArchMissing ScriptKind = "arch_missing"
+	// ScriptBuildWait retries the boot script while the desired image is
+	// being built. Rendered by RenderBuildWait.
+	ScriptBuildWait ScriptKind = "build_wait"
 )
 
 // DiscoveryParams describes the Discovery OS artifacts. BaseURL is the
@@ -169,6 +173,18 @@ func RenderArchMissing(requestedArch string, availableArches []string) string {
 	b.WriteByte('\n')
 	b.WriteString("exit 1")
 	return b.String()
+}
+
+// RenderBuildWait renders a clean iPXE wait-and-retry loop for a desired
+// image whose artifacts are not ready yet. The image name is sanitized with
+// the same safe charset rule as architecture diagnostics so it cannot inject
+// additional iPXE commands. A non-positive retry interval defaults to 30s.
+func RenderBuildWait(imageName, retryURL string, retrySec int) string {
+	if retrySec <= 0 {
+		retrySec = 30
+	}
+	return fmt.Sprintf("#!ipxe\necho FastFarm: building image \"%s\" -- retrying in %ds...\nsleep %d\nchain %s",
+		sanitizeArchForEcho(imageName), retrySec, retrySec, retryURL)
 }
 
 // RenderScript dispatches on kind. ScriptDiscovery (and any unrecognized

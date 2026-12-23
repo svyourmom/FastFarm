@@ -143,6 +143,13 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if (req.PinnedImageID != nil || req.ManualTags != nil) && updated.Status != core.StatusDisabled {
+		if err := s.ensureNodeDemand(ctx, *updated, "node pin or manual tags changed"); err != nil {
+			writeError(w, http.StatusInternalServerError, "%v", err)
+			return
+		}
+	}
+
 	s.emitNodeHook(plugins.HookNodeUpdated, *updated)
 	dto, err := s.nodeDTO(ctx, *updated, true)
 	if err != nil {

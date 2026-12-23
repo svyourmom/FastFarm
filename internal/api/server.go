@@ -30,6 +30,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/plugins"
 )
@@ -47,13 +48,15 @@ type GitSyncer interface {
 // Server is the FastFarm HTTP server. It is safe for concurrent use; all
 // state is either immutable after NewServer or atomic.
 type Server struct {
-	st      core.Store
-	bus     core.EventBus
-	builder core.ImageBuilder
-	health  core.PXEHealthProvider
-	gitSync GitSyncer
-	logRing core.LogRing
-	plugins *plugins.Service
+	st         core.Store
+	bus        core.EventBus
+	builder    core.ImageBuilder
+	buildQueue *builder.Queue
+	hostArch   string
+	health     core.PXEHealthProvider
+	gitSync    GitSyncer
+	logRing    core.LogRing
+	plugins    *plugins.Service
 
 	webFS        fs.FS  // embedded SPA (nil → static serving disabled)
 	baseURL      string // fixed base for absolute asset URLs ("" → derive from request Host)
@@ -83,6 +86,18 @@ type Option func(*Server)
 // cmd/fastfarm stub until Track 2A merges). Without it POST
 // /api/v1/images/{id}/build answers 501.
 func WithBuilder(b core.ImageBuilder) Option { return func(s *Server) { s.builder = b } }
+
+// WithBuildQueue wires the serialized manual/on-demand build queue. When a
+// builder is supplied without a queue, NewServer constructs one automatically
+// so existing embedders retain a single-worker build path.
+func WithBuildQueue(q *builder.Queue) Option {
+	return func(s *Server) { s.buildQueue = q }
+}
+
+// WithHostArch sets the host architecture used when NewServer constructs an
+// internal queue. Externally constructed queues should also receive
+// builder.WithQueueHostArch so their Containerfile guard matches.
+func WithHostArch(arch string) Option { return func(s *Server) { s.hostArch = arch } }
 
 // WithHealth wires the PXE health provider backing GET /api/v1/pxe/health.
 func WithHealth(h core.PXEHealthProvider) Option { return func(s *Server) { s.health = h } }
@@ -136,11 +151,26 @@ func NewServer(st core.Store, bus core.EventBus, opts ...Option) *Server {
 		sourcesDir:   "/data/sources",
 		discoveryDir: "/data/discovery",
 		sseHeartbeat: 15 * time.Second,
+		hostArch:     core.HostArch(),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
+	if s.buildQueue == nil && s.builder != nil {
+		s.buildQueue = builder.NewQueue(st, s.builder,
+			builder.WithQueueEventBus(bus),
+			builder.WithQueueHostArch(s.hostArch),
+		)
+	}
 	return s
+}
+
+// Close drains the server's build queue. Queue.Close is idempotent, so external
+// owners may also defer their own Close call during application shutdown.
+func (s *Server) Close() {
+	if s.buildQueue != nil {
+		s.buildQueue.Close()
+	}
 }
 
 // Handler builds the route table. It is safe to call more than once (each
@@ -451,8 +481,8 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, core.SettingsDTO{SSHPubkey: key})
 }
 
-// handleSelectionPreview answers GET /api/v1/selection/preview: the frozen
-// core.PreviewSelection result across all nodes vs the ready image set.
+// handleSelectionPreview answers GET /api/v1/selection/preview: the desired
+// image across all nodes, including pending/building winners and queue state.
 func (s *Server) handleSelectionPreview(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	nodes, err := s.st.ListNodes(ctx)
@@ -460,7 +490,7 @@ func (s *Server) handleSelectionPreview(w http.ResponseWriter, r *http.Request) 
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	images, err := s.st.ListReadyImages(ctx)
+	images, err := s.st.ListImages(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
@@ -472,7 +502,11 @@ func (s *Server) handleSelectionPreview(w http.ResponseWriter, r *http.Request) 
 			Tags: s.nodeTagsOf(ctx, n.ID),
 		})
 	}
-	writeJSON(w, http.StatusOK, core.PreviewSelection(previewNodes, images, s.now()))
+	var queued map[string]bool
+	if s.buildQueue != nil {
+		queued = s.buildQueue.QueuedIDs()
+	}
+	writeJSON(w, http.StatusOK, core.PreviewDesiredSelection(previewNodes, images, queued, s.now()))
 }
 
 // handleEvents serves the SSE Live PXE Activity Feed (GET /api/v1/events).

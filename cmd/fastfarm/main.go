@@ -209,13 +209,29 @@ func run() error {
 		}),
 	)
 
+	buildQueue := builder.NewQueue(st, imgBuilder,
+		builder.WithQueueEventBus(bus),
+		builder.WithQueueHostArch(core.HostArch()),
+	)
+	if err := buildQueue.Start(ctx); err != nil {
+		return fmt.Errorf("start image build queue: %w", err)
+	}
+	defer buildQueue.Close()
+
 	git := gitsync.New(st,
 		gitsync.WithEventBus(bus),
 		gitsync.WithWorkDir(cfg.GitWorkDir),
+		gitsync.WithOnSyncComplete(func(ctx context.Context, _ []core.Image) {
+			if srv != nil {
+				srv.ReconcilePendingBuilds(ctx)
+			}
+		}),
 	)
 
 	opts := []api.Option{
 		api.WithBuilder(imgBuilder),
+		api.WithBuildQueue(buildQueue),
+		api.WithHostArch(core.HostArch()),
 		api.WithHealth(health),
 		api.WithLogRing(logRing),
 		api.WithWebFS(web.FS()),

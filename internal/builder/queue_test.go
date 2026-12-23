@@ -317,6 +317,40 @@ func TestQueueManualRebuildsReadyAndFailed(t *testing.T) {
 	}
 }
 
+func TestQueueManualRebuildImmediatelyAfterBuilderPersistsReady(t *testing.T) {
+	ctx := context.Background()
+	st := newQueueTestStore(t)
+	img := createQueueImage(t, st, core.Image{Name: "immediate-rebuild", Enabled: true})
+	builder := &queueTestBuilder{st: st, started: make(chan string, 2)}
+	queue := NewQueue(st, builder)
+	if err := queue.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(queue.Close)
+
+	for i := 0; i < 2; i++ {
+		if _, _, err := queue.EnqueueManual(ctx, img.ID); err != nil {
+			t.Fatalf("build %d EnqueueManual: %v", i+1, err)
+		}
+		if got := receiveQueueBuild(t, builder.started); got != img.ID {
+			t.Fatalf("build %d = %s, want %s", i+1, got, img.ID)
+		}
+		// Deliberately wait only for the builder's terminal write, not for the
+		// worker to clear active state. A real Builder persists ready just
+		// before returning, so the next request can arrive in that window.
+		waitQueue(t, func() bool {
+			stored, err := st.GetImageByID(ctx, img.ID)
+			return err == nil && stored.BuildStatus == core.BuildReady
+		}, "builder to persist ready")
+	}
+	waitQueue(t, func() bool {
+		queue.mu.Lock()
+		idle := queue.active == nil
+		queue.mu.Unlock()
+		return idle
+	}, "worker to retire final build")
+}
+
 func TestQueueManualRejectsBuiltinAndCloseCancelsActiveBuild(t *testing.T) {
 	ctx := context.Background()
 	st := newQueueTestStore(t)
@@ -358,4 +392,77 @@ func TestQueueManualRejectsBuiltinAndCloseCancelsActiveBuild(t *testing.T) {
 	if _, _, err := queue.EnqueueManual(ctx, active.ID); !errors.Is(err, ErrQueueClosed) {
 		t.Errorf("EnqueueManual after Close error = %v, want ErrQueueClosed", err)
 	}
+}
+
+// queueStatusLessBuilder deliberately leaves build_status untouched. Queue is
+// responsible for preserving the ImageBuilder port's terminal-status contract
+// even for simple implementations and for cancelled builds.
+type queueStatusLessBuilder struct {
+	started chan string
+	block   bool
+}
+
+func (b *queueStatusLessBuilder) Build(ctx context.Context, img core.Image, _ func(string)) error {
+	b.started <- img.ID
+	if b.block {
+		<-ctx.Done()
+		return ctx.Err()
+	}
+	return nil
+}
+
+func (b *queueStatusLessBuilder) EnsureDefault(context.Context) (*core.Image, error) {
+	return nil, nil
+}
+
+func TestQueueFinishBuildPersistsTerminalStatusWithoutBuilderWrites(t *testing.T) {
+	t.Run("success", func(t *testing.T) {
+		ctx := context.Background()
+		st := newQueueTestStore(t)
+		img := createQueueImage(t, st, core.Image{Name: "success", Enabled: true})
+		b := &queueStatusLessBuilder{started: make(chan string, 1)}
+		queue := NewQueue(st, b)
+		if err := queue.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(queue.Close)
+		if _, _, err := queue.EnqueueManual(ctx, img.ID); err != nil {
+			t.Fatalf("EnqueueManual: %v", err)
+		}
+		if got := receiveQueueBuild(t, b.started); got != img.ID {
+			t.Fatalf("build = %s, want %s", got, img.ID)
+		}
+		waitQueue(t, func() bool {
+			stored, err := st.GetImageByID(ctx, img.ID)
+			queue.mu.Lock()
+			idle := queue.active == nil
+			queue.mu.Unlock()
+			return err == nil && stored.BuildStatus == core.BuildReady && idle
+		}, "queue to persist successful build")
+	})
+
+	t.Run("cancelled", func(t *testing.T) {
+		ctx := context.Background()
+		st := newQueueTestStore(t)
+		img := createQueueImage(t, st, core.Image{Name: "cancelled", Enabled: true})
+		b := &queueStatusLessBuilder{started: make(chan string, 1), block: true}
+		queue := NewQueue(st, b)
+		if err := queue.Start(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := queue.EnqueueManual(ctx, img.ID); err != nil {
+			t.Fatalf("EnqueueManual: %v", err)
+		}
+		if got := receiveQueueBuild(t, b.started); got != img.ID {
+			t.Fatalf("build = %s, want %s", got, img.ID)
+		}
+		queue.Close()
+		stored, err := st.GetImageByID(context.WithoutCancel(ctx), img.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if stored.BuildStatus != core.BuildFailed {
+			t.Errorf("cancelled build status = %q, want failed", stored.BuildStatus)
+		}
+	})
 }

@@ -83,15 +83,42 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 	effectiveTags := s.mergeTags(r.Context(), node.ID, autoTags)
 
-	// Deterministic selection against the ready image set. The report's arch
-	// is authoritative for this boot (the node row may predate a corrected
-	// report; the store's upsert does not rewrite arch on conflict).
-	images, err := s.st.ListReadyImages(ctx)
+	// Select the desired image across all build states. A pending/building
+	// winner is built on demand and suppresses assignment until a later
+	// check-in; ready images (including stale Git artifacts) boot immediately.
+	// The report's arch is authoritative for this boot.
+	images, err := s.st.ListImages(ctx)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	sel, _, reason, selected := core.SelectImage(effectiveTags, req.Arch, images, node.PinnedImageID)
+	desired, _, desiredReason, desiredOK := core.SelectDesiredImage(effectiveTags, req.Arch, images, node.PinnedImageID)
+	sel := desired
+	selected := desiredOK && desired.BuildStatus == core.BuildReady
+	reason := desiredReason
+	waiting := false
+	if desiredOK && !selected {
+		switch desired.BuildStatus {
+		case core.BuildPending:
+			_, skipped, ensureErr := s.ensureDesiredBuild(ctx, desired, "Discovery check-in for "+node.MAC)
+			if ensureErr != nil {
+				writeError(w, http.StatusInternalServerError, "%v", ensureErr)
+				return
+			}
+			waiting = !skipped
+		case core.BuildBuilding:
+			waiting = s.buildQueue != nil
+		}
+	}
+	if !desiredOK || (!selected && !waiting) {
+		// Failed, foreign-architecture, disabled, or otherwise unbuildable
+		// desired images fall back to the best currently bootable image.
+		sel, _, reason, selected = core.SelectImage(effectiveTags, req.Arch, readyImageSubset(images), node.PinnedImageID)
+	}
+	if waiting {
+		selected = false
+		reason = "waiting for " + desired.Name
+	}
 
 	// discovering → booting after assignment (lifecycle-legal moves only).
 	status := node.Status
@@ -127,6 +154,10 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.checkins.Add(1)
+	eventImage := selectedImageName(sel, selected)
+	if waiting {
+		eventImage = desired.Name
+	}
 	msg := fmt.Sprintf("checkin from %s (%s), %d tags", node.MAC, req.Arch, len(effectiveTags))
 	if selected {
 		msg += fmt.Sprintf(": selected %s (%s)", sel.Name, reason)
@@ -139,7 +170,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		Time:    s.now(),
 		NodeID:  node.ID,
 		MAC:     node.MAC,
-		Image:   selectedImageName(sel, selected),
+		Image:   eventImage,
 		Message: msg,
 	})
 	s.emitNodeHook(plugins.HookNodeDiscovered, *node)
@@ -299,17 +330,54 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Known node: select against the ready image set.
-	images, err := s.st.ListReadyImages(ctx)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "%v", err)
-		return
+	// Known node: choose the desired image across pending/building/ready
+	// states. Ready artifacts boot immediately; a pending or building winner
+	// gets a bounded wait-and-retry script instead of the wrong OS.
+	var sel core.Image
+	selected := false
+	reason := core.ReasonNoEligibleImage
+	var waitImage *core.Image
+	if node.Status != core.StatusDisabled {
+		images, err := s.st.ListImages(ctx)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "%v", err)
+			return
+		}
+		desired, _, desiredReason, desiredOK := core.SelectDesiredImage(s.nodeTagsOf(ctx, node.ID), node.Arch, images, node.PinnedImageID)
+		if desiredOK {
+			switch desired.BuildStatus {
+			case core.BuildReady:
+				sel, selected, reason = desired, true, desiredReason
+			case core.BuildPending:
+				_, skipped, ensureErr := s.ensureDesiredBuild(ctx, desired, "PXE boot for "+node.MAC)
+				if ensureErr != nil {
+					writeError(w, http.StatusInternalServerError, "%v", ensureErr)
+					return
+				}
+				if !skipped {
+					waitImage = &desired
+					reason = "waiting for " + desired.Name
+				}
+			case core.BuildBuilding:
+				if s.buildQueue != nil {
+					waitImage = &desired
+					reason = "waiting for " + desired.Name
+				}
+			}
+		}
+		if waitImage == nil && !selected {
+			// Failed and foreign-architecture desired images never trap a
+			// node in a retry loop: use the best ready fallback instead.
+			sel, _, reason, selected = core.SelectImage(s.nodeTagsOf(ctx, node.ID), node.Arch, readyImageSubset(images), node.PinnedImageID)
+		}
 	}
-	sel, _, reason, selected := core.SelectImage(s.nodeTagsOf(ctx, node.ID), node.Arch, images, node.PinnedImageID)
 
 	kind := pxe.ResolveKind(node.Status, selected)
+	if waitImage != nil {
+		kind = pxe.ScriptBuildWait
+	}
 	var imgParams pxe.ImageParams
-	if selected {
+	if kind == pxe.ScriptImage && selected {
 		imgParams = pxe.ImageParams{
 			KernelURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/vmlinuz"),
 			InitrdURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/initrd.img"),
@@ -338,18 +406,30 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	eventImage := selectedImageName(sel, selected)
+	if waitImage != nil {
+		eventImage = waitImage.Name
+	}
 	log.Printf("boot: GET /boot/%s -> %s (mac=%s image=%q reason=%q remote=%s)",
-		file, kind, node.MAC, selectedImageName(sel, selected), reason, r.RemoteAddr)
+		file, kind, node.MAC, eventImage, reason, r.RemoteAddr)
 	s.publish(core.Event{
 		Type:    core.EventBoot,
 		Time:    s.now(),
 		NodeID:  node.ID,
 		MAC:     node.MAC,
-		Image:   selectedImageName(sel, selected),
+		Image:   eventImage,
 		Message: fmt.Sprintf("serving %s script to %s (%s)", kind, node.MAC, reason),
 	})
 	if kind == pxe.ScriptImage {
 		s.emitNodeHook(plugins.HookNodeBooting, *node)
+	}
+	if kind == pxe.ScriptBuildWait {
+		retryURL := pxe.JoinURL(base, "/boot/"+mac+".ipxe")
+		if r.URL.RawQuery != "" {
+			retryURL += "?" + r.URL.RawQuery
+		}
+		s.serveIPXEScript(w, pxe.RenderBuildWait(waitImage.Name, retryURL, buildWaitRetrySec))
+		return
 	}
 	s.serveIPXEScript(w, pxe.RenderScript(kind, disc, imgParams))
 }
