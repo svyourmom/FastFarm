@@ -21,6 +21,7 @@
       <a href="pxe-setup.html">Router &amp; PXE Setup</a>
       <a href="custom-images.html">Custom Images</a>
       <a href="kubernetes.html">Kubernetes</a>
+      <a href="plugins.html">Plugins</a>
       <a href="troubleshooting.html">Troubleshooting</a>
     </nav>
     <button class="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
@@ -46,7 +47,7 @@
 <h2>Quickstart</h2>
 <pre><code>docker compose up -d
 docker compose logs -f fastfarm</code></pre>
-<p>Then open <code>http://&lt;host-ip&gt;:8080</code> in your browser. On first launch, the built-in default OS image builds automatically (~1–2 minutes — watch the Logs page). Full step-by-step: <a href="getting-started.html">Getting Started</a>.</p>
+<p>Then open <code>http://&lt;host-ip&gt;:8080</code> in your browser. CI-published images ship prebuilt <code>default-x86_64</code> and <code>default-arm64</code> starter bundles ready immediately on first launch (falling back to a ~1–2 minute local build only if bundles aren't present — watch the Logs page). Full step-by-step: <a href="getting-started.html">Getting Started</a>.</p>
 <p><strong>Portable node inventory:</strong> export hostnames, manual tags, image pins, disabled state, and BMC details as YAML, then preview and atomically import a whole rack before first PXE boot. Password-free exports are the default; pending image pins bind automatically when an image appears.</p>
 
 <h2>Where to go next</h2>
@@ -61,25 +62,29 @@ docker compose logs -f fastfarm</code></pre>
   </a></li>
   <li><a class="card" href="pxe-setup.html">
     <strong>Router &amp; PXE Setup</strong>
-    <span>Configure DHCP options 66/67/93 on your router, including mixed x86_64 + arm64 networks.</span>
+    <span>Configure DHCP options 66/67/93 on your router for mixed x86_64 + arm64 fleets — or skip router config entirely with opt-in 2-NIC Head-Node Mode.</span>
   </a></li>
   <li><a class="card" href="custom-images.html">
     <strong>Custom Images</strong>
-    <span>Build your own bootable OS images from a Containerfile or an existing container image, and target them at the right machines with tags.</span>
+    <span>Sync declarative Git repos lazily, build bootable OS images on demand through a serialized queue, and target them at the right machines with tags.</span>
   </a></li>
   <li><a class="card" href="kubernetes.html">
     <strong>Kubernetes Clusters</strong>
     <span>Boot nodes straight into a working k3s Kubernetes cluster, with kubeconfig download, join-token rotation, and day-1 NVIDIA CUDA &amp; AMD ROCm GPU operators.</span>
   </a></li>
+  <li><a class="card" href="plugins.html">
+    <strong>Companion Plugins</strong>
+    <span>Attach optional, stateless companion containers (like Redfish/IPMI power &amp; virtual-media control) with zero footprint when unused.</span>
+  </a></li>
   <li><a class="card" href="troubleshooting.html">
     <strong>Troubleshooting</strong>
-    <span>What to check when a node never appears, gets stuck, or an image fails to build.</span>
+    <span>What to check when a node never appears, gets stuck, Head-Node DHCP refuses startup, or an image fails to build.</span>
   </a></li>
 </ul>
 
 <h2>Project status</h2>
 <div class="note">
-<p><strong>Alpha / early testing.</strong> End-to-end network boot is verified live on x86_64 UEFI hardware: discovery, the built-in default image, SSH key injection, and custom images (including Ubuntu 24.04 LTS with systemd). Mixed-architecture support (x86_64 + arm64), Kubernetes clustering, and day-1 NVIDIA CUDA &amp; AMD ROCm GPU operators are implemented and CI-tested, with live-hardware verification still in progress on those paths.</p>
+<p><strong>Alpha / active hardware testing.</strong> End-to-end network boot is verified live on x86_64 UEFI hardware: discovery, the built-in default image, SSH key injection, and custom images (including Ubuntu 24.04 LTS with systemd). Mixed-architecture PXE (x86_64 UEFI, x86_64 Legacy BIOS, and arm64 UEFI), opt-in 2-NIC Head-Node DHCP/NAT Mode, and Web UI workflows are verified end-to-end in automated QEMU / Linux-<code>netns</code> / Playwright CI. Time Management (<code>/time</code>), Kubernetes clustering with NVIDIA CUDA &amp; AMD ROCm GPU operators, the Companion Plugin System, on-demand serialized image builds, and Inventory YAML export/import are merged on <code>main</code>, with physical-hardware smoke gates ongoing.</p>
 </div>
 
 <p>

@@ -47,6 +47,7 @@ docker compose up -d
 | `FF_HTTP_PORT` | `8080` | TCP port for the Web UI, API, and iPXE HTTP boot/asset server. |
 | `FF_SSH_PUBKEY` | `""` *(unset)* | Operator SSH public key seeded on first boot and injected into nodes booting the default image. |
 | `FF_DATA_DIR` | `/data` | Persistent data root inside the container (mounted from `./data:/data`). |
+| `FF_BUNDLES_DIR` | `/opt/fastfarm/bundles` *(when present)* | Prebuilt dual-arch Discovery & `default-*` bundle directory (auto-detected in CI images). |
 | `FF_IPXE_ARCH` | `$(uname -m)` | Override which architecture the legacy `ipxe.efi` alias serves (`x86_64` or `aarch64`). |
 
 *(For optional 2-NIC Head-Node Mode — built-in DHCP, DNS, and NAT on an isolated cluster NIC — see the `FF_DHCP_*` options and safety guardrails in [DHCP_GATEWAY.md](./DHCP_GATEWAY.md). For airgap Kubernetes GPU Operator chart mirrors, see `FF_HELM_*_REPO` in [KUBERNETES.md](./KUBERNETES.md).)*
@@ -80,7 +81,7 @@ Open `http://<host-ip>:8080` in your browser. No login is required.
    - **Bootloaders & Images**: Confirms `undionly.kpxe`, `ipxe.efi`, Discovery OS, and Default Image are `Ready` (showing progress if Default Image is still preparing on first run).
    - **Router DHCP Settings Card**: Displays the exact values to set in your router's DHCP server:
      - **Option 66 (TFTP / Next-Server)**: `<host-ip>`
-     - **Option 67 (Bootfile Name)**: `ipxe.efi` (UEFI) or `undionly.kpxe` (Legacy BIOS)
+     - **Option 67 (Bootfile Name)**: `ipxe-x86_64.efi` / `ipxe-arm64.efi` (or host-arch `ipxe.efi` alias) for UEFI, `undionly.kpxe` for Legacy BIOS — see [MIXED_ARCH_PXE.md](./MIXED_ARCH_PXE.md) for Option 93 rules.
 2. *(Optional)* **Default SSH Key**: Click `+ Set Default SSH Key` in the top **System Health** bar (or set `FF_SSH_PUBKEY` in Compose) so every node booting the default image accepts your SSH login automatically.
 3. *(Optional)* Open the **Logs** page (`/logs`) if you want to watch the first-run `default` image build or live TFTP/HTTP boot requests in real time without running `docker compose logs`.
 
@@ -97,14 +98,14 @@ Watch the **Node Status Dashboard** and the **Live PXE Activity Feed** as the no
 | Step | Node State Badge | What the Node Is Doing | What You See in the Web UI |
 | :--- | :--- | :--- | :--- |
 | **1** | `Discovering` (Blue) | Router points node to FastFarm TFTP; iPXE chains to HTTP, downloads Discovery OS, and scans CPU, RAM, PCI/GPUs, NICs, and disks. | Node appears immediately by MAC address; activity feed logs `TFTP/iPXE request -> serving Discovery OS`. |
-| **2** | `Booting` (Amber) | Discovery OS posts hardware JSON to `/api/v1/checkin`, receives its image assignment (`default` or matching `#tag` image), and reboots into it. | Hardware summary and derived `#tags` (e.g., `#x86_64`, `#nvidia`, `#nvme`) populate; activity feed logs `Assigned image: default -> fetching kernel/rootfs`. |
-| **3** | `Online` (Green) | Target OS finishes booting into RAM and sends a `POST /api/v1/nodes/{mac}/ready` callback (plus periodic heartbeats) with its live IP address and booted image. | Badge turns **Green (`Online`)**, showing the node's **IP address**, **booted image name (`default`)**, uptime, and a one-click copyable `ssh root@<node-ip>` command. |
+| **2** | `Booting` (Amber) | Discovery OS posts hardware JSON to `/api/v1/checkin`, receives its image assignment (`default-x86_64` / `default-arm64` or matching `#tag` image), and reboots into it. | Hardware summary and derived `#tags` (e.g., `#x86_64`, `#nvidia`, `#nvme`) populate; activity feed logs `Assigned image: default-x86_64 -> fetching kernel/rootfs`. |
+| **3** | `Online` (Green) | Target OS finishes booting into RAM and sends a `POST /api/v1/nodes/{mac}/ready` callback (plus periodic heartbeats) with its live IP address and booted image. | Badge turns **Green (`Online`)**, showing the node's **IP address**, **booted image name (`default-x86_64` / `default-arm64`)**, uptime, and a one-click copyable `ssh root@<node-ip>` command. |
 | **4** | `Offline` (Gray) | Node is powered off or has missed heartbeats for > 90 seconds. | Badge transitions to `Offline` while preserving its last hardware inventory and `#tags`. |
 
 ### Confirming the Node Booted Successfully
 You know with certainty that a node has booted into at least the default image when:
 1. Its status badge on the **Node Status Dashboard** is **Green (`Online`)**.
-2. Its **Active Image** column displays `default` (or a matching custom image name).
+2. Its **Active Image** column displays `default-x86_64` / `default-arm64` (or a matching custom image name).
 3. Its **IP Address** is populated and clicking the copy icon gives you a working `ssh root@<node-ip>` session.
 
 ---
@@ -130,4 +131,8 @@ You know with certainty that a node has booted into at least the default image w
 
 ## Next Steps
 
-Once your first node boots cleanly into the built-in `default` image and reports **Online**, see [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md) to author, build, and boot custom tagged OS images (via the Web UI, OCI registries, or Git repositories).
+Once your first node boots cleanly into the built-in default starter image and reports **Online**:
+- **Custom Images**: See [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md) to author, sync, and build tagged OS images (via the Web UI, OCI registries, or Git repositories — synced lazily and built on demand).
+- **Kubernetes & GPU Operators**: See [KUBERNETES.md](./KUBERNETES.md) to bootstrap a k3s cluster with optional NVIDIA CUDA & AMD ROCm GPU operators (and check the **Time** page `/time` if clock-skew warnings appear).
+- **2-NIC Head-Node Mode**: See [DHCP_GATEWAY.md](./DHCP_GATEWAY.md) to run FastFarm's opt-in built-in DHCP, DNS, and NAT gateway on an isolated cluster switch.
+- **Companion Plugins**: See [PLUGINS.md](./PLUGINS.md) to pair optional stateless companion containers (such as [svyourmom/farmhand](https://github.com/svyourmom/farmhand) for Redfish/IPMI out-of-band power & virtual-media actions) with node BMC credentials stored in **Node Inventory**.

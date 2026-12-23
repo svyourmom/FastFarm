@@ -37,8 +37,8 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 
 ## 3. Prerequisites
 
-- **A custom `k8s` image built and enabled (required — not built-in):** FastFarm's built-in `default` image does **not** include `k3s` or `k8s-agent`. Selecting `default` (or another plain OS image) on the Clustering page will boot the nodes normally, and the cluster will stay `provisioning` forever.
-  - **Fastest path:** connect [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) on the **Images** page → **Sync All**. It includes `x86_64/k8s/` (`k8s-x86_64`), which bakes in the pinned k3s release (`v1.37.3+k3s1`, SHA-256 verified) and `discovery/k8s-agent.sh` (see §8 for airgap mirroring and version bumps).
+- **A custom `k8s` image enabled (required — not built-in):** FastFarm's built-in `default-x86_64` / `default-arm64` starter image does **not** include `k3s` or `k8s-agent`. Selecting a built-in default (or another plain OS image) on the Clustering page will boot the nodes normally, and the cluster will stay `provisioning` forever.
+  - **Fastest path:** connect [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) on the **Images** page → **Sync All**. Syncing registers `x86_64/k8s/` (`k8s-x86_64`, pinned k3s `v1.37.3+k3s1`, SHA-256 verified, with `discovery/k8s-agent.sh` baked in) lazily as `pending` without building every recipe in the repo. Selecting it during cluster creation or node assignment queues its on-demand build automatically (or click **Build** on the **Images** page ahead of time). See §8 for airgap mirroring and version bumps.
   - **Custom recipe:** author your own `image.yaml` + `Containerfile` per [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md), installing `k3s` and embedding `discovery/k8s-agent.sh` alongside `fastfarm-ready`, and register it via Git sync or inline Containerfile.
 - **Matching node architecture (`x86_64` for `k8s-x86_64`):** the backend rejects assigning a node whose architecture does not match the cluster image (`400`). The `k8s-agent.sh` script itself is arch-agnostic, while the ready-to-sync `k8s-x86_64` recipe targets `x86_64`.
 - **`#k8s` tag on candidate nodes** (manual tag): not strictly required to assign, but it drives the Clustering page's bulk "Add all #k8s nodes" action and matches the `k8s-x86_64` image's required-tag convention.
@@ -48,12 +48,12 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 
 ## 4. Workflow: Create → Boot → kubectl
 
-1. **Create the cluster** — Clustering page → enter a name → pick your ready `k8s` image (e.g. `k8s-x86_64`, sorted to the top when tagged `#k8s`) → **Create cluster**. A join token is generated server-side (only its 4-char prefix is shown).
+1. **Create the cluster** — Clustering page → enter a name → pick your `k8s` image (e.g. `k8s-x86_64`, sorted to the top when tagged `#k8s`; enabled `ready`, `pending`, and `building` images are selectable — picking a `pending` image queues its build on demand) → **Create cluster**. A join token is generated server-side (only its 4-char prefix is shown).
 2. **Tag & assign nodes** — either:
    - type a node MAC + role (**control-plane** first, **worker** for the rest) and hit **Assign**, or
    - hit **Add all #k8s nodes** to bulk-assign every unassigned `#k8s`-tagged node (the first becomes control-plane when the cluster has none yet).
    Assignment **pins** each node to the cluster's image automatically.
-3. **PXE-boot the members.** Order does not matter: workers that boot before the CP re-poll their config until the CP endpoint appears (§7).
+3. **PXE-boot the members.** Order does not matter: if the cluster or worker image is still building, iPXE shows a build-wait screen and retries every 30 s automatically; workers that boot before the CP re-poll their config until the CP endpoint appears (§7).
 4. **Watch it form** — the cluster card moves `provisioning` → `forming` → `ready`; the detail panel shows CP-online, workers-joined counts, and the members table (MAC, role, node status, k3s node name).
 5. **Use the cluster** — once the CP uploads its kubeconfig (detail panel button enables), download it and point kubectl at the cluster:
 
@@ -106,7 +106,7 @@ GPU driver images are heavy (Ubuntu 24.04 + kernel + driver), and real clusters 
 - **Control plane** stays on the tiny Alpine `k8s-x86_64` image (~tens of MB RAM-booted) and runs the add-on reconciler.
 - **Workers** boot `k8s-nvidia-x86_64` or `k8s-rocm-x86_64` (Ubuntu 24.04, pinned k3s, pre-compiled driver modules, `curl` for the reconciler) via the **per-node image override** in the assign form. Assigning still enforces `node.Arch == image.Arch` and pins the node to the chosen image.
 
-Both GPU recipes live in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) (`x86_64/k8s-nvidia/`, `x86_64/k8s-rocm/`) — sync them on the **Images** page like any other recipe.
+Both GPU recipes live in [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images) (`x86_64/k8s-nvidia/`, `x86_64/k8s-rocm/`) — syncing the repo registers them lazily as `pending`, and picking one as a worker override queues its on-demand build automatically (or click **Build** manually on the **Images** page).
 
 ### Enabling an operator
 

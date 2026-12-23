@@ -21,6 +21,7 @@
       <a href="pxe-setup.html">Router &amp; PXE Setup</a>
       <a href="custom-images.html">Custom Images</a>
       <a href="kubernetes.html">Kubernetes</a>
+      <a href="plugins.html">Plugins</a>
       <a href="troubleshooting.html">Troubleshooting</a>
     </nav>
     <button class="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
@@ -79,7 +80,7 @@
   <li><strong>FastFarm labels and chooses.</strong> The machine is registered and gets hardware tags derived from what was found — <span class="tag">#nvidia</span>, <span class="tag">#amd</span>, <span class="tag">#infiniband</span>, <span class="tag">#nvme</span>, <span class="tag">#x86_64</span> or <span class="tag">#arm64</span>, memory-size buckets like <span class="tag">#mem-64g+</span>. A simple, deterministic rule picks the best image for it: images declare which tags they fit, and FastFarm scores every candidate (matched tags × 10 + priority) and picks the winner. You can also <em>pin</em> a specific machine to a specific image at any time.</li>
   <li><strong>The machine boots its OS and reports in.</strong> A small agent inside the booted OS phones home with its IP address, every 30 seconds. The node shows as <strong>Online</strong> in the dashboard with a copyable <code>ssh root@&lt;ip&gt;</code> command. If the heartbeat stops for 90 seconds, it flips to <strong>Offline</strong>.</li>
 </ol>
-<p>The built-in web UI (no login by default) gives you: a live node dashboard with a real-time boot activity feed, image management with a "preview selection" feature that shows which machine would get which image before you reboot anything, a hardware inventory per node, PXE health diagnostics with your router settings, a Kubernetes clustering page, and a live server log tail.</p>
+<p>The built-in web UI (no login by default) gives you: a live node dashboard with a real-time boot activity feed, image management with lazy Git sync, on-demand builds, and a "preview selection" drawer showing which machine gets which image before you reboot anything, a hardware inventory per node with YAML export/import and optional <a href="plugins.html">companion plugin</a> actions, PXE health diagnostics (plus optional Head-Node Mode DHCP/NAT), a Kubernetes clustering page with GPU operators, a Time page for clock skew and NTP, and a live server log tail.</p>
 
 <h2>Key concepts at a glance</h2>
 <table>
@@ -89,7 +90,7 @@
   <tr><td><strong>Image</strong></td><td>A bootable operating system: a Linux kernel, an initial ramdisk, and a compressed root filesystem, all served over HTTP. Nodes boot it into RAM.</td></tr>
   <tr><td><strong>Tag</strong></td><td>A label like <span class="tag">#nvidia</span>. Machines get them automatically from hardware; images declare which tags they need; you can add manual ones too.</td></tr>
   <tr><td><strong>Pin</strong></td><td>A manual override: "this machine must always boot this image," regardless of tags.</td></tr>
-  <tr><td><strong>Default image</strong></td><td>FastFarm builds a minimal working Linux automatically on first launch, so the very first node you boot gets a usable OS immediately — one per architecture (<code>default-x86_64</code>, <code>default-arm64</code>).</td></tr>
+  <tr><td><strong>Default image</strong></td><td>CI-published FastFarm images ship prebuilt minimal starter Linux bundles ready immediately on first launch (built locally only when bundles aren't present) — one per architecture (<code>default-x86_64</code>, <code>default-arm64</code>).</td></tr>
 </table>
 
 <h2>What FastFarm does <em>not</em> do (yet)</h2>

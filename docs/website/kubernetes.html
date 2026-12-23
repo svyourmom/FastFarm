@@ -21,6 +21,7 @@
       <a href="pxe-setup.html">Router &amp; PXE Setup</a>
       <a href="custom-images.html">Custom Images</a>
       <a href="kubernetes.html" aria-current="page">Kubernetes</a>
+      <a href="plugins.html">Plugins</a>
       <a href="troubleshooting.html">Troubleshooting</a>
     </nav>
     <button class="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
@@ -49,9 +50,9 @@
 
 <h2>Prerequisites</h2>
 <ul>
-  <li><strong>A custom <code>k8s</code> image built and enabled (required — not built-in).</strong> Do <em>not</em> pick the built-in <code>default</code> image: it has no <code>k3s</code> binary or <code>k8s-agent</code>, so nodes will boot without ever joining a cluster.
+  <li><strong>A custom <code>k8s</code> image enabled (required — not built-in).</strong> Do <em>not</em> pick the built-in <code>default-x86_64</code> / <code>default-arm64</code> image: it has no <code>k3s</code> binary or <code>k8s-agent</code>, so nodes will boot without ever joining a cluster.
     <ul>
-      <li><strong>Fastest path:</strong> connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> on the <strong>Images</strong> page and click <strong>Sync All</strong> — it builds <code>k8s-x86_64</code> (pinned k3s <code>v1.37.3+k3s1</code>, SHA-256 verified, with <code>discovery/k8s-agent.sh</code> baked in).</li>
+      <li><strong>Fastest path:</strong> connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> on the <strong>Images</strong> page and click <strong>Sync All</strong>. Syncing registers <code>k8s-x86_64</code> (pinned k3s <code>v1.37.3+k3s1</code>, SHA-256 verified, with <code>discovery/k8s-agent.sh</code> baked in) lazily as <code>pending</code> without building every example in the repo; selecting it when creating a cluster queues its on-demand build automatically (or click <strong>Build</strong> ahead of time).</li>
       <li><strong>DIY path:</strong> author your own <code>image.yaml</code> + <code>Containerfile</code> per the <a href="custom-images.html">custom images guide</a>, baking in <code>k3s</code> and <code>discovery/k8s-agent.sh</code>.</li>
     </ul>
   </li>
@@ -61,10 +62,10 @@
 
 <h2>Workflow: create → boot → kubectl</h2>
 <ol>
-  <li><strong>Build/sync the custom <code>k8s</code> image first.</strong> Confirm <code>k8s-x86_64</code> (or your custom k3s image) shows <strong>Ready</strong> and enabled on the <strong>Images</strong> page.</li>
-  <li><strong>Create the cluster.</strong> Clustering page → enter a name → pick your <code>k8s</code> image (images tagged <span class="tag">#k8s</span> sort to the top) → <strong>Create cluster</strong>. A join token is generated server-side (only its 4-char prefix is shown).</li>
+  <li><strong>Sync (or add) the custom <code>k8s</code> image.</strong> Confirm <code>k8s-x86_64</code> (or your custom k3s image) is enabled on the <strong>Images</strong> page — it can be <strong>Ready</strong>, <strong>Pending</strong>, or already <strong>Building</strong>.</li>
+  <li><strong>Create the cluster.</strong> Clustering page → enter a name → pick your <code>k8s</code> image (images tagged <span class="tag">#k8s</span> sort to the top; picking a <code>pending</code> image queues its build on demand) → <strong>Create cluster</strong>. A join token is generated server-side (only its 4-char prefix is shown).</li>
   <li><strong>Tag and assign nodes.</strong> Either type a node's MAC + role (<strong>control-plane first</strong>, workers for the rest) and hit <strong>Assign</strong>, or hit <strong>Add all #k8s nodes</strong> to bulk-assign every unassigned <span class="tag">#k8s</span>-tagged node (the first becomes control-plane when the cluster has none yet). Assignment <strong>pins</strong> each node to the cluster's image automatically (and warns if a node has significant clock skew).</li>
-  <li><strong>PXE-boot the members.</strong> Order doesn't matter: workers that boot before the control plane keep re-polling for its address until it appears.</li>
+  <li><strong>PXE-boot the members.</strong> Order doesn't matter: if an image is still building, iPXE shows a build-wait screen and retries every 30 seconds automatically, and workers that boot before the control plane keep re-polling for its address until it appears.</li>
   <li><strong>Watch it form.</strong> The cluster card moves <code>provisioning</code> → <code>forming</code> → <code>ready</code>; the detail panel shows control-plane-online and workers-joined counts, plus the members table (MAC, role, node status, k3s node name).</li>
   <li><strong>Use the cluster.</strong> Once the control plane uploads its kubeconfig, the download button enables. Point kubectl at it:</li>
 </ol>
@@ -113,11 +114,11 @@ node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
   <li><strong>Control plane</strong> stays on the lightweight Alpine <code>k8s-x86_64</code> image and runs the add-on reconciler.</li>
   <li><strong>Workers</strong> boot <code>k8s-nvidia-x86_64</code> or <code>k8s-rocm-x86_64</code> (Ubuntu 24.04, pinned k3s, pre-compiled driver modules) via a <strong>per-node image override</strong> at assign time. Architecture is still enforced, and the node is pinned to the chosen image.</li>
 </ul>
-<p>Both GPU recipes live in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> (<code>x86_64/k8s-nvidia/</code>, <code>x86_64/k8s-rocm/</code>) — sync them on the <strong>Images</strong> page like any other recipe.</p>
+<p>Both GPU recipes live in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> (<code>x86_64/k8s-nvidia/</code>, <code>x86_64/k8s-rocm/</code>) — syncing registers them lazily as <code>pending</code>, and picking one as a worker override queues its on-demand build automatically (or click <strong>Build</strong> ahead of time on the <strong>Images</strong> page).</p>
 
 <h3>Workflow</h3>
 <ol>
-  <li><strong>Sync the GPU images.</strong> On the <strong>Images</strong> page, connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> and build/enable <code>k8s-nvidia-x86_64</code> and/or <code>k8s-rocm-x86_64</code> alongside <code>k8s-x86_64</code>.</li>
+  <li><strong>Sync the GPU images.</strong> On the <strong>Images</strong> page, connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> and sync so <code>k8s-nvidia-x86_64</code> and/or <code>k8s-rocm-x86_64</code> are enabled alongside <code>k8s-x86_64</code> (they build on demand when assigned, or when you click <strong>Build</strong>).</li>
   <li><strong>Create the cluster</strong> with the Alpine <code>k8s-x86_64</code> image, then <strong>assign</strong> a CPU node as <strong>control-plane</strong> and each GPU node as <strong>worker</strong> using the <strong>per-node image override</strong> dropdown (pick <code>k8s-nvidia-x86_64</code> / <code>k8s-rocm-x86_64</code> for that worker).</li>
   <li><strong>PXE-boot</strong> everyone. Once the cluster is <code>ready</code>, open the detail panel: GPU-tagged members (<span class="tag">#nvidia</span> / <span class="tag">#amd</span>) trigger a one-click <strong>Enable</strong> banner.</li>
   <li><strong>Enable the operator(s).</strong> In the <strong>GPU Operators</strong> section, toggle <strong>NVIDIA CUDA</strong> and/or <strong>AMD ROCm</strong>, choose a <strong>driver mode</strong>, and optionally expand the <code>values.yaml</code> editor for Helm overrides (e.g. MIG / time-slicing). Within ~30 s the control plane writes the manifest and k3s reconciles the release; the status pill moves <code>pending</code> → <code>installing</code> → <code>ready</code>, and the card shows allocatable capacity (<code>N × nvidia.com/gpu</code>). Toggling off removes the manifest and cleans up.</li>

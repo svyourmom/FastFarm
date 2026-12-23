@@ -2,7 +2,7 @@
 
 > **Purpose**: Defines *how* FastFarm is decomposed into conflict-free workstreams, documents the repository and package layout, tracks milestone/wave status, and specifies the verification gates required before merging each slice.
 >
-> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, End-to-End Custom Images (`aff7977`), and Mixed-Arch PXE (Tracks 0–D + review fixes) Complete.** Verified live on `x86_64` UEFI: Discovery OS, built-in `default` image, SSH key injection + **Online** heartbeats, inline UI `Containerfile` builds, and declarative Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)). Mixed-arch (`x86_64` + `arm64`) code is merged with CI green; its Legacy BIOS / `arm64` UEFI live smoke gates are still pending. Execution follows **Plan-First Feature Slices** (`docs/PLANS/<feature>.md`, see Section 5–6).
+> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, End-to-End Custom Images (`aff7977`), Mixed-Arch PXE, Kubernetes Clustering (Slices A & B — k3s + NVIDIA CUDA / AMD ROCm GPU Operators), Time Management (`/time`), Opt-In 2-NIC Head-Node Mode (`FF_DHCP_ENABLED`), Heavy CI E2E Suite (QEMU `x86_64` UEFI/BIOS + `arm64` UEFI + `netns` DHCP/NAT + Playwright), Companion Plugin System, On-Demand Serialized Image Builds, and Inventory YAML Export/Import are all merged on `main`.** Verified live on `x86_64` UEFI hardware (Discovery OS, built-in `default-x86_64`, SSH key injection, inline & Git-synced custom images from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)) and across all 7 heavy CI jobs. Remaining physical-hardware smoke gates and v2 backlog items are tracked in Section 6.
 
 ---
 
@@ -77,11 +77,13 @@ FastFarm/
 │   │   ├── db.go                        # Open WAL, pragmas, embedded SQL migrations
 │   │   ├── migrations/001_init.sql      # nodes, node_reports, node_tags, images, image_tags, git_repos, settings
 │   │   ├── migrations/002_clusters.sql  # clusters table + node cluster_id/cluster_role/k8s columns
-│   │   ├── nodes.go                     # Node + report + tag repository methods
-│   │   ├── images.go                    # Image + image_tags repository methods
-│   │   ├── git_repos.go                 # Git repo repository methods
-│   │   ├── clusters.go                  # Cluster CRUD, membership (D4), liveness (D6), kubeconfig (D7)
-│   │   ├── settings.go                  # Key-value settings (e.g., default ssh_pubkey)
+│   │   ├── migrations/003_time.sql      # node clock skew, timezone, and RTC columns
+│   │   ├── migrations/004_cluster_addons.sql # cluster GPU operator add-ons table
+│   │   ├── migrations/005_plugins.sql   # plugins registry + node BMC columns
+│   │   ├── migrations/006_on_demand_builds.sql # images.built_commit column
+│   │   ├── migrations/007_inventory_yaml.sql # nodes.pending_pinned_image column
+│   │   ├── nodes.go / images.go / git_repos.go / clusters.go / cluster_addons.go
+│   │   ├── time.go / plugins.go / settings.go / inventory.go
 │   │   └── *_test.go                    # Temp-dir SQLite tests
 │   ├── events/                          # [W1C] In-process pub/sub bus
 │   │   ├── bus.go                       # Thread-safe Subscribe/Publish + bounded ring buffer (last 200)
@@ -92,28 +94,39 @@ FastFarm/
 │   ├── pxe/                             # [W1D] Network detect, TFTP, iPXE, health
 │   │   ├── netdetect.go                 # Auto-detect primary LAN NIC/IPv4 (skip lo/docker/tailscale)
 │   │   ├── tftp.go                      # Embedded UDP/69 TFTP server + port conflict reporting + counters
-│   │   ├── ipxe.go                      # Dynamic /boot/{mac}.ipxe script renderer (Discovery/Image/Exit)
+│   │   ├── ipxe.go                      # Dynamic /boot/{mac}.ipxe script renderer (Discovery/Image/BuildWait/Exit)
 │   │   ├── autoexec.go                  # Arch-aware autoexec.ipxe renderer (mixed-arch chainload)
-│   │   ├── health.go                    # Aggregates TFTP/HTTP/NIC/asset readiness + Option 66/67 info
+│   │   ├── health.go                    # Aggregates TFTP/HTTP/NIC/DHCP/asset readiness + Option 66/67 info
 │   │   └── *_test.go
-│   ├── builder/                         # [W2A] Image build & default starter OS pipeline
+│   ├── dhcp/                            # [Post-W3] Opt-in Head-Node Mode (DHCPv4/Option-93/DNS + NAT)
+│   │   ├── config.go / probe.go / dnsmasq.go / nat.go / service.go
+│   │   └── *_test.go                    # Unit + real Linux netns integration tests
+│   ├── ntp/                             # [Post-W3] Upstream SNTP probe + clock skew helpers
+│   ├── k8saddons/                       # [Post-W3] Curated NVIDIA/AMD GPU operator HelmChart renderer
+│   ├── plugins/                         # [Post-W3] Companion plugin registry, action proxy & hook dispatcher
+│   ├── builder/                         # [W2A] Image build & serialized FIFO on-demand queue
 │   │   ├── pipeline.go                  # OCI pull (skopeo) / build (buildah) -> kernel/initrd -> mksquashfs
-│   │   ├── default_image.go             # Auto-prepares /data/images/default on first launch
+│   │   ├── queue.go                     # Single-worker FIFO queue for manual + on-demand builds
+│   │   ├── default_image.go             # Seeds per-arch default-<arch> from bundles or local build
 │   │   ├── atomic.go                    # Staging dir + atomic directory swap
 │   │   └── *_test.go                    # Unit tests with mock command runner
-│   ├── gitsync/                         # [W2B] Declarative Git image repo sync
+│   ├── gitsync/                         # [W2B] Lazy declarative Git image repo sync
 │   │   ├── manifest.go                  # Parses + validates image.yaml (Containerfile / oci_ref)
 │   │   ├── discover.go                  # Finds image.yaml definition dirs in a synced repo
 │   │   ├── git.go                       # Shallow clone/pull plumbing
-│   │   ├── service.go                   # Clone/pull polling loop + manual sync trigger
+│   │   ├── service.go                   # Clone/pull polling loop + manual sync trigger (registers pending)
 │   │   └── *_test.go
 │   └── api/                             # [W2C] HTTP router, handlers, SSE, static SPA
 │       ├── server.go                    # Route registration, middleware, health/settings/SSE handlers, embed.FS SPA fallback
 │       ├── boot_handlers.go             # GET /boot/{mac}.ipxe, POST /api/v1/checkin, POST /nodes/{mac}/ready, GET /assets/*
 │       ├── node_handlers.go             # GET/PATCH/DELETE /api/v1/nodes/*
+│       ├── inventory_handlers.go        # GET /api/v1/inventory/export, POST /api/v1/inventory/import
 │       ├── image_handlers.go            # CRUD /api/v1/images, POST build, GET logs, GET /selection/preview
-│       ├── git_handlers.go              # GET/POST /api/v1/git/repos, POST /api/v1/git/sync
+│       ├── git_handlers.go              # GET/POST/DELETE /api/v1/git/repos, POST /api/v1/git/sync
 │       ├── cluster_handlers.go          # CRUD /api/v1/clusters, members, kubeconfig, node cluster-config
+│       ├── cluster_addon_handlers.go    # GPU operator add-on config, manifests & status
+│       ├── time_handlers.go             # GET/PATCH /api/v1/time, GET /api/v1/nodes/{mac}/time-config
+│       ├── plugin_handlers.go           # Register/list/delete plugins + action proxy
 │       ├── sweeper.go                   # Background 15s ticker marking nodes offline if heartbeat > 90s
 │       └── *_test.go                    # httptest API contract tests
 ├── discovery/                           # [W1E] Bundled Discovery OS & node ready agent
@@ -131,8 +144,11 @@ FastFarm/
 │   ├── bootloaders/                     # undionly.kpxe + per-arch ipxe.efi (+ SHA256SUMS provenance)
 │   └── default-image/                   # Built-in default starter image (Containerfile + fastfarm-ready.sh)
 ├── scripts/e2e.sh                       # E2E gate runner (vet, build, race tests, banner contract)
-├── test/e2e/                            # [W3B] End-to-end lifecycle & contract verification suite
-├── docs/PLANS/                          # Plan-first feature slice specs (e.g. logs-page.md, mixed-arch-pxe.md)
+├── test/
+│   ├── e2e/                             # [W3B] End-to-end lifecycle & contract verification suite
+│   ├── qemu/                            # Heavy CI QEMU PXE harness (x86_64 UEFI/BIOS + arm64 UEFI)
+│   └── ui/                              # Playwright Web UI smoke suite
+├── docs/PLANS/                          # Plan-first feature slice specs (10 completed feature plans)
 └── web/                                 # [W1F] Embedded Web UI (detailed in docs/UI_LAYOUT.md)
     ├── embed.go
     └── src/ ...

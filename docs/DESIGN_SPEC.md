@@ -37,13 +37,14 @@ It automates bare-metal node onboarding and stateless OS provisioning with a **z
 | **Clustering** | Working **Clustering** page (Slice A + B): k3s clusters — control-plane/worker roles, server-computed status, join tokens with rotation, kubeconfig upload/download, plus **NVIDIA CUDA & AMD ROCm GPU operator** add-ons with per-node image overrides ([KUBERNETES.md](./KUBERNETES.md)) | High-availability multi-CP clusters, `arm64` k3s, Talos/kubeadm images, InfiniBand/RDMA operator, generic Helm catalog |
 | **Node Health** | `discovering` / `booting` / `online` / `offline` / `disabled` states; delete node to force re-discovery | Hardware health probes via custom discovery metrics (§9.4) |
 | **Secrets** | Optional default SSH public key injected via Web UI or `FF_SSH_PUBKEY`; per-cluster `K3S_TOKEN` with rotation | *(Out of scope for homelab/fast-boot design)* |
-| **Time & Clocks** | Dedicated **Time** page (`/time`): cluster time source of truth, per-node clock skew, stateless NTP config, and opt-in (off by default) hardware RTC sync | Clock-skew preflight warnings integrated into cluster bootstrap |
+| **Time & Clocks** | Dedicated **Time** page (`/time`): cluster time source of truth, per-node clock skew, stateless NTP config, opt-in (off by default) hardware RTC sync, and clock-skew warnings during cluster assignment | Automated NTP daemon relay |
+| **Plugins** | Stateless companion plugin registry, action proxy, async lifecycle hooks, and authoritative node BMC fields ([PLUGINS.md](./PLUGINS.md)); zero UI footprint when unregistered | Optional BMC password encryption at rest (`FF_SECRET_KEY`), optional plugin bearer auth, and Discovery OS IPMI/SMBIOS BMC auto-probing |
 
 ---
 
 ## 2. System Architecture
 
-FastFarm runs as a single container bundling the control plane, TFTP + HTTP iPXE boot services, OCI-to-netboot builder, image store, embedded Web UI, and embedded database. In MVP, FastFarm assumes the user's existing LAN router/DHCP server points PXE clients (`next-server` / Option 66 and `bootfile` / Option 67) at the FastFarm host IP.
+FastFarm runs as a single container bundling the control plane, TFTP + HTTP iPXE boot services, OCI-to-netboot builder, image store, embedded Web UI, and embedded database. By default FastFarm assumes the user's existing LAN router/DHCP server points PXE clients (`next-server` / Option 66 and `bootfile` / Option 67) at the FastFarm host IP; for an isolated 2-NIC cluster switch, opt-in **Head-Node Mode** (`FF_DHCP_ENABLED=true`, [DHCP_GATEWAY.md](./DHCP_GATEWAY.md)) runs a managed `dnsmasq` DHCPv4/Option-93/DNS + scoped IPv4 NAT gateway inside the container.
 
 ```mermaid
 flowchart LR
@@ -74,9 +75,9 @@ flowchart LR
 ```
 
 ### Internal Components
-- **Embedded TFTP Server (`UDP/69`)**: Auto-detects the host's primary LAN interface/IP (unless overridden via `FF_BIND_INTERFACE`) and serves `undionly.kpxe` (BIOS), `ipxe.efi` (UEFI), and the generated `autoexec.ipxe` chainload script (which breaks the DHCP Option 67 boot loop and chains immediately to HTTP `/boot/${net0/mac:hexraw}.ipxe`). Supports RFC 2347/2348/2349 `OACK` (`blksize`, `tsize`, `timeout`) for UEFI PXE clients.
-- **HTTP Boot, API & Web UI Server (`TCP/8080`)**: Serves dynamic `/boot/{mac}.ipxe` scripts, the bundled Discovery OS (`vmlinuz` + `initrd`), boot images, the management REST API, a live PXE/boot activity stream, and an embedded Web UI (no auth required out of the box).
-- **Git Sync & OCI-to-SquashFS Builder**: Syncs declarative image definitions (`image.yaml` + `Containerfile`) from Git or pulls OCI images from registries, extracts `/boot/vmlinuz` and `initrd`, and packs the rootfs into a read-only `squashfs` image under `/data/images`.
+- **Embedded TFTP Server (`UDP/69`)**: Auto-detects the host's primary LAN interface/IP (unless overridden via `FF_BIND_INTERFACE`) and serves `undionly.kpxe` (BIOS), `ipxe-x86_64.efi` / `ipxe-arm64.efi` (per-arch UEFI), `ipxe.efi` (host-arch UEFI alias), and the generated arch-aware `autoexec.ipxe` chainload script (which breaks the DHCP Option 67 boot loop and chains immediately to HTTP `/boot/${net0/mac:hexraw}.ipxe?arch=${arch}`). Supports RFC 2347/2348/2349 `OACK` (`blksize`, `tsize`, `timeout`) for UEFI PXE clients.
+- **HTTP Boot, API & Web UI Server (`TCP/8080`)**: Serves dynamic `/boot/{mac}.ipxe` scripts, per-arch Discovery OS bundles (`vmlinuz` + `initrd`), boot images, the management REST API, a live PXE/boot activity stream, companion plugin registry/proxy routes, and an embedded Web UI (no auth required out of the box).
+- **Git Sync & Serialized OCI-to-SquashFS Builder**: Lazily syncs declarative image definitions (`image.yaml` + `Containerfile`) from Git as `pending` or pulls OCI images from registries, builds queued images one at a time in FIFO order, extracts `/boot/vmlinuz` and `initrd`, and packs the rootfs into a read-only `squashfs` image under `/data/images`.
 - **Selection Engine**: Evaluates node state, manual pins, and derived hardware tags against image tag definitions to choose the boot target.
 - **Embedded State Store**: SQLite (WAL mode) mounted on a persistent host volume (`/data/db/fastfarm.db`).
 
@@ -372,11 +373,26 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 - `GET /api/v1/selection/preview` — Simulate tag-based image selection across all discovered nodes for the Web UI.
 - `GET /api/v1/settings` / `PATCH /api/v1/settings` — Runtime key/value settings (currently `ssh_pubkey`), persisted in the `settings` table.
 
+### Time Management Endpoints (§9.5)
+- `GET /api/v1/time` / `PATCH /api/v1/time` — Cluster UTC reference clock, upstream NTP probe results, per-node clock skew/RTC status, and stateless NTP/timezone/opt-in RTC sync settings.
+- `GET /api/v1/nodes/{mac}/time-config` — *Node-facing* boot-time fetch returning active NTP sources, default timezone, and effective `rtc_sync` flag.
+
+### Companion Plugin Endpoints ([PLUGINS.md §4](./PLUGINS.md#4-fastfarm-registry--proxy-endpoints))
+- `POST /api/v1/plugins/register` — *Plugin-facing* manifest registration and 30 s heartbeat refresh.
+- `GET /api/v1/plugins` / `DELETE /api/v1/plugins/{name}` — List registered plugins with computed `online`/`offline` status (90 s TTL) or permanently remove a manifest.
+- `POST /api/v1/plugins/{name}/actions/{capability}` — Proxy a node-scoped or global action to an online plugin (validating declared `params` and attaching authoritative `bmc` credentials only when `needs_bmc_creds: true`).
+
+### Kubernetes Clustering & GPU Add-on Endpoints ([KUBERNETES.md §5](./KUBERNETES.md#api-reference-management--node-facing))
+- `GET/POST /api/v1/clusters`, `GET/PATCH/DELETE /api/v1/clusters/{id}` — Cluster CRUD, join-token rotation, and server-computed status (`provisioning` / `forming` / `ready`).
+- `GET/POST /api/v1/clusters/{id}/nodes`, `DELETE /api/v1/clusters/{id}/nodes/{mac}` — Member listing, assignment (single-CP rule, arch check, clock-skew check, optional per-node image override), and unassignment.
+- `GET /api/v1/clusters/{id}/kubeconfig` / `POST /api/v1/clusters/{id}/kubeconfig?mac=` / `GET /api/v1/nodes/{mac}/cluster-config` — Kubeconfig download + *node-facing* CP upload and post-boot config fetch.
+- `GET /api/v1/clusters/{id}/addons`, `PUT /api/v1/clusters/{id}/addons/{addon_id}`, `GET .../addons/manifests?mac=`, `POST .../addons/status?mac=` — Curated NVIDIA CUDA & AMD ROCm GPU operator add-on config + *node-facing* CP reconciler endpoints.
+
 ---
 
 ## 8. Deployment (Docker Compose)
 
-In MVP, FastFarm runs on a single LAN with `network_mode: host` and assumes the user's existing router/DHCP server points PXE clients at the FastFarm host IP.
+By default, FastFarm runs on a single LAN with `network_mode: host` and assumes the user's existing router/DHCP server points PXE clients at the FastFarm host IP. Optional env vars beyond the snippet below: `FF_BUNDLES_DIR` (prebuilt dual-arch bundle tree, default `/opt/fastfarm/bundles` when present), `FF_IPXE_ARCH` (override `ipxe.efi` alias), `FF_DHCP_*` (Head-Node Mode), and `FF_HELM_*_REPO` (airgapped GPU Operator Helm mirrors, [KUBERNETES.md §6](./KUBERNETES.md#airgap-helm-mirroring)).
 
 ```yaml
 services:
@@ -401,11 +417,12 @@ services:
 
 ### Host Directory Layout (`/data`)
 - `/data/db/fastfarm.db` — SQLite database (WAL mode)
-- `/data/bootloaders/` — Staged `undionly.kpxe`, `ipxe.efi`, and generated `autoexec.ipxe`
-- `/data/discovery/` — Discovery OS `vmlinuz` and `initrd.img`
-- `/data/images/<image_id>/` — Built `vmlinuz`, `initrd.img`, and `rootfs.squashfs` (plus `.source-sha256` on `default`)
+- `/data/bootloaders/` — Staged `undionly.kpxe`, `ipxe-x86_64.efi`, `ipxe-arm64.efi`, `ipxe.efi`, and generated `autoexec.ipxe`
+- `/data/discovery/` — Per-arch Discovery OS `x86_64/` and `arm64/` bundles (plus host-arch flat alias)
+- `/data/images/<image_id>/` — Built `vmlinuz`, `initrd.img`, and `rootfs.squashfs` (plus `.source-sha256` on `default-*`)
 - `/data/sources/<image_id>/` — Staged inline Web UI `Containerfile`s (persisted outside `/data/images/<id>/` so rebuilds survive atomic swaps)
 - `/data/gitsync/` — Cloned Git image-definition repositories
+- `/data/dhcp/` — Managed `dnsmasq.conf` and `dnsmasq.leases` (created only when `FF_DHCP_ENABLED=true`)
 
 ---
 
@@ -421,7 +438,7 @@ services:
 
 - **Slice C (Lifecycle & Scale)**: Cordon/drain, cluster teardown and upgrades via re-provision, HA multi-control-plane, and `arm64` k3s image support.
 - **Slice D (Additional Flavors & Operators)**: Alternative `#k8s` netboot recipes (Talos-style immutable, kubeadm), InfiniBand/RDMA network operator, and a generic Helm add-on catalog.
-- **Clock-Skew Preflight**: Integrates with **Time Management** (§9.5) to warn operators before bootstrapping if target nodes have significant clock drift that could disrupt `etcd` quorum or TLS certificate validation.
+- *(Shipped in Slice A + Time Management §9.5: clock-skew preflight warnings during cluster assignment.)*
 
 ### 9.3 Image Import, Export & Automatic Netboot Injection
 - **Automatic Netboot Initramfs & Agent Injection**: Automatically assemble a FastFarm netboot initramfs from an arbitrary distro image's `/lib/modules/<kver>` and inject `fastfarm-ready` so standard distro Containerfiles (without custom initramfs steps) netboot out of the box.

@@ -1,0 +1,169 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Plugins — FastFarm</title>
+<meta name="description" content="Extend FastFarm with optional, stateless companion plugin containers for Redfish/IPMI power control, virtual media, switch automation, and more.">
+<link rel="stylesheet" href="css/style.css">
+<script>(function(){try{var t=localStorage.getItem('ff-theme');if(t==='dark'||t==='light')document.documentElement.dataset.theme=t;}catch(e){}})();</script>
+<script src="js/theme.js" defer></script>
+</head>
+<body>
+
+<header class="site-header">
+  <div class="container">
+    <a class="brand" href="index.html">FastFarm</a>
+    <nav class="site-nav" aria-label="Main">
+      <a href="index.html">Home</a>
+      <a href="what-is-hpc.html">What is HPC?</a>
+      <a href="getting-started.html">Getting Started</a>
+      <a href="pxe-setup.html">Router &amp; PXE Setup</a>
+      <a href="custom-images.html">Custom Images</a>
+      <a href="kubernetes.html">Kubernetes</a>
+      <a href="plugins.html" aria-current="page">Plugins</a>
+      <a href="troubleshooting.html">Troubleshooting</a>
+    </nav>
+    <button class="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
+  </div>
+</header>
+
+<main class="container">
+
+<h1>Companion Plugins</h1>
+<p class="lede">Extend FastFarm with optional, stateless companion containers — out-of-band power control, virtual media, switch automation, or DPU provisioning — without changing FastFarm's standalone setup or container size.</p>
+
+<h2>How the plugin model works</h2>
+<ul>
+  <li><strong>Zero standalone impact:</strong> FastFarm has no hard-coded knowledge of external plugins. When no plugins are registered, zero plugin cards, badges, or buttons appear anywhere in the web UI.</li>
+  <li><strong>FastFarm stays authoritative; plugins stay stateless:</strong> node inventory — including optional BMC IP/hostname and credentials — lives in FastFarm's SQLite database. A companion container needs no mounted secret files or local database; it can run anywhere it can reach your management/OOB network, receive commands + node context from FastFarm, do the work, and return the result.</li>
+  <li><strong>Push registration &amp; liveness:</strong> a plugin registers itself with FastFarm on startup and sends a heartbeat every <strong>30 seconds</strong>. If heartbeats stop for <strong>90 seconds</strong>, FastFarm marks it <strong>Offline</strong> and greys out its UI buttons so outages are immediately visible. Clicking <strong>Remove</strong> clears the manifest until the plugin registers again.</li>
+  <li><strong>Dynamic UI:</strong> each plugin declares its actions (<code>capabilities</code>), optional tag filters (<code>requires_tags</code>), confirmation/danger flags, and optional input forms (<code>params</code>). FastFarm renders the buttons and parameter modals automatically.</li>
+</ul>
+
+<h2>Available companion plugins</h2>
+<p>The plugin ecosystem starts small by design — every companion follows the same HTTP contract, and more companions (switch automation, DPU tooling, etc.) can plug straight in without changing FastFarm.</p>
+<ul class="cards">
+  <li><a class="card" href="https://github.com/svyourmom/farmhand">
+    <strong>Farmhand (Redfish / IPMI)</strong>
+    <span>Out-of-band power control, one-time PXE boot, and remote virtual-media mounting via Redfish — stateless companion container powered by FastFarm's node BMC fields.</span>
+  </a></li>
+</ul>
+
+<h2>Using a plugin</h2>
+<ol>
+  <li><strong>Add BMC details in Node Inventory</strong> (for plugins that use out-of-band credentials): open a node's drawer on the <strong>Inventory</strong> page and fill in <strong>BMC IP</strong> (IPv4, IPv6, or hostname), <strong>BMC Username</strong>, and <strong>BMC Password</strong> (write-only). You can also bulk-load BMC fields via <strong>Import YAML</strong>.</li>
+  <li><strong>Launch the companion container</strong> pointing <code>FASTFARM_URL</code> at your FastFarm server and <code>PLUGIN_CALLBACK_URL</code> at an address FastFarm can reach.</li>
+  <li><strong>Trigger actions in the Web UI:</strong> once the plugin registers, a <strong>Plugins</strong> status card appears on the <strong>Inventory</strong> page showing online/offline state and any global actions. Node-scoped actions appear inside each matching node's inspector drawer — if a capability declares <code>params</code>, clicking it opens a form modal and forwards the inputs to the plugin.</li>
+</ol>
+
+<h3>Networking &amp; launch example</h3>
+<p>Because FastFarm typically runs with <code>network_mode: host</code> for PXE/TFTP, companion containers cannot use Docker bridge DNS names:</p>
+<ul>
+  <li><strong>Same host (loopback port):</strong> bind the plugin to <code>127.0.0.1</code> and pass <code>--add-host=host.docker.internal:host-gateway</code> so it reaches FastFarm at <code>http://host.docker.internal:8080</code>.</li>
+  <li><strong>Same host (dedicated IPMI/OOB NIC):</strong> run the plugin with <code>--network=host</code>, bind it to <code>127.0.0.1:8081</code>, and set <code>FASTFARM_URL=http://127.0.0.1:8080</code>.</li>
+  <li><strong>Remote OOB jump host:</strong> expose the plugin port on the reachable lab/OOB IP and set <code>FASTFARM_URL</code> and <code>PLUGIN_CALLBACK_URL</code> to their reachable IPs.</li>
+</ul>
+<pre><code>docker run -d --name fastfarm-redfish --restart unless-stopped \
+  -p 127.0.0.1:8081:8081 \
+  -e FASTFARM_URL=http://host.docker.internal:8080 \
+  -e PLUGIN_CALLBACK_URL=http://127.0.0.1:8081 \
+  --add-host=host.docker.internal:host-gateway \
+  fastfarm-redfish:latest</code></pre>
+
+<h2>Writing your own companion plugin</h2>
+<p>Any HTTP service in any language can integrate with FastFarm by implementing three small pieces:</p>
+
+<h3>1. Register &amp; heartbeat every 30 s</h3>
+<p>Send <code>POST {FASTFARM_URL}/api/v1/plugins/register</code> on startup and every 30 seconds thereafter:</p>
+<pre><code>{
+  "name": "redfish",
+  "version": "1.0.0",
+  "callback_url": "http://127.0.0.1:8081",
+  "needs_bmc_creds": true,
+  "capabilities": [
+    {
+      "id": "power.reboot",
+      "label": "Reboot (Redfish)",
+      "scope": "node",
+      "confirm": true,
+      "danger": true,
+      "requires_tags": []
+    },
+    {
+      "id": "image.mount",
+      "label": "Mount Remote Image",
+      "scope": "node",
+      "confirm": true,
+      "params": [
+        {
+          "name": "url",
+          "label": "Image URL",
+          "type": "url",
+          "required": true,
+          "placeholder": "http://192.168.1.50:8080/isos/ubuntu.iso"
+        }
+      ]
+    }
+  ],
+  "hooks": ["node.updated", "cluster.assigned"]
+}</code></pre>
+<p>Supported parameter types for <code>params</code>: <code>string</code>, <code>url</code> (<code>http://</code> or <code>https://</code>), <code>number</code>, <code>boolean</code>, and <code>select</code> (with an <code>options</code> array). Values submitted from the UI modal are validated by FastFarm and passed inside <code>NodeContext.extra</code>.</p>
+
+<h3>2. Handle action calls</h3>
+<p>Expose <code>POST {callback_url}/actions/{capability_id}</code> for each declared capability. FastFarm sends a <code>NodeContext</code> JSON body (for <code>scope: "node"</code>) or <code>{"extra": {...}}</code> (for <code>scope: "global"</code>), with a 30-second proxy timeout:</p>
+<pre><code>{
+  "node_id": "node-aabbccddeeff",
+  "mac": "aa:bb:cc:dd:ee:ff",
+  "hostname": "gpu-01",
+  "ip": "192.168.10.50",
+  "arch": "x86_64",
+  "status": "online",
+  "last_booted_image": "ubuntu-24.04",
+  "pinned_image": "k8s-nvidia-x86_64",
+  "tags": ["#x86_64", "#nvidia", "#nvme"],
+  "cluster_id": "cl-prod",
+  "cluster_role": "worker",
+  "bmc": {
+    "ip": "192.168.10.150",
+    "username": "root",
+    "password": "..."
+  },
+  "extra": {}
+}</code></pre>
+<p>Return <code>200 OK</code> with <code>{"status": "ok", "detail": "..."}</code> (surfaced as a success toast in the UI), or a <code>4xx</code>/<code>5xx</code> with <code>{"detail": "Reason for failure"}</code>. Ignore unknown fields in <code>NodeContext</code> for forward compatibility.</p>
+
+<h3>3. Optional lifecycle hooks</h3>
+<p>Subscribe to any of <code>node.discovered</code>, <code>node.booting</code>, <code>node.online</code>, <code>node.offline</code>, <code>node.updated</code>, <code>node.deleted</code>, <code>cluster.assigned</code>, <code>image.ready</code>, or <code>image.failed</code>, and expose <code>POST {callback_url}/hooks/{event_name}</code>. FastFarm dispatches hooks asynchronously to online plugins with a 5-second timeout — hook failures are logged and never block PXE boots or API requests.</p>
+
+<h2>Security &amp; credential hygiene</h2>
+<div class="note">
+<p><strong>Trusted lab network posture:</strong> like the rest of FastFarm, the plugin registry uses no bearer tokens by default — bind same-host plugins to <code>127.0.0.1</code> and do not expose FastFarm or plugins to untrusted networks.</p>
+<ul>
+  <li><code>bmc_password</code> is <strong>write-only</strong> in management APIs (<code>GET /api/v1/nodes*</code> returns only <code>has_bmc_password: true|false</code>).</li>
+  <li>Passwords are never written to <code>/logs</code>, stdout, or SSE events, and are omitted from Inventory YAML exports unless you explicitly opt in.</li>
+  <li>FastFarm attaches the <code>bmc</code> block to <code>NodeContext</code> <strong>only</strong> for plugins that explicitly declare <code>"needs_bmc_creds": true</code> — switch or DPU plugins never receive IPMI passwords.</li>
+</ul>
+</div>
+
+<h2>Registry API summary</h2>
+<table>
+  <tr><th>Method &amp; Route</th><th>Purpose</th></tr>
+  <tr><td><code>POST /api/v1/plugins/register</code></td><td>Register or update a plugin manifest and refresh its heartbeat (<code>200 OK</code>).</td></tr>
+  <tr><td><code>GET /api/v1/plugins</code></td><td>List all registered plugins with computed <code>online</code> / <code>offline</code> status and <code>last_seen_at</code>.</td></tr>
+  <tr><td><code>DELETE /api/v1/plugins/{name}</code></td><td>Permanently remove a plugin manifest from SQLite (<code>204 No Content</code>).</td></tr>
+  <tr><td><code>POST /api/v1/plugins/{name}/actions/{capability}</code></td><td>Validate inputs and proxy an operator action to an online plugin (<code>409</code> if offline, <code>400</code> if required <code>bmc_ip</code> or param is missing).</td></tr>
+</table>
+
+<p class="meta">Adapted for this site from the project's <code>docs/PLUGINS.md</code>, which is the normative plugin architecture and wire contract.</p>
+
+</main>
+
+<footer class="site-footer">
+  <div class="container">
+    <p>This site is a static, plain-language companion to the project documentation. The normative contracts live in the <code>docs/</code> directory of the <a href="https://github.com/svyourmom/FastFarm">repository</a>.</p>
+  </div>
+</footer>
+
+</body>
+</html>

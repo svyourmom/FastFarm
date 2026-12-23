@@ -21,6 +21,7 @@
       <a href="pxe-setup.html">Router &amp; PXE Setup</a>
       <a href="custom-images.html">Custom Images</a>
       <a href="kubernetes.html">Kubernetes</a>
+      <a href="plugins.html">Plugins</a>
       <a href="troubleshooting.html">Troubleshooting</a>
     </nav>
     <button class="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
@@ -37,7 +38,7 @@
   <li>A Linux host on the <strong>same local network</strong> (VLAN/subnet) as the machines you want to boot.</li>
   <li>Docker and Docker Compose v2 (<code>docker compose</code>).</li>
   <li>At least one target machine with network boot (PXE) enabled in its BIOS/UEFI settings. FastFarm serves both x86_64 and arm64, UEFI and Legacy BIOS — see <a href="pxe-setup.html">Router &amp; PXE Setup</a> for mixed-firmware networks.</li>
-  <li>Access to your router's DHCP settings, so you can point PXE boot requests at the FastFarm host (DHCP options 66 and 67).</li>
+  <li>Access to your router's DHCP settings so you can point PXE boot requests at the FastFarm host (DHCP options 66 and 67) — <strong>or</strong> a second NIC plugged into an isolated cluster switch if you prefer FastFarm's opt-in <a href="pxe-setup.html#head-node-mode">Head-Node Mode</a> (built-in DHCP, DNS, and NAT).</li>
 </ul>
 
 <h2>Step 1 — Launch FastFarm</h2>
@@ -81,6 +82,7 @@ Default OS:  ready</code></pre>
   <tr><td><code>FF_HTTP_PORT</code></td><td><code>8080</code></td><td>TCP port for the web UI, API, and HTTP boot/asset server.</td></tr>
   <tr><td><code>FF_SSH_PUBKEY</code></td><td><em>unset</em></td><td>Operator SSH public key, seeded on first boot and injected into nodes booting the default image.</td></tr>
   <tr><td><code>FF_DATA_DIR</code></td><td><code>/data</code></td><td>Persistent data root inside the container (mounted from <code>./data:/data</code>).</td></tr>
+  <tr><td><code>FF_BUNDLES_DIR</code></td><td><code>/opt/fastfarm/bundles</code> <em>(if present)</em></td><td>Prebuilt dual-arch Discovery &amp; <code>default-*</code> bundle directory (auto-detected in CI images).</td></tr>
   <tr><td><code>FF_IPXE_ARCH</code></td><td>host architecture</td><td>Override which architecture the legacy <code>ipxe.efi</code> alias serves (<code>x86_64</code> or <code>aarch64</code>).</td></tr>
 </table>
 <div class="note">
@@ -143,7 +145,7 @@ Default OS:  ready</code></pre>
 <h3>You know it worked when…</h3>
 <ol>
   <li>The node's badge on the dashboard is green <strong>Online</strong>.</li>
-  <li>The <strong>Active Image</strong> column shows <code>default</code> (or your custom image's name).</li>
+  <li>The <strong>Active Image</strong> column shows <code>default-x86_64</code> / <code>default-arm64</code> (or your custom image's name).</li>
   <li>The IP address is populated — and copying the SSH button gives you a working <code>ssh root@&lt;node-ip&gt;</code> session.</li>
 </ol>
 
@@ -155,6 +157,8 @@ Default OS:  ready</code></pre>
   <li>To use <a href="https://github.com/svyourmom/fastfarm-images">fastfarm-images</a>, connect the repository on the <strong>Images</strong> page. Syncing registers its recipes without building every example up front. Pin or select one image to build it on demand; builds run one at a time in FIFO order, and an iPXE client retries while waiting every 30 seconds. Existing ready images rebuild only when you explicitly click <strong>Build / Rebuild</strong>.</li>
   <li><strong>Back up or restore node configuration with YAML.</strong> <strong>Export YAML</strong> downloads a deterministic, nodes-only file with hostnames, manual tags, image-name pins, disabled state, and BMC details. BMC passwords are omitted unless you explicitly enable <em>Include BMC passwords (plaintext)</em> for a private backup.</li>
   <li><strong>Pre-seed a whole rack before PXE boot.</strong> Choose <strong>Import YAML</strong>, load a file or paste YAML, and click <strong>Preview Import</strong>. Review the counts, warnings, and validation errors before <strong>Apply Import</strong>. Imports are atomic and upsert by MAC without deleting omitted nodes. New MACs enter Discovery on their first boot while keeping their imported configuration; unknown image pins remain amber <code>pending:</code> badges until the image is created, renamed, or Git-synced.</li>
+  <li><strong>Check cluster time &amp; clock skew on <code>/time</code>.</strong> FastFarm tracks per-node clock skew against the host UTC reference clock, applies upstream NTP sources and timezone ephemerally in RAM, and leaves hardware BIOS/UEFI RTCs untouched unless you explicitly opt in.</li>
+  <li><strong>Add out-of-band BMC control with companion plugins.</strong> Store optional BMC IP/username/password on any node in <strong>Inventory</strong> and pair a stateless companion container (such as Redfish power control) — see <a href="plugins.html">Plugins</a>.</li>
 </ul>
 
 <h2>If something goes wrong</h2>
@@ -170,6 +174,7 @@ Default OS:  ready</code></pre>
 <ul>
   <li><a href="custom-images.html">Custom Images</a> — build and boot your own tagged OS images (GPU drivers, Kubernetes, a specific distro).</li>
   <li><a href="kubernetes.html">Kubernetes</a> — boot nodes straight into a k3s cluster.</li>
+  <li><a href="plugins.html">Plugins</a> — pair optional stateless companion containers (e.g. Redfish/IPMI power &amp; virtual-media control).</li>
   <li><a href="pxe-setup.html">Router &amp; PXE Setup</a> — per-vendor DHCP configuration, including mixed x86_64/arm64 fleets.</li>
   <li><a href="pxe-setup.html#head-node-mode">Head-Node Mode</a> — skip router DHCP configuration entirely: FastFarm's built-in DHCP + DNS + NAT gateway for isolated 2-NIC setups.</li>
 </ul>

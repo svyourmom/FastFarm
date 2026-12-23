@@ -34,6 +34,7 @@ Every view shares a persistent two-part chrome: the **System Health & Preflight 
 |  ○ PXE           |                                                                |
 |  ○ Clustering    |                                                                |
 |  ○ Logs          |                                                                |
+|  ○ Time          |                                                                |
 |                  |                                                                |
 |  ──────────────  |                                                                |
 |  SSE: Connected  |                                                                |
@@ -136,7 +137,8 @@ Build status and queue badges (Image Management):
 +------------------------------------------------------------------------------+
 | NAME            SOURCE   ARCH    TAGS / REQUIRED        PRI  STATUS   ACTIONS|
 | ──────────────────────────────────────────────────────────────────────────── |
-| default ★       Built-in x86_64  (fallback default)       0  ● Ready  [Logs] |
+| default-x86_64 ★ Built-in x86_64  (fallback default)       0  ● Ready  [Logs] |
+| default-arm64 ★  Built-in arm64   (fallback default)       0  ● Ready  [Logs] |
 | gpu-ubuntu24    Git@a1b2 x86_64  #nvidia* #cuda          20  ● Ready  [Build]|
 |                                  (* = required)                       [Edit] |
 | cpu-compute     UI       x86_64  #x86_64                 10  ◌ Bldg   [Logs] |
@@ -249,7 +251,7 @@ Build status and queue badges (Image Management):
 
 - **Data Source**: `GET /api/v1/pxe/health` + live increments via `GET /api/v1/events`. Per-arch bootfile/readiness rows use the additive mixed-arch health fields (`option_67_uefi_x86_64`, `option_67_uefi_arm64`, `bootloaders_uefi_x86_64`, `bootloaders_uefi_arm64`, `discovery_os_by_arch`, `default_image_by_arch`) and fall back to the aggregate fields (`option_67_uefi`, `bootloaders_uefi`, `discovery_os`, `default_image`) when absent.
 - **Mixed-Arch DHCP Snippets**: collapsible `<details>` block with copyable dnsmasq and ISC dhcpd Option 93 snippets rendered from the live `ip_address`; links to `docs/MIXED_ARCH_PXE.md` for the full guide (Kea, pfSense/OPNsense, UniFi).
-- **v2 Placeholder Footer**: Subtle muted note indicating upcoming v2 vendor router setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and dual-network/ProxyDHCP settings.
+- **v2 Placeholder Footer**: Subtle muted note indicating upcoming v2 vendor router setup guides (UniFi, pfSense/OPNsense, MikroTik, dnsmasq) and ProxyDHCP helpers.
 - **Head-Node Mode panel (opt-in, `FF_DHCP_ENABLED=true`)**: When the health payload carries an enabled `dhcp` section, the page gains a **Built-In DHCP & Gateway — Head-Node Mode** card (status badge, cluster NIC + CIDR, address pool + lease time, DNS forwarder, NAT direction `<cluster-iface> → <upstream-iface>` or `Disabled (Airgapped)`, upstream management NIC/IP), an **Active DHCP Leases** table (MAC / IP / hostname / expires, count badge), and a **Laptop Access Helper** card (copyable `ssh -J` jump command + static-route values prefilled from `upstream_ip` and the cluster subnet). The Router DHCP Settings card is annotated ("Not needed — FastFarm's built-in DHCP server is active on `<iface>`") with its Option 66/67/93 values collapsed into a reference `<details>`. With the gateway off the layout is unchanged except a one-line footnote mentioning Head-Node Mode. Data: the additive `dhcp` object on `GET /api/v1/pxe/health` (frozen DTO contract: [DHCP_GATEWAY.md §6](./DHCP_GATEWAY.md#6-web-ui-integration-pxe)); mock scenario `?ff_mock=dhcp`.
 
 ---
@@ -282,6 +284,20 @@ Build status and queue badges (Image Management):
 
 ---
 
+### 4.7 Time (`/time`)
+
+**Layout**: **Cluster Time Reference** UTC clock header above a two-column settings/upstream grid (**Upstream Time Sources** + **Boot-Time Settings (Stateless)**), followed by the full-width **Node Clocks** table. Polls `GET /api/v1/time` every 15 s (with a manual **Refresh** button).
+
+- **Cluster Time Reference**: Displays the FastFarm host's live UTC clock (`server_time`), which serves as the baseline for server-computed per-node clock skew.
+- **Upstream Time Sources**: Shows each configured upstream NTP server's probe status (`synced` green with stratum / offset / RTT / last check, or `unreachable` red with error), or a **relay mode** notice when no upstream servers are configured.
+- **Boot-Time Settings (Stateless)** (`PATCH /api/v1/time`):
+  - **Upstream NTP sources** (comma-separated hostnames/IPs; empty → relay mode).
+  - **Default timezone** (IANA name applied ephemerally in RAM on boot; empty leaves node TZ untouched).
+  - **Write system time to hardware RTC (opt-in)** amber checkbox (`rtc_sync`, **off by default**): runs `hwclock --systohc --utc` at boot globally or per-node via `#rtc-sync`.
+- **Node Clocks Table**: Lists each node's `Node` (hostname + MAC), `Status`, `Skew` (`±ms`/`±s`), `Sync` (`synced` / `skewed` / `no data`), `Timezone`, `RTC` (`UTC` / `local` amber warning / `unknown`), and `Notes` (e.g. clock-drift or local-RTC discrepancy warnings).
+
+---
+
 ## 5. Frontend File Layout (`web/`)
 
 ```text
@@ -295,9 +311,15 @@ web/
     ├── main.tsx
     ├── App.tsx                   # Router + Global Shell
     ├── api/
-    │   ├── types.ts              # Strict API DTOs matching docs/WORK_PLAN.md contract
+    │   ├── types.ts              # Strict API DTOs matching internal/core/dto.go
     │   ├── client.ts             # Typed fetch wrapper for /api/v1/*
-    │   └── events.ts             # EventSource (SSE) hook with auto-reconnect
+    │   ├── events.ts             # EventSource (SSE) hook with auto-reconnect
+    │   ├── mocks.ts              # Dev/demo mock scenarios (?ff_mock=...)
+    │   └── mocks.stub.ts         # Production tree-shaken mock stub
+    ├── hooks/
+    │   └── useQuery.ts           # Polling + manual refresh data hook
+    ├── lib/
+    │   └── format.ts             # Human-readable relative time & unit formatters
     ├── components/
     │   ├── HealthBar.tsx         # Persistent top health & SSH key bar
     │   ├── Sidebar.tsx           # Left navigation rail + SSE status
@@ -307,6 +329,7 @@ web/
     │   ├── ConfirmDialog.tsx     # Confirmation dialog for destructive actions
     │   ├── EditImageModal.tsx    # Edit image metadata/tags/default modal
     │   ├── InventoryYamlModals.tsx # Export/import YAML dialogs and validation preview
+    │   ├── PluginActions.tsx     # Conditional Plugins card, node buttons & param modal
     │   ├── GitRepos.tsx          # Connected Git repositories panel & sync trigger
     │   ├── Icons.tsx             # Inline SVG icon set
     │   ├── PreviewSelection.tsx  # Live tag-selection preview drawer
@@ -315,8 +338,9 @@ web/
     └── pages/
         ├── DashboardPage.tsx     # Node Status Dashboard + Live PXE Feed
         ├── ImagesPage.tsx        # Image table, Git repos, modals, log viewer, preview
-        ├── InventoryPage.tsx     # Inventory table + Node Inspector Drawer
-        ├── PxePage.tsx           # PXE health, counters, Router DHCP card
-        ├── ClusteringPage.tsx    # Cluster create/assign/status flow (§4.5)
-        └── LogsPage.tsx          # Live server-log tail console (/logs)
+        ├── InventoryPage.tsx     # Inventory table + Node Inspector Drawer + Plugins card
+        ├── PxePage.tsx           # PXE health, counters, Router DHCP & Head-Node Mode
+        ├── ClusteringPage.tsx    # Cluster create/assign/GPU operators flow (§4.5)
+        ├── LogsPage.tsx          # Live server-log tail console (/logs)
+        └── TimePage.tsx          # Cluster time reference, NTP/RTC settings & node skew (/time)
 ```

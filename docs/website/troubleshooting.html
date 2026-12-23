@@ -21,6 +21,7 @@
       <a href="pxe-setup.html">Router &amp; PXE Setup</a>
       <a href="custom-images.html">Custom Images</a>
       <a href="kubernetes.html">Kubernetes</a>
+      <a href="plugins.html">Plugins</a>
       <a href="troubleshooting.html" aria-current="page">Troubleshooting</a>
     </nav>
     <button class="theme-toggle" type="button" aria-label="Toggle color theme">Dark</button>
@@ -140,7 +141,19 @@
 
 <h3>Build stays queued / never finishes</h3>
 <ul>
-  <li>Watch the image row's <strong>Logs</strong> button and <code>/logs</code>. Buildah needs the container to run <code>privileged: true</code> — without it, container creation inside FastFarm fails with permission errors in the build log.</li>
+  <li>FastFarm runs all manual and on-demand builds through a <strong>single-worker FIFO queue</strong> — a <code>queued</code> badge simply means another image is building ahead of it. Watch the active image's <strong>Logs</strong> button and <code>/logs</code>.</li>
+  <li>If the active build fails immediately with permission errors, confirm the FastFarm container runs with <code>privileged: true</code> (required by buildah).</li>
+</ul>
+
+<h3>Node loops on an iPXE "build wait" screen (retries every 30 s)</h3>
+<ul>
+  <li>The node's desired image is currently <code>pending</code>, <code>queued</code>, or <code>building</code>. Rather than booting the wrong OS, FastFarm serves a wait script that retries every 30 seconds until the build becomes <code>ready</code>.</li>
+  <li>Check the <strong>Images</strong> page and <code>/logs</code> to watch progress. If the build fails (or targets a foreign-arch <code>Containerfile</code> that cannot build on this host), FastFarm automatically falls back to the best ready image instead of retrying forever.</li>
+</ul>
+
+<h3>Git repo synced, but my ready image didn't rebuild</h3>
+<ul>
+  <li>By design: Git sync never auto-rebuilds an already-<code>ready</code> image so working clusters aren't disrupted unexpectedly. Look for the amber <strong>Update available</strong> badge on the image row and click <strong>Rebuild</strong> when you're ready to roll out the new commit.</li>
 </ul>
 <h2>Custom image boot failures</h2>
 
@@ -181,6 +194,40 @@
   <li><strong>systemd gotcha:</strong> systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments. On systemd distros (e.g. Ubuntu 24.04), the ready-agent must read <code>FF_SERVER</code>, <code>FF_MAC</code>, <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly.</li>
 </ul>
 
+<h2>Head-Node Mode (built-in DHCP &amp; NAT)</h2>
+
+<h3>Container refuses to start with <code>FF_DHCP_ENABLED=true</code></h3>
+<ul>
+  <li><strong>Missing interface:</strong> FastFarm never auto-detects a DHCP interface — set <code>FF_DHCP_INTERFACE=&lt;cluster-nic&gt;</code> explicitly.</li>
+  <li><strong>Default-route refusal:</strong> you passed your main LAN NIC instead of the isolated cluster NIC. Check <code>ip route show default</code> and point <code>FF_DHCP_INTERFACE</code> at the dedicated second NIC.</li>
+  <li><strong>Existing DHCP server detected:</strong> another router or switch answered FastFarm's 5-second pre-flight <code>DHCPDISCOVER</code> probe on that wire. Disconnect the upstream router from the cluster switch before enabling DHCP.</li>
+  <li><strong>Subnet overlap:</strong> pick a distinct RFC 1918 subnet for <code>FF_DHCP_CIDR</code> (e.g. <code>10.77.0.1/24</code>) that doesn't overlap your upstream NIC.</li>
+</ul>
+
+<h3>Cluster NIC loses its IP, or laptop can't SSH directly to nodes</h3>
+<ul>
+  <li><strong>IP disappears after a minute:</strong> host NetworkManager or <code>systemd-networkd</code> is managing the cluster NIC. Mark it unmanaged (<code>nmcli dev set &lt;nic&gt; managed no</code>) or assign the static IP in the host OS and leave <code>FF_DHCP_CIDR</code> empty.</li>
+  <li><strong>Cannot <code>ssh root@10.77.0.x</code> from laptop:</strong> nodes are behind NAT on the cluster subnet. Use <code>ssh -J &lt;host-user&gt;@&lt;upstream-ip&gt; root@10.77.0.x</code>, or add a static route for the cluster subnet via the FastFarm host's upstream IP on your main router (see the Laptop Access Helper card on the <strong>PXE</strong> page and <a href="pxe-setup.html#head-node-mode">Head-Node Mode</a>).</li>
+</ul>
+
+<h2>Inventory YAML, Time &amp; Companion Plugins</h2>
+
+<h3>Node shows an amber <code>pending: &lt;name&gt;</code> pin after YAML import</h3>
+<ul>
+  <li>The imported file pinned the node to an image name that doesn't exist in FastFarm yet. Create, rename, or Git-sync an image with that exact name and FastFarm automatically binds the pin and queues its on-demand build (or click <strong>Clear</strong> in the node's Inventory drawer).</li>
+</ul>
+
+<h3>Amber clock-skew warning on Time or Clustering</h3>
+<ul>
+  <li>Open the <strong>Time</strong> page (<code>/time</code>) to inspect per-node offset and whether any node's hardware RTC is kept in <code>local</code> time instead of <code>UTC</code>. Configure upstream NTP sources (applied ephemerally at boot) and, if BIOS/UEFI clocks have drifted, opt into <strong>Write system time to hardware RTC</strong> (or tag specific nodes <span class="tag">#rtc-sync</span>) and reboot them.</li>
+</ul>
+
+<h3>Companion plugin actions are greyed out or return 400</h3>
+<ul>
+  <li><strong>Greyed out / <code>offline</code>:</strong> FastFarm hasn't received a heartbeat from the plugin container for more than 90 seconds. Check that the plugin container is running and can reach <code>FASTFARM_URL</code> (on the same host, use <code>http://host.docker.internal:8080</code> with <code>--add-host=host.docker.internal:host-gateway</code>, or <code>--network=host</code>).</li>
+  <li><strong><code>400 Bad Request</code> on a Redfish/IPMI action:</strong> the plugin requires <code>bmc_ip</code> (or a required capability parameter) that isn't configured on that node yet. Set <strong>BMC IP</strong>, username, and password in the node's <strong>Inventory</strong> drawer (see <a href="plugins.html">Plugins</a>).</li>
+</ul>
+
 <h2>Kubernetes</h2>
 <p>The cluster-specific cases (worker re-polling, "CP-late" race, token rotation, 409s, kubeconfig download) have their own table on the <a href="kubernetes.html">Kubernetes page</a>. Quick map:</p>
 <ul>
@@ -196,7 +243,7 @@
   <li>Open an issue: <a href="https://github.com/svyourmom/FastFarm/issues">github.com/svyourmom/FastFarm/issues</a>. For custom-image contract questions, the normative reference is <code>docs/CUSTOM_IMAGES.md</code> in the repo.</li>
 </ul>
 
-<p class="meta">Adapted for this site from the troubleshooting sections of the project's <code>docs/GETTING_STARTED.md</code>, <code>docs/CUSTOM_IMAGES.md</code>, <code>docs/KUBERNETES.md</code>, and <code>docs/MIXED_ARCH_PXE.md</code>.</p>
+<p class="meta">Adapted for this site from the troubleshooting sections of the project's <code>docs/GETTING_STARTED.md</code>, <code>docs/CUSTOM_IMAGES.md</code>, <code>docs/KUBERNETES.md</code>, <code>docs/MIXED_ARCH_PXE.md</code>, <code>docs/DHCP_GATEWAY.md</code>, and <code>docs/PLUGINS.md</code>.</p>
 
 </main>
 
