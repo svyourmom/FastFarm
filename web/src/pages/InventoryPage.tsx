@@ -60,7 +60,9 @@ function NodeDrawer({
   const [bmcConfigured, setBmcConfigured] = useState(false);
   const [bmcSaving, setBmcSaving] = useState(false);
 
-  const readyImages = (imgData?.images ?? []).filter((i) => i.build_status === 'ready' && i.enabled);
+  const selectableImages = (imgData?.images ?? []).filter(
+    (i) => i.enabled && (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building'),
+  );
 
   // Keep the write-only password out of the form whenever the server record
   // changes. IP/user edits remain local while the 15-second node poll runs.
@@ -238,20 +240,30 @@ function NodeDrawer({
                   <div className="flex items-center gap-2">
                     <span className="w-24 shrink-0 text-xs text-slate-500">Pin Image</span>
                     <select
+                      aria-label="Pin Image"
                       className={`${input} min-w-0 flex-1`}
                       value={node.pinned_image_id ?? ''}
-                      onChange={(e) =>
-                        void apply(
-                          { pinned_image_id: e.target.value },
-                          e.target.value ? `Pinned to ${e.target.value}` : 'Unpinned — back to tag scoring',
-                        )
-                      }
+                      onChange={(e) => {
+                        const id = e.target.value;
+                        const selected = (imgData?.images ?? []).find((i) => i.id === id);
+                        const message = !id
+                          ? 'Unpinned — back to tag scoring'
+                          : selected?.build_status === 'pending'
+                            ? `Pinned to ${selected.name} — on-demand build queued`
+                            : selected?.build_status === 'building'
+                              ? `Pinned to ${selected.name} — build in progress`
+                              : `Pinned to ${selected?.name ?? id}`;
+                        void apply({ pinned_image_id: id }, message);
+                      }}
                     >
                       <option value="">Auto (Tag Scoring)</option>
-                      {readyImages.map((i) => (
+                      {selectableImages.map((i) => (
                         <option key={i.id} value={i.id}>
                           {i.name}
                           {i.is_default ? ' (default)' : ''}
+                          {i.build_status === 'pending' ? ' (not built — builds on demand)' : ''}
+                          {i.build_status === 'building' ? ' (building…)' : ''}
+                          {i.build_queued && i.build_status === 'ready' ? ' (rebuild queued)' : ''}
                         </option>
                       ))}
                     </select>

@@ -148,18 +148,20 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 - `source`: Exactly one of `source.containerfile` (path relative to `image.yaml`'s directory) or `source.oci_ref` (registry reference; bare refs default to `docker://`). Specifying neither or both fails sync validation.
 - `tags` & `required_tags`: Trimmed, lowercased, auto-prefixed with `#` (`NVIDIA` → `#nvidia`), deduplicated. Any tag listed in `required_tags` is stored with `required = true` (even if not repeated in `tags`).
 - Unknown YAML keys are ignored for forward compatibility.
-- On every Git sync, when a commit SHA changes for a synced image, FastFarm updates the row and queues a rebuild automatically.
+- Git sync registers or updates recipes as `pending` without starting builds. An existing `ready` image keeps serving its current artifacts when a newer commit arrives; click **Build / Rebuild** to explicitly build the new commit. `Update available` appears only when both commit SHAs are known and differ.
 
 ---
 
 ## 5. How Custom Images Are Selected
 
-FastFarm evaluates ready, enabled images deterministically (full algorithm in [DESIGN_SPEC.md §4](./DESIGN_SPEC.md#selection-algorithm-deterministic)):
+FastFarm first evaluates the desired enabled image across its build states, then boots only ready artifacts (full algorithm in [DESIGN_SPEC.md §4](./DESIGN_SPEC.md#selection-algorithm-deterministic)):
 1. **Disabled override**: `status == disabled` exits iPXE to local disk.
-2. **Manual pin**: If a node has `pinned_image_id` set to a `ready` image, that image always wins.
-3. **Eligibility filter**: `enabled == 1`, `build_status == ready`, `image.arch == node.arch`, and **every** `required_tag` on the image is present in the node's effective tags (auto-discovered hardware tags + manual operator tags).
+2. **Manual pin**: An enabled `pending`, `building`, or `ready` image selected by `pinned_image_id` wins. Pinning a `pending` image queues its on-demand build; a `building` image is awaited.
+3. **Eligibility filter**: `enabled == 1`, `image.arch == node.arch`, and **every** `required_tag` on the image is present in the node's effective tags (auto-discovered hardware tags + manual operator tags). Ready images can boot immediately; a pending winner is queued and a building winner is awaited. While either is waiting, iPXE serves a build-wait script that retries the boot URL every **30 seconds**. Failed or foreign-architecture-unbuildable desired images fall back to the best ready image instead of retrying forever.
 4. **Scoring**: `score = (matched_tags * 10) + priority`. Non-default images with `matched_tags == 0` are excluded.
 5. **Tie-breakers**: Highest `score` → highest `matched_tags` → highest `priority` → most recently updated → fallback to `is_default` (`default`).
+
+All manual and on-demand builds share one strictly single-worker FIFO queue. A busy queue leaves waiting images marked `queued` in the UI without discarding an existing ready image's artifacts; the next build starts only after the active build finishes.
 
 Common auto-derived node tags you can target: `#x86_64`, `#arm64`, `#nvidia`, `#amd`, `#infiniband`, `#nvme`, `#mem-64g+`, `#mem-256g+` (plus any manual tag you add in **Node Inventory**, e.g. `#rack-1` or `#dev`).
 
@@ -177,7 +179,7 @@ Common auto-derived node tags you can target: `#x86_64`, `#arm64`, `#nvidia`, `#
 ### Via a Git Repository
 1. Create a Git repo containing one or more `<dir>/image.yaml` (+ `Containerfile` if building locally) matching Section 4.
 2. On **Images** (`/images`), under **Connected Git Repositories**, click **`+ Connect Git Repo`**, enter the URL, branch, and poll interval, then click **Sync All**.
-3. FastFarm imports each manifest and builds the images automatically.
+3. FastFarm imports each manifest as `pending` without building every recipe up front. Pin/select an image (or use it in a cluster) to queue its build on demand; builds run one at a time in FIFO order. Existing ready images rebuild only when you explicitly click **Build / Rebuild**.
 
 ### Preview & Boot
 1. Click **Preview Selection** on the **Images** page to verify which discovered nodes will switch to your custom image on next reboot (rows changing images are highlighted in amber).

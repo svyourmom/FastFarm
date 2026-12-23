@@ -25,7 +25,7 @@ import { EditImageModal } from '../components/EditImageModal';
 import { GitReposSection } from '../components/GitRepos';
 import { PreviewSelectionDrawer } from '../components/PreviewSelection';
 import { IconPlayCircle, IconPlus, IconStar, IconTerminal, IconTrash, IconX } from '../components/Icons';
-import { BuildStatusBadge } from '../components/StatusBadge';
+import { BuildQueuedBadge, BuildStatusBadge } from '../components/StatusBadge';
 import { TagPill } from '../components/TagPill';
 import { toast } from '../components/Toast';
 
@@ -251,7 +251,7 @@ function LogsModal({ image, onClose }: { image: ImageDTO; onClose: () => void })
   const { data, loading } = useQuery(
     () => imageLogs(image.id),
     [image.id],
-    { pollMs: image.build_status === 'building' ? 2000 : 0 },
+    { pollMs: image.build_status === 'building' || image.build_queued ? 2000 : 0 },
   );
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4" onClick={onClose}>
@@ -266,6 +266,7 @@ function LogsModal({ image, onClose }: { image: ImageDTO; onClose: () => void })
           <IconTerminal className="text-slate-400" />
           <h2 className="text-sm font-semibold text-slate-200">Build logs — {image.name}</h2>
           <BuildStatusBadge status={data?.build_status ?? image.build_status} />
+          {image.build_queued && <BuildQueuedBadge />}
           <button type="button" onClick={onClose} className="ml-auto rounded px-2 py-1 text-xs text-slate-400 hover:bg-slate-800 hover:text-slate-200">
             Close
           </button>
@@ -293,8 +294,8 @@ export function ImagesPage() {
 
   const doBuild = async (img: ImageDTO) => {
     try {
-      await buildImage(img.id);
-      toast(`Build started for ${img.name}`, 'success');
+      const queued = await buildImage(img.id);
+      toast(queued.build_queued ? `Build queued for ${img.name}` : `Build started for ${img.name}`, 'success');
       refresh();
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Build failed to start', 'error');
@@ -376,6 +377,14 @@ export function ImagesPage() {
                             <IconStar className="!size-3" /> default
                           </span>
                         )}
+                        {img.source === 'git' && img.build_status === 'ready' && img.update_available && (
+                          <span
+                            className="rounded bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-300"
+                            title="A newer Git commit is available; current artifacts remain active until you rebuild"
+                          >
+                            Update available
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 max-w-56 truncate font-mono text-[10px] text-slate-500">
                         {img.oci_ref ?? img.containerfile_path ?? ''}
@@ -394,7 +403,10 @@ export function ImagesPage() {
                       )}
                     </td>
                     <td className="px-4 py-2.5">
-                      <BuildStatusBadge status={img.build_status} />
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <BuildStatusBadge status={img.build_status} />
+                        {img.build_queued && <BuildQueuedBadge />}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5">
                       <span className="inline-flex flex-wrap gap-1">
@@ -413,16 +425,23 @@ export function ImagesPage() {
                           type="button"
                           className={actionBtn}
                           onClick={() => doBuild(img)}
-                          disabled={img.build_status === 'building' || img.source === 'builtin'}
+                          disabled={
+                            img.build_status === 'building' || img.build_queued === true || img.source === 'builtin'
+                          }
                           title={
                             img.source === 'builtin'
                               ? 'Built-in images ship prebuilt and cannot be rebuilt'
                               : img.build_status === 'building'
                                 ? 'Build already in progress'
-                                : 'POST /api/v1/images/{id}/build'
+                                : img.build_queued
+                                  ? 'Build queued — waiting for the active FIFO build'
+                                  : img.source === 'git' && img.build_status === 'ready' && img.update_available
+                                    ? 'Rebuild from the latest Git commit; current artifacts remain active until it completes'
+                                    : 'POST /api/v1/images/{id}/build'
                           }
                         >
-                          <IconPlayCircle className="!size-3.5" /> Build
+                          <IconPlayCircle className="!size-3.5" />
+                          {img.source === 'git' && img.build_status === 'ready' && img.update_available ? 'Rebuild' : 'Build'}
                         </button>
                         <button type="button" className={actionBtn} onClick={() => setLogsFor(img)} title="GET /api/v1/images/{id}/logs">
                           <IconTerminal className="!size-3.5" /> Logs

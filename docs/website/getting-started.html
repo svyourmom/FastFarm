@@ -123,7 +123,7 @@ Default OS:  ready</code></pre>
   <tr>
     <td>2</td>
     <td><strong>Booting</strong> (amber)</td>
-    <td>The Discovery OS reports the hardware to FastFarm, receives its image assignment (the default image, or a matching custom one), and reboots into it.</td>
+    <td>The Discovery OS reports the hardware to FastFarm, receives its image assignment (the default image, or a matching custom one), and reboots into it. If the desired custom image is still building, iPXE shows a wait screen and retries every 30 seconds rather than booting the wrong OS.</td>
     <td>Hardware summary and derived tags (<span class="tag">#x86_64</span>, <span class="tag">#nvidia</span>, <span class="tag">#nvme</span>…) populate; the feed logs the image assignment.</td>
   </tr>
   <tr>
@@ -150,8 +150,9 @@ Default OS:  ready</code></pre>
 <h2>Step 5 — Inspect and manage nodes</h2>
 <ul>
   <li>Open the <strong>Inventory</strong> page and click a node to see its full hardware report (CPU model/cores, RAM, GPUs, network cards, disks) and its tags.</li>
-  <li>Add manual tags (like <span class="tag">#rack-1</span>) or pin a specific image to a node, from the node's detail drawer.</li>
+  <li>Add manual tags (like <span class="tag">#rack-1</span>) or pin a specific image to a node, from the node's detail drawer. You can pin an enabled <em>pending</em> or <em>building</em> image too; FastFarm queues its build on demand.</li>
   <li>Changed the hardware (added a GPU, swapped a disk) or want a clean re-scan? Click <strong>Delete Node</strong>. On its next network boot, FastFarm treats it as unknown and runs Discovery again.</li>
+  <li>To use <a href="https://github.com/svyourmom/fastfarm-images">fastfarm-images</a>, connect the repository on the <strong>Images</strong> page. Syncing registers its recipes without building every example up front. Pin or select one image to build it on demand; builds run one at a time in FIFO order, and an iPXE client retries while waiting every 30 seconds. Existing ready images rebuild only when you explicitly click <strong>Build / Rebuild</strong>.</li>
 </ul>
 
 <h2>If something goes wrong</h2>

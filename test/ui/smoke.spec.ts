@@ -191,6 +191,72 @@ test.describe('FastFarm Web UI smoke suite', () => {
     errs.assertClean();
   });
 
+  test('pending image is labeled for on-demand pinning and shown in Selection Preview', async ({ page, request }) => {
+    const errs = trackErrors(page);
+    const mac = '52:54:00:aa:bb:43';
+    const imageName = 'smoke-pending-on-demand';
+    let nodeID: string | undefined;
+    let imageID: string | undefined;
+
+    try {
+      // Register first: creating the pending recipe afterward avoids triggering
+      // demand during check-in and keeps the UI assertion deterministic.
+      const checkin = await request.post('/api/v1/checkin', {
+        data: {
+          mac,
+          arch: 'x86_64',
+          hostname: 'pending-smoke-01',
+          system_uuid: '00000000-0000-0000-0000-525400aabb43',
+          manufacturer: 'QEMU',
+          product_name: 'Standard PC (Q35)',
+          cpu_model: 'Test Xeon',
+          cpu_cores: 2,
+          cpu_threads: 2,
+          memory_mib: 2048,
+          pci_devices: [],
+          nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+          block_devices: [],
+        },
+      });
+      expect(checkin.ok()).toBeTruthy();
+      nodeID = (await checkin.json()).node_id as string;
+
+      const created = await request.post('/api/v1/images', {
+        data: {
+          name: imageName,
+          arch: 'x86_64',
+          oci_ref: 'ghcr.io/example/smoke-pending:latest',
+          tags: [{ tag: '#x86_64', required: false }],
+          priority: 1000,
+          enabled: true,
+        },
+      });
+      expect(created.ok()).toBeTruthy();
+      const image = (await created.json()) as { id: string; build_status: string };
+      imageID = image.id;
+      expect(image.build_status).toBe('pending');
+
+      await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
+      const inspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
+      await expect(inspector).toBeVisible();
+      const pin = inspector.getByLabel('Pin Image', { exact: true });
+      const pendingOption = pin.locator('option').filter({ hasText: imageName });
+      await expect(pendingOption).toHaveCount(1);
+      await expect(pendingOption).toContainText('(not built — builds on demand)');
+
+      await page.goto('/images');
+      await page.getByRole('button', { name: /Preview Selection/ }).click();
+      const previewRow = page.getByRole('row').filter({ hasText: mac });
+      await expect(previewRow).toContainText(imageName);
+      await expect(previewRow.getByText('pending — builds on demand', { exact: true })).toBeVisible();
+
+      errs.assertClean();
+    } finally {
+      if (imageID) await request.delete(`/api/v1/images/${imageID}`).catch(() => undefined);
+      if (nodeID) await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
+    }
+  });
+
   test('Clustering page creates cluster, toggles GPU operator, and deletes cleanly', async ({ page }) => {
     const errs = trackErrors(page);
 
@@ -199,10 +265,17 @@ test.describe('FastFarm Web UI smoke suite', () => {
 
     await page.getByLabel('Cluster name').fill('smoke-k8s');
     const select = page.getByLabel('Image');
-    // Pick the first real ready image (default-x86_64 seeded from fixture bundles).
-    const firstOptionVal = await select.locator('option').nth(1).getAttribute('value');
-    expect(firstOptionVal).toBeTruthy();
-    await select.selectOption(firstOptionVal!);
+    // Pending/building recipes are selectable too; keep this existing test on
+    // a ready image so it does not depend on picker ordering or start a build.
+    const readyOptionVal = await select.locator('option').evaluateAll((options) => {
+      const option = options.find(
+        (candidate) =>
+          candidate.value && !/not built|building…|rebuild queued|build queued/.test(candidate.textContent ?? ''),
+      );
+      return option?.getAttribute('value');
+    });
+    expect(readyOptionVal).toBeTruthy();
+    await select.selectOption(readyOptionVal!);
 
     const createdCluster = page.waitForResponse(
       (response) => response.url().endsWith('/api/v1/clusters') && response.request().method() === 'POST',

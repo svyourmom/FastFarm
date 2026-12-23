@@ -10,6 +10,7 @@ import { selectionPreview } from '../api/client';
 import { useQuery } from '../hooks/useQuery';
 import { TagPill } from './TagPill';
 import { IconX } from './Icons';
+import { BuildQueuedBadge, BuildStatusBadge } from './StatusBadge';
 
 export function PreviewSelectionDrawer({ onClose }: { onClose: () => void }) {
   const { data, loading, error } = useQuery(selectionPreview, [], { pollMs: 15_000 });
@@ -86,10 +87,19 @@ export function PreviewSelectionDrawer({ onClose }: { onClose: () => void }) {
                     </td>
                     <td className="px-4 py-2.5 text-xs text-slate-400">{r.current_image ?? '—'}</td>
                     <td className="px-4 py-2.5 text-xs">
-                      <span className={r.changed ? 'font-medium text-amber-300' : 'text-slate-300'}>
-                        {r.next_image ?? '—'}
-                        {r.changed && ' ↦'}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className={r.changed ? 'font-medium text-amber-300' : 'text-slate-300'}>
+                          {r.next_image ?? '—'}
+                          {r.changed && ' ↦'}
+                        </span>
+                        {r.next_image_status && r.next_image_status !== 'ready' && (
+                          <BuildStatusBadge
+                            status={r.next_image_status}
+                            label={r.next_image_status === 'pending' ? 'pending — builds on demand' : undefined}
+                          />
+                        )}
+                        {r.next_image_queued && <BuildQueuedBadge />}
+                      </div>
                     </td>
                     <td className="px-4 py-2.5">
                       <div className="font-mono text-xs text-slate-300">{r.reason}</div>

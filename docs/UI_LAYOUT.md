@@ -78,8 +78,9 @@ Used consistently across all views so operators can scan cluster state at a glan
 | `offline` | Gray (`#6B7280`) | `Offline` | Missed heartbeats > 90s |
 | `disabled` | Slate (`#475569`) | `Disabled` | Exits iPXE to local disk on boot |
 
-Build status badges (Image Management):
-- `pending` (Gray), `building` (Blue + spinner), `ready` (Green), `failed` (Red).
+Build status and queue badges (Image Management):
+- `pending` (Gray), `building` (Blue + spinner), `ready` (Green), `failed` (Red), plus a separate `queued` (Amber) badge while waiting behind the active FIFO build.
+- Ready Git images with a newer upstream commit also show a subtle amber **Update available** chip; the action offers **Rebuild** and does not replace the working artifacts until that build completes.
 
 ---
 
@@ -146,12 +147,13 @@ Build status badges (Image Management):
 ```
 
 - **Image Actions**:
-  - **Build / Pull** (`POST /api/v1/images/{id}/build`)
-  - **Logs** (opens slide-over log viewer streaming/fetching `build_log`)
+  - **Build / Rebuild** (`POST /api/v1/images/{id}/build`) queues through the single-worker FIFO worker. Duplicate Build is disabled while `building` or `build_queued`; a ready Git image with `update_available` shows **Update available** and offers **Rebuild**.
+  - **Logs** (opens slide-over log viewer streaming/fetching `build_log`; build logs are polled while `building || build_queued`)
   - **Edit** (`PATCH /api/v1/images/{id}`): name, `oci_ref` / `Containerfile`, `#tags` chip input, `required_tags` toggle per tag, `priority` integer, `enabled` switch, `is_default` switch.
   - **Delete** (`DELETE /api/v1/images/{id}`, disabled on active default image unless another default is chosen).
 - **Preview Selection Drawer/Modal** (`GET /api/v1/selection/preview`):
   - Table of all discovered nodes showing: `Node` | `Node #tags` | `Current Booted Image` | `Next Reboot Image` | `Winning Score & Reason` (e.g., `Pinned`, `Score 30 (2 tags + pri 10)`, or `Fallback default`).
+  - The Next Reboot cell includes a build badge for non-ready destinations: `pending — builds on demand`, `queued`, or `building`.
   - Highlights rows where `Next Reboot Image != Current Booted Image` in amber so operators can verify impact before rebooting nodes.
 - **Add / Edit Image Modal**:
   - Toggle source mode: **OCI Registry Reference** (`oci_ref`) vs **Containerfile** (inline editor / path).
@@ -195,7 +197,7 @@ Build status badges (Image Management):
 
 - **Inspector Controls**:
   - **Hostname Edit** → `PATCH /api/v1/nodes/{id}`
-  - **Pin Image Dropdown** (`Auto (Tag Scoring)` or any `ready` image) → `PATCH /api/v1/nodes/{id}`
+  - **Pin Image Dropdown** (`Auto (Tag Scoring)` or any enabled `ready`, `pending`, or `building` image) → `PATCH /api/v1/nodes/{id}`. Unbuilt entries are labeled `not built — builds on demand` or `building…`; pinning a pending image shows `Pinned to <name> — on-demand build queued`.
   - **Disable / Enable PXE Boot** (`status: disabled` exits iPXE to local disk) → `PATCH /api/v1/nodes/{id}`
   - **Manual Tags Editor**: Auto tags shown as read-only chips; manual tags can be added/removed (`PATCH /api/v1/nodes/{id}`).
   - **Out-of-Band / BMC Editor**: `BMC IP`, `BMC Username`, and a write-only `BMC Password` input. Saving patches the node; a configured password is represented only by `has_bmc_password: true`, with an explicit **Clear** action to send `bmc_password: ""`. Omitting a new password preserves the stored secret.
@@ -253,7 +255,7 @@ Build status badges (Image Management):
 
 **Layout**: create form on top, cluster card grid, and an expandable detail panel for the selected cluster. Operator guide: [KUBERNETES.md](./KUBERNETES.md).
 
-- **① Create cluster**: name input + image picker (ready & enabled images; the `#k8s` recipe is the cluster image) → `POST /api/v1/clusters`. The join token is generated server-side — the UI only ever shows its 4-char prefix (D3).
+- **① Create cluster**: name input + image picker (enabled `ready`, `pending`, and `building` images; the `#k8s` recipe is the cluster image) → `POST /api/v1/clusters`. Pending entries are labeled as building on demand and building entries as `building…`; selecting one triggers demand through the shared FIFO queue. The join token is generated server-side — the UI only ever shows its 4-char prefix (D3).
 - **Cluster cards**: name, computed status badge (D6 — `provisioning` amber / `forming` blue pulsing / `ready` green, §3-style tokens; the server computes, the UI only renders), node count, CP online indicator, workers-ready count, kubeconfig ✓ flag, and a compact **GPU badge** (`N × GPU` or `GPU ops on`) once any operator reports capacity or is enabled (Slice B). Click to open/close the detail panel.
 - **② Detail — status cards**: Status, Control-plane (online / not online yet), Workers joined (`ready / expected`), Join token prefix (copyable).
 - **② Detail — hardware-detection banner (Slice B, D4)**: when `#nvidia` / `#amd`-tagged members exist while the matching operator is disabled, a non-intrusive cyan banner offers a one-click **Enable**.

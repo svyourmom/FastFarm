@@ -54,7 +54,9 @@ function ConnectRepoModal({ open, onClose, onDone }: { open: boolean; onClose: (
       >
         <h2 className="text-base font-semibold text-slate-100">Connect Git Repository</h2>
         <p className="mt-1 text-xs text-slate-500">
-          FastFarm polls the repo and imports image definitions (YAML/Containerfile manifests).
+          FastFarm polls the repo and registers image recipes as pending without building every
+          example. Pin or select an image to build it on demand; ready images rebuild only when you
+          click <strong>Build / Rebuild</strong>.
         </p>
         <div className="mt-4 flex flex-col gap-3">
           <div>
@@ -157,7 +159,7 @@ export function GitReposSection() {
           <p className="p-2 text-xs text-slate-500">
             No repositories connected yet — each repo can carry one or more{' '}
             <code className="rounded bg-slate-800 px-1 py-0.5 font-mono text-[10px] text-slate-300">{'<dir>/image.yaml'}</code>{' '}
-            manifests at any depth describing the images to import.
+            manifests at any depth. Sync registers their recipes as pending; it does not build every example automatically.
           </p>
         ) : (
           <ul className="flex flex-col gap-2">

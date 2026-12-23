@@ -492,6 +492,7 @@ const seedImages: ImageDTO[] = [
     arch: 'x86_64',
     source: 'git',
     git_commit: 'a1b2c3d9e8f706152433445566778899aabbccdd',
+    built_commit: 'a1b2c3d9e8f706152433445566778899aabbccdd',
     oci_ref: 'ghcr.io/fastfarm/gpu-ubuntu24:24.04-cuda12',
     build_status: 'ready',
     tags: [
@@ -530,6 +531,8 @@ const seedImages: ImageDTO[] = [
     arch: 'x86_64',
     source: 'git',
     git_commit: 'f3c9a1e2b47d58061c2e9a4d8b0f6e3c7a5d1b90',
+    built_commit: '1234abcd5678ef90123456789abcdef0123456789',
+    update_available: true,
     oci_ref: 'ghcr.io/fastfarm/k8s-nvidia:ubuntu24.04-550-open',
     build_status: 'ready',
     tags: [
@@ -581,6 +584,7 @@ const seedImages: ImageDTO[] = [
     source: 'ui',
     oci_ref: 'quay.io/rockylinux/rockylinux:9',
     build_status: 'pending',
+    build_queued: true,
     tags: [
       { tag: '#rocky', required: false },
       { tag: '#x86_64', required: false },
@@ -909,6 +913,15 @@ const previewTemplates: Record<string, PreviewTemplate> = {
     reason: 'No eligible image',
     changed: false,
   },
+  'node-08': {
+    node_tags: ['#x86_64', '#k8s'],
+    current_image: 'default',
+    next_image: 'rocky9-min',
+    next_image_id: 'img-rocky9-min',
+    score: 15,
+    reason: 'Score 15 (1 tag + pri 5)',
+    changed: true,
+  },
 };
 
 // ---------------------------------------------------------------------------
@@ -1144,7 +1157,88 @@ function refreshCluster(c: ClusterDTO) {
   else c.status = 'forming';
 }
 
+const runningBuilds = new Set<string>();
+const queuedBuilds = state.images.filter((img) => img.build_queued).map((img) => img.id);
+
+/** Apply the same computed update flag as the server's ImageDTO mapper. */
+function imageResponse(img: ImageDTO): ImageDTO {
+  const result = clone(img);
+  result.update_available =
+    result.source === 'git' &&
+    result.build_status === 'ready' &&
+    !!result.git_commit &&
+    !!result.built_commit &&
+    result.git_commit !== result.built_commit
+      ? true
+      : undefined;
+  return result;
+}
+
+/** Start the oldest waiting mock build after the active build completes. */
+function startNextQueuedBuild() {
+  if (state.images.some((i) => i.build_status === 'building') || runningBuilds.size > 0) return;
+  let next: ImageDTO | undefined;
+  while (queuedBuilds.length > 0 && !next) {
+    const id = queuedBuilds.shift()!;
+    const candidate = state.images.find((img) => img.id === id);
+    if (candidate?.build_queued) next = candidate;
+  }
+  if (!next) return;
+  next.build_queued = undefined;
+  next.build_status = 'building';
+  next.updated_at = nowISO();
+  seedBuildLogs.set(next.id, '');
+  pendingEvents.push(
+    mkEvent({ type: 'build', time: nowISO(), image: next.name, message: `Build started: ${next.name}` }),
+  );
+  scheduleBuild(next);
+}
+
+/** The seeded building row has no timer until the first queued interaction. */
+function scheduleActiveBuild() {
+  const active = state.images.find((i) => i.build_status === 'building' && !runningBuilds.has(i.id));
+  if (active) scheduleBuild(active);
+}
+
+function queueWaitingBuild(img: ImageDTO) {
+  if (!img.build_queued) queuedBuilds.push(img.id);
+  img.build_queued = true;
+  img.updated_at = nowISO();
+}
+
+/** Simulate the same single-worker FIFO transitions as builder.Queue. */
+function ensureOnDemandBuild(img: ImageDTO, reason: string) {
+  if (img.build_status !== 'pending' || img.source === 'builtin' || img.build_queued) return;
+  scheduleActiveBuild();
+  const busy = state.images.some((i) => i.build_status === 'building') || runningBuilds.size > 0;
+  if (busy) {
+    queueWaitingBuild(img);
+    pendingEvents.push(
+      mkEvent({
+        type: 'build',
+        time: nowISO(),
+        image: img.name,
+        message: `On-demand build queued for ${img.name} (${reason})`,
+      }),
+    );
+    return;
+  }
+  img.build_status = 'building';
+  img.updated_at = nowISO();
+  pendingEvents.push(
+    mkEvent({
+      type: 'build',
+      time: nowISO(),
+      image: img.name,
+      message: `On-demand build started for ${img.name} (${reason})`,
+    }),
+  );
+  scheduleBuild(img);
+}
+
 function scheduleBuild(img: ImageDTO) {
+  if (runningBuilds.has(img.id)) return;
+  runningBuilds.add(img.id);
   const lines = [
     `[builder] queueing build ${img.name} (source=${img.source})`,
     `[builder] fetching definition (${img.oci_ref ?? img.containerfile_path ?? 'inline'})`,
@@ -1156,27 +1250,34 @@ function scheduleBuild(img: ImageDTO) {
     `[builder] build complete: ${img.name} ready`,
   ];
   let step = 0;
-  const seedLog = seedBuildLogs.get(img.id) ?? '';
   const timer = setInterval(() => {
     if (!state.images.includes(img)) {
       clearInterval(timer);
+      runningBuilds.delete(img.id);
+      startNextQueuedBuild();
       return;
     }
     if (step < lines.length) {
       const line = lines[step++];
-      seedBuildLogs.set(img.id, `${seedLog}${seedLog ? '\n' : ''}${line}`);
+      const existingLog = seedBuildLogs.get(img.id) ?? '';
+      seedBuildLogs.set(img.id, `${existingLog}${existingLog ? '\n' : ''}${line}`);
       pendingEvents.push(
         mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Image ${img.name}: ${line.replace('[builder] ', '').replace('[buildah] ', '')}` }),
       );
     }
     if (step >= lines.length) {
       clearInterval(timer);
+      runningBuilds.delete(img.id);
       img.build_status = 'ready';
+      img.build_queued = undefined;
+      if (img.git_commit) img.built_commit = img.git_commit;
+      img.update_available = undefined;
       img.updated_at = nowISO();
       seedBuildLogs.set(img.id, `${seedBuildLogs.get(img.id) ?? ''}\n[builder] atomic swap → /data/images/${img.id}/`);
       pendingEvents.push(
         mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Build complete: ${img.name} is ready` }),
       );
+      startNextQueuedBuild();
     }
   }, 1600);
 }
@@ -1312,6 +1413,10 @@ export const mockApi = {
         n.has_bmc_password = true;
       }
     }
+    if (n.pinned_image_id) {
+      const pinned = state.images.find((i) => i.id === n.pinned_image_id);
+      if (pinned) ensureOnDemandBuild(pinned, `node pin ${n.mac}`);
+    }
     n.last_seen_at = nowISO();
     return clone(n);
   },
@@ -1363,7 +1468,7 @@ export const mockApi = {
   // --- Images -------------------------------------------------------------
   async listImages(): Promise<{ images: ImageDTO[] }> {
     await delay();
-    return clone({ images: state.images });
+    return { images: state.images.map(imageResponse) };
   },
 
   async createImage(req: CreateImageRequest): Promise<ImageDTO> {
@@ -1433,14 +1538,28 @@ export const mockApi = {
     await delay();
     const img = findImageOrThrow(id);
     if (img.source === 'builtin') throw new Error('built-in images ship prebuilt and cannot be rebuilt');
+    if (img.build_status === 'building' || img.build_queued) {
+      throw new Error(`build for ${img.name} is already active or queued`);
+    }
+    scheduleActiveBuild();
+    const busy = state.images.some((i) => i.build_status === 'building') || runningBuilds.size > 0;
+    if (busy) {
+      // A waiting rebuild must not discard the currently working artifacts.
+      queueWaitingBuild(img);
+      pendingEvents.push(
+        mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Build queued for ${img.name}` }),
+      );
+      return imageResponse(img);
+    }
     img.build_status = 'building';
+    img.build_queued = undefined;
     img.updated_at = nowISO();
     seedBuildLogs.set(img.id, '');
     pendingEvents.push(
       mkEvent({ type: 'build', time: nowISO(), image: img.name, message: `Build triggered for ${img.name}` }),
     );
     scheduleBuild(img);
-    return clone(img);
+    return imageResponse(img);
   },
 
   async imageLogs(id: string): Promise<ImageLogsDTO> {
@@ -1459,19 +1578,27 @@ export const mockApi = {
     await delay();
     const rows: PreviewRowDTO[] = [];
     for (const n of state.nodes) {
-      const t = previewTemplates[n.id];
-      if (!t) continue;
+      const template = previewTemplates[n.id];
+      const pinned = n.pinned_image_id ? state.images.find((i) => i.id === n.pinned_image_id) : undefined;
+      const fallbackImage = state.images.find((i) => i.is_default && i.arch === n.arch) ?? state.images.find((i) => i.is_default);
+      const nextImage = template
+        ? state.images.find((i) => i.id === template.next_image_id)
+        : pinned ?? fallbackImage;
+      const nextImageName = template ? template.next_image : pinned?.name ?? fallbackImage?.name;
+      const currentImage = template ? template.current_image : n.last_booted_image_name;
       rows.push({
         node_id: n.id,
         mac: n.mac,
         hostname: n.hostname,
-        node_tags: clone(t.node_tags),
-        current_image: t.current_image,
-        next_image: t.next_image,
-        next_image_id: t.next_image_id,
-        score: t.score,
-        reason: t.reason,
-        changed: t.changed,
+        node_tags: clone(template?.node_tags ?? n.tags),
+        current_image: currentImage,
+        next_image: nextImageName,
+        next_image_id: template ? template.next_image_id : nextImage?.id,
+        score: template?.score ?? 0,
+        reason: template?.reason ?? (pinned ? 'Pinned' : 'Fallback default'),
+        changed: template?.changed ?? currentImage !== nextImageName,
+        next_image_status: nextImage?.build_status,
+        next_image_queued: nextImage?.build_queued || undefined,
       });
     }
     return clone({ generated_at: nowISO(), rows });
@@ -1513,7 +1640,11 @@ export const mockApi = {
       r.last_error = undefined;
     }
     pendingEvents.push(
-      mkEvent({ type: 'build', time: nowISO(), message: `Git sync complete — ${state.repos.length} repos checked` }),
+      mkEvent({
+        type: 'build',
+        time: nowISO(),
+        message: `Git sync complete — ${state.repos.length} repos checked; recipes registered for on-demand builds`,
+      }),
     );
     return clone({ repos: state.repos });
   },
@@ -1546,6 +1677,7 @@ export const mockApi = {
       created_at: nowISO(),
     };
     state.clusters.push(c);
+    ensureOnDemandBuild(img, `cluster ${c.name}`);
     return clone(c);
   },
 
@@ -1564,6 +1696,7 @@ export const mockApi = {
       const img = findImageOrThrow(patch.image_id);
       c.image_id = img.id;
       c.image_name = img.name;
+      ensureOnDemandBuild(img, `cluster ${c.name}`);
     }
     if (patch.rotate_token) c.token_prefix = Math.random().toString(36).slice(2, 6);
     refreshCluster(c);
@@ -1632,6 +1765,8 @@ export const mockApi = {
       node.pinned_image_id = c.image_id;
       node.pinned_image_name = c.image_name;
     }
+    const assignedImage = state.images.find((i) => i.id === node.pinned_image_id);
+    if (assignedImage) ensureOnDemandBuild(assignedImage, `cluster ${c.name} member ${node.mac}`);
     refreshCluster(c);
     return { mac: node.mac, role: req.role, node: clone(node), clock_warning: clockWarningFor(node) };
   },

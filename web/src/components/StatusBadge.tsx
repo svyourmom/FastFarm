@@ -55,7 +55,7 @@ export function NodeStatusBadge({ status }: { status: NodeStatus }) {
   );
 }
 
-export function BuildStatusBadge({ status }: { status: BuildStatus }) {
+export function BuildStatusBadge({ status, label }: { status: BuildStatus; label?: string }) {
   const color = BUILD_COLORS[status];
   return (
     <span
@@ -71,7 +71,22 @@ export function BuildStatusBadge({ status }: { status: BuildStatus }) {
       ) : (
         <Dot color={color} />
       )}
-      {status}
+      {label ?? status}
+    </span>
+  );
+}
+
+/** Queued is an in-memory FIFO state, not a fifth persisted build status. */
+export function BuildQueuedBadge() {
+  const color = '#D97706'; // amber-600
+  return (
+    <span
+      className={shell}
+      style={{ color, borderColor: `${color}55`, backgroundColor: `${color}1a` }}
+      title="Waiting behind the active build in the single-worker FIFO queue"
+    >
+      <Dot color={color} />
+      queued
     </span>
   );
 }

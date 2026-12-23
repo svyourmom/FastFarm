@@ -139,7 +139,7 @@ FastFarm automatically prepares a lightweight default Linux netboot image — **
 ### Web UI & Git-Backed Management
 Image management and tag-based selection are user-managed from the **Web UI**, with **Git repository sync** so custom image definitions and tags can live as version-controlled code:
 - **Web UI**: Create/edit/delete images, paste or point to OCI references / `Containerfile`s, manage `#tags` and `required_tags`, adjust `priority` weights, toggle `enabled`/`is_default`, pin specific nodes, monitor build logs, trigger Git syncs, and preview live tag-match scoring against all discovered nodes before rebooting anything.
-- **Git-Backed Definitions**: Users connect one or more Git repositories (polling or webhook sync). Each image lives in a directory containing a declarative `image.yaml` alongside an optional `Containerfile` (or an external `oci_ref` in `image.yaml`). Git-synced images appear in the Web UI with their commit SHA and build status, while still allowing UI-managed local images and node pins.
+- **Git-Backed Definitions**: Users connect one or more Git repositories (polling or webhook sync). Each image lives in a directory containing a declarative `image.yaml` alongside an optional `Containerfile` (or an external `oci_ref` in `image.yaml`). Sync clones/fetches and registers recipes as `pending` without eagerly building every example. Git-synced images appear in the Web UI with their commit SHA and build status, while still allowing UI-managed local images and node pins. A newer commit does not rebuild an already-ready image; the operator explicitly clicks **Build / Rebuild**.
 
 Example Git repository layout:
 ```text
@@ -168,7 +168,7 @@ kernel_args: "console=ttyS0 quiet"
 ```
 
 ### OCI-to-SquashFS Build Pipeline (MVP)
-For every custom image (defined via Web UI or Git, conforming to [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)):
+Manual builds and demand-driven builds for pinned nodes, clusters, check-ins, and PXE requests share one strictly single-worker FIFO queue (`concurrency = 1`). Git sync only registers recipes lazily; it never eagerly builds them or rebuilds an existing ready image. A busy request is marked `build_queued` while waiting, and an idle manual request is claimed synchronously. For every custom image (defined via Web UI or Git, conforming to [CUSTOM_IMAGES.md](./CUSTOM_IMAGES.md)):
 1. **Acquire Rootfs**:
    - If `oci_ref` is specified → pull the OCI image layers for the target `arch` via `skopeo` (with `--dest-decompress` so gzip and zstd layers both unpack cleanly).
    - If `Containerfile` is specified → build locally via `buildah` (`--isolation=chroot --network=host --platform linux/<arch>`). Inline UI Containerfiles are staged outside `/data/images/<id>/` (under `/data/sources/<id>/Containerfile`) so atomic artifact swaps never overwrite them.
@@ -202,10 +202,12 @@ FastFarm maps raw hardware attributes into normalized lowercase `#tags` stored o
 When `/boot/{mac}.ipxe` is requested for a registered node:
 1. **State Override**:
    - If `status == disabled` → exit iPXE (`#!ipxe\nexit`) to fall through to local disk.
-2. **Manual Pin**:
-   - If `pinned_image_id` is set and `build_status == ready` → serve that image directly.
+2. **Desired Image & Manual Pin**:
+   - Select the desired enabled image by architecture, required tags, manual pin, and scoring across `pending`, `building`, and `ready` states. An enabled pending pin is selectable and triggers an on-demand build; a building pin is awaited.
+   - A ready desired image serves its existing artifacts directly. A pending desired image is queued and a building desired image is awaited; iPXE serves a build-wait script that retries the same boot URL every **30 seconds**.
+   - Failed or foreign-architecture-unbuildable desired images fall back to ready images rather than retrying forever. Ready Git images with upstream changes continue serving their current artifacts until an explicit rebuild.
 3. **Tag Scoring**:
-   - Filter images where `enabled == 1`, `build_status == ready`, `arch` matches, and all `required_tags` are present on the node.
+   - For the ready fallback, filter images where `enabled == 1`, `build_status == ready`, `arch` matches, and all `required_tags` are present on the node. Desired pending/building images are handled by the demand/wait rules above.
    - Compute score for each candidate image:
      $$\text{score} = (\text{matched\_tags} \times 10) + \text{priority}$$
    - Exclude images with `matched_tags == 0` unless the image is marked `is_default`.
@@ -222,7 +224,7 @@ FastFarm ships an embedded, single-page Web UI served directly on `FF_HTTP_PORT`
 - **System Health & Preflight Bar**: Always-visible top strip summarizing TFTP/HTTP readiness, detected interface/IP, Discovery OS & Default Image status, and optional one-paste default SSH public key (linking into the **PXE Management** page for full details).
 - **Core Views**:
   1. **Node Status Dashboard**: Live overview of all cluster nodes showing hostname/MAC, explicit lifecycle badge (`Discovering` / `Booting` / `Online` / `Offline` / `Disabled`), live IP address with copyable `ssh root@<ip>` command, derived `#tags`, active image, and a **Live PXE Activity Feed** streaming boot transitions in real time.
-  2. **Image Management**: Create, edit, enable/disable, and delete custom images; configure OCI refs or Git repositories (`image.yaml` + `Containerfile`); edit `#tags`, `required_tags`, priority, and default image; trigger builds and view build logs; run the live tag-selection preview against discovered nodes.
+  2. **Image Management**: Create, edit, enable/disable, and delete custom images; configure OCI refs or lazily synced Git repositories (`image.yaml` + `Containerfile`); edit `#tags`, `required_tags`, priority, and default image; trigger queued builds and view build logs; see `queued` and `update available` states; run the live tag-selection preview against discovered nodes.
   3. **Node Inventory**: Inspect full hardware reports per node (CPU, RAM, PCI/GPU devices, NICs, block devices), edit manual tags or pin an image, and **Delete Node** to clear its record and force a fresh Discovery OS auto-re-explore on next boot.
   4. **PXE Management**: Detailed PXE service health panel showing TFTP (`UDP/69`) and HTTP (`TCP/8080`) listener status, detected interface/IP, staged bootloaders (`undionly.kpxe`, `ipxe-x86_64.efi`, `ipxe-arm64.efi`), Discovery OS & Default Image readiness, live TFTP/iPXE request counters & recent errors, a copy-ready **Router DHCP Settings** card (Options `66`, `67`, `93`), and the optional **Head-Node Mode** gateway panel when `FF_DHCP_ENABLED=true`. *(v2 Roadmap: interactive router DHCP/PXE setup guides and vendor API integrations.)*
   5. **Clustering**: Dedicated top-level page for **Kubernetes (k3s) cluster bootstrapping** (Slices A + B): create clusters, assign nodes to `control-plane`/`worker` roles (bulk `#k8s` add), enable NVIDIA CUDA / AMD ROCm GPU Operator add-ons, watch server-computed formation status, download the CP-uploaded kubeconfig, and rotate join tokens — see [KUBERNETES.md](./KUBERNETES.md) and [UI_LAYOUT.md §4.5](./UI_LAYOUT.md).
@@ -340,7 +342,7 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 - `DELETE /api/v1/nodes/{id}` — Delete node record to force Discovery OS auto-re-explore on next boot.
 - `GET /api/v1/images` / `POST /api/v1/images` — List or create custom OCI images with tags and priority.
 - `PATCH /api/v1/images/{id}` / `DELETE /api/v1/images/{id}` — Update tags/priority/default flag or remove image.
-- `POST /api/v1/images/{id}/build` — Trigger an OCI pull/build and `squashfs` repack; stream/fetch build logs.
+- `POST /api/v1/images/{id}/build` — Enqueue an OCI pull/build and `squashfs` repack through the single-worker FIFO queue; stream/fetch build logs. Duplicate active/queued and built-in manual builds return `409`.
 - `GET /api/v1/images/{id}/logs` — Returns build status + log output (live lines also arrive as `build` events on the SSE stream).
 - `GET /api/v1/git/repos` / `POST /api/v1/git/repos` / `DELETE /api/v1/git/repos/{id}` / `POST /api/v1/git/sync` — Configure Git repositories (list, connect, disconnect) and trigger sync of `image.yaml` + `Containerfile` definitions.
 - `GET /api/v1/selection/preview` — Simulate tag-based image selection across all discovered nodes for the Web UI.

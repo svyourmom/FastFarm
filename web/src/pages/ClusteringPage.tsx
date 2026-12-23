@@ -44,6 +44,7 @@ import type {
   ClusterNodeDTO,
   ClusterRole,
   ClusterStatus,
+  ImageDTO,
   UpdateClusterAddonRequest,
 } from '../api/types';
 import { CopyButton } from '../components/CopyButton';
@@ -297,20 +298,33 @@ function AddonCard({
 // ① Create cluster
 // ---------------------------------------------------------------------------
 
+function imageBuildSuffix(image: ImageDTO): string {
+  if (image.build_status === 'pending') return ' (not built — builds on demand)';
+  if (image.build_status === 'building') return ' (building…)';
+  if (image.build_queued && image.build_status === 'ready') return ' (rebuild queued)';
+  return '';
+}
+
 function CreateClusterForm({ onCreated }: { onCreated: (id: string) => void }) {
   const [name, setName] = useState('');
   const [imageId, setImageId] = useState('');
   const [busy, setBusy] = useState(false);
   const images = useQuery(() => listImages(), []);
 
-  // The cluster image: ready + enabled. Sort #k8s-tagged images first so
-  // operators see k3s recipes before generic OS images.
+  // The cluster image may still be building. Sort #k8s-tagged images first,
+  // then ready recipes, so existing ready choices keep their prior precedence.
   const candidates = (images.data?.images ?? [])
-    .filter((i) => i.build_status === 'ready' && i.enabled)
+    .filter(
+      (i) =>
+        i.enabled &&
+        (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building'),
+    )
     .sort((a, b) => {
       const ak = a.tags.some((t) => t.tag === '#k8s') ? 0 : 1;
       const bk = b.tags.some((t) => t.tag === '#k8s') ? 0 : 1;
-      return ak - bk || a.name.localeCompare(b.name);
+      const ar = a.build_status === 'ready' ? 0 : 1;
+      const br = b.build_status === 'ready' ? 0 : 1;
+      return ak - bk || ar - br || a.name.localeCompare(b.name);
     });
   const selectedImage = candidates.find((i) => i.id === imageId);
   const selectedMissingK8s =
@@ -360,6 +374,7 @@ function CreateClusterForm({ onCreated }: { onCreated: (id: string) => void }) {
             {candidates.map((i) => (
               <option key={i.id} value={i.id}>
                 {i.name} ({i.arch}){i.tags.some((t) => t.tag === '#k8s') ? ' · k8s' : ''}
+                {imageBuildSuffix(i)}
               </option>
             ))}
           </select>
@@ -427,10 +442,20 @@ function ClusterDetail({
     ? memberList.filter((m) => m.role === 'worker').length
     : Math.max(cluster.node_count - (cluster.cp_online ? 1 : 0), 0);
 
-  // Ready + enabled #k8s images for the per-node override dropdown.
+  // Enabled #k8s images for the per-node override. Pending/building recipes
+  // build on demand; ready recipes retain precedence for GPU auto-highlight.
   const k8sImages = (images.data?.images ?? [])
-    .filter((i) => i.build_status === 'ready' && i.enabled && i.tags.some((t) => t.tag === '#k8s'))
-    .sort((a, b) => a.name.localeCompare(b.name));
+    .filter(
+      (i) =>
+        i.enabled &&
+        (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building') &&
+        i.tags.some((t) => t.tag === '#k8s'),
+    )
+    .sort((a, b) => {
+      const ar = a.build_status === 'ready' ? 0 : 1;
+      const br = b.build_status === 'ready' ? 0 : 1;
+      return ar - br || a.name.localeCompare(b.name);
+    });
 
   // The discovered node behind the typed MAC, when known — drives the
   // GPU-image auto-highlight (D5) below.
@@ -737,6 +762,7 @@ function ClusterDetail({
                 {i.name}
                 {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
                 {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
+                {imageBuildSuffix(i)}
               </option>
             ))}
           </select>

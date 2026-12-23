@@ -45,7 +45,7 @@
 <ul>
   <li><strong>Built-in defaults</strong> — <code>default-x86_64</code> and <code>default-arm64</code> are prepared automatically on first launch. Protected from deletion; a good fallback and a working baseline.</li>
   <li><strong>The web UI</strong> — create an image inline with a <strong>Containerfile</strong> (built inside FastFarm) or point at an existing <strong>OCI container image</strong> in a registry (<code>oci_ref</code>).</li>
-  <li><strong>Git repositories</strong> — keep image definitions as code: a repo of <code>image.yaml</code> + <code>Containerfile</code> directories that FastFarm syncs (by polling or webhook) and builds automatically.</li>
+  <li><strong>Git repositories</strong> — keep image definitions as code: a repo of <code>image.yaml</code> + <code>Containerfile</code> directories that FastFarm syncs (by polling or webhook). Sync registers recipes as <em>pending</em>; builds start only when an image is needed or you click <strong>Build</strong>.</li>
 </ul>
 
 <h2>How the build works</h2>
@@ -56,6 +56,7 @@
   <li><strong>Pack the rootfs.</strong> The rest becomes <code>rootfs.squashfs</code> (zstd compression), excluding <code>/boot</code>, <code>/tmp</code>, and package caches.</li>
   <li><strong>Validate and swap.</strong> All three artifacts must exist and be non-empty; the result is swapped into place atomically so booting nodes never see a partial build.</li>
 </ol>
+<p>All manual and on-demand builds share one <strong>single-worker FIFO queue</strong>. Connecting a large Git repository only registers its recipes as pending; selecting or pinning an image starts its build when its turn arrives. Existing ready images keep serving their current artifacts until you explicitly rebuild them. If a node needs an image that is still pending or building, iPXE displays a build-wait screen and retries every <strong>30 seconds</strong>.</p>
 <div class="warn">
 <p><strong>Important:</strong> the kernel and ramdisk are taken <strong>verbatim</strong>. FastFarm does <em>not</em> rewrite your image or inject its own boot logic into it. Your image must therefore follow the boot contracts below — this is the single biggest source of custom-image mistakes.</p>
 </div>
@@ -81,7 +82,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
   <li><code>source</code>: exactly one of <code>containerfile</code> (path relative to the <code>image.yaml</code>) or <code>oci_ref</code> (bare refs default to <code>docker://</code>). Neither or both fails sync validation.</li>
   <li>Tags are trimmed, lowercased, auto-prefixed with <code>#</code> (<code>NVIDIA</code> → <span class="tag">#nvidia</span>), and deduplicated. Anything listed in <code>required_tags</code> is treated as required even if not repeated in <code>tags</code>.</li>
   <li>Unknown YAML keys are ignored (forward compatibility).</li>
-  <li>When a synced repo gets a new commit that changes an image, FastFarm updates the record and queues a rebuild automatically.</li>
+  <li>Syncing registers or updates recipes without starting builds. A newer commit does not rebuild an existing ready image; click <strong>Build / Rebuild</strong> when you want to publish it. The <strong>Update available</strong> chip appears when the upstream and built commit SHAs differ.</li>
 </ul>
 
 <h2>What your image must do (the four contracts)</h2>
@@ -164,7 +165,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 <ol>
   <li>Create a Git repo with one or more <code>&lt;dir&gt;/image.yaml</code> (+ <code>Containerfile</code> for local builds) following the schema above.</li>
   <li>On the <strong>Images</strong> page, under <strong>Connected Git Repositories</strong>, click <strong>+ Connect Git Repo</strong>, enter URL, branch, and poll interval, then <strong>Sync All</strong>.</li>
-  <li>FastFarm imports each manifest and builds automatically; later commits trigger rebuilds.</li>
+  <li>FastFarm registers each manifest as <strong>pending</strong> without building every recipe up front. Pin or select an image to build it on demand; builds run one at a time in FIFO order. Later commits do not rebuild ready images automatically—click <strong>Build / Rebuild</strong> explicitly.</li>
 </ol>
 
 <h2>Preview and verify</h2>
@@ -177,8 +178,8 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 <h2>How selection works (recap)</h2>
 <ol>
   <li><strong>Disabled nodes</strong> exit network boot to their local disk.</li>
-  <li><strong>Manual pins</strong> always win (if the pinned image is ready).</li>
-  <li><strong>Eligibility:</strong> image must be enabled, built (ready), same architecture as the node, and carry every <code>required_tag</code> the node has.</li>
+  <li><strong>Manual pins</strong> select enabled pending, building, or ready images. Pinning a pending image queues its on-demand build; building images are awaited.</li>
+  <li><strong>Eligibility:</strong> the desired image must be enabled, match the node architecture, and carry every <code>required_tag</code> the node has. Ready artifacts boot immediately; while an image is pending or building, iPXE retries every 30 seconds. Failed or unbuildable desired images fall back to a ready image.</li>
   <li><strong>Scoring:</strong> <code>score = (matched_tags × 10) + priority</code>. Non-default images with zero matched tags are excluded.</li>
   <li><strong>Tie-breakers:</strong> highest score → most matched tags → highest priority → most recently updated → the default image.</li>
 </ol>

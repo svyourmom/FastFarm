@@ -248,6 +248,9 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 - Decouples target node architecture from the FastFarm host architecture via CI-prebuilt dual-arch Discovery OS & `default` bundles (hash-cached layers), arch-aware `autoexec.ipxe` (`?arch=${arch}` with 64-bit Legacy BIOS `cpuid` detection), two standard per-arch built-in rows (`default-x86_64` + `default-arm64`), and Option 66/67/93/175 per-arch DHCP guidance.
 - **Verified in Heavy CI**: `x86_64-uefi`, `x86_64-bios`, and `arm64-uefi` all boot end-to-end through Discovery → `default-<arch>` → **Online** → `ssh uname -m` in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml). Physical bare-metal `arm64` & Legacy BIOS checks remain optional hardware confirmation.
 
+### On-Demand Image Builds & Serialized Build Queue (PR 1 of 2)
+- Execution plan: [docs/PLANS/on-demand-builds.md](./PLANS/on-demand-builds.md) — lazy Git recipe registration, a strictly single-worker FIFO build queue, demand-driven builds for pins/clusters/check-ins, manual-only rebuilds for upstream commits, and 30-second iPXE wait/retry behavior. Implemented on `e2e/on-demand-builds`; inventory YAML export/import remains separate PR 2.
+
 ### Small v1.0 Remaining Checks & QoL
 - ✅ Done: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** automated QEMU boot gates verified green in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml).
 - ✅ Done: `discovery/init` now polls `POST /api/v1/checkin` with a capped backoff (`FF_NO_IMAGE_WAIT`, default 300 s) when the checkin succeeds but no image is assigned yet, avoiding tight bootloops while `default` builds on first launch.
