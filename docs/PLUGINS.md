@@ -37,6 +37,8 @@ To keep plugins completely stateless, FastFarm stores optional out-of-band manag
 | `bmc_user` | `string` | Node Inventory UI / `PATCH /api/v1/nodes/{id}` | BMC username for Redfish/IPMI actions. |
 | `bmc_password` | `string` | Write-only via UI / `PATCH /api/v1/nodes/{id}` | Stored in SQLite; omitted from `GET /api/v1/nodes*` responses. |
 
+Node Inventory shows the BMC editor when a registered plugin has `needs_bmc_creds: true` **or** the node already has `bmc_ip`, `bmc_user`, or `has_bmc_password` data. A non-BMC plugin alone does not show it; after plugin removal, existing BMC data keeps the editor visible for review or clearing.
+
 **Write-only hygiene in management APIs:**
 - `GET /api/v1/nodes` and `GET /api/v1/nodes/{id}` return `bmc_ip`, `bmc_user`, and a boolean **`has_bmc_password`**—never the raw password string.
 - In `PATCH /api/v1/nodes/{id}`, omitting `bmc_password` leaves the stored password unchanged; sending `""` clears it.

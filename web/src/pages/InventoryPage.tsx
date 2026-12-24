@@ -76,6 +76,12 @@ function NodeDrawer({
   const [bmcConfigured, setBmcConfigured] = useState(false);
   const [bmcSaving, setBmcSaving] = useState(false);
 
+  const hasBmcPlugin = plugins.some((p) => p.needs_bmc_creds);
+  const hasExistingBmcData = Boolean(
+    node && (node.bmc_ip || node.bmc_user || node.has_bmc_password),
+  );
+  const showBmcSection = hasBmcPlugin || hasExistingBmcData;
+
   const selectableImages = (imgData?.images ?? []).filter(
     (i) => i.enabled && (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building'),
   );
@@ -106,6 +112,7 @@ function NodeDrawer({
       setBmcPassword('');
       toast('BMC settings saved', 'success');
       refresh();
+      onNodeChanged();
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Failed to save BMC settings', 'error');
     } finally {
@@ -122,6 +129,7 @@ function NodeDrawer({
       setBmcConfigured(false);
       toast('BMC password cleared', 'success');
       refresh();
+      onNodeChanged();
     } catch (e) {
       toast(e instanceof Error ? e.message : 'Failed to clear BMC password', 'error');
     } finally {
@@ -337,76 +345,83 @@ function NodeDrawer({
               </div>
 
               {/* Out-of-band management */}
-              <section className={section} aria-label="Out-of-Band / BMC">
-                <h3 className={sectionTitle}>Out-of-Band / BMC</h3>
-                <form
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    void saveBmc();
-                  }}
-                >
-                  <div className="grid grid-cols-[90px_minmax(0,1fr)] items-center gap-2">
-                    <label htmlFor="bmc-ip" className="text-xs text-slate-500">BMC IP</label>
-                    <input
-                      id="bmc-ip"
-                      className={`${input} min-w-0`}
-                      value={bmcIp}
-                      onChange={(event) => setBmcIp(event.target.value)}
-                      placeholder="192.168.1.50"
-                      autoComplete="off"
-                    />
-                    <label htmlFor="bmc-user" className="text-xs text-slate-500">BMC Username</label>
-                    <input
-                      id="bmc-user"
-                      className={`${input} min-w-0`}
-                      value={bmcUser}
-                      onChange={(event) => setBmcUser(event.target.value)}
-                      placeholder="root"
-                      autoComplete="off"
-                    />
-                    <label htmlFor="bmc-password" className="text-xs text-slate-500">BMC Password</label>
-                    <div className="flex min-w-0 items-center gap-2">
+              {showBmcSection && (
+                <section className={section} aria-label="Out-of-Band / BMC">
+                  <h3 className={sectionTitle}>Out-of-Band / BMC</h3>
+                  {!hasBmcPlugin && hasExistingBmcData && (
+                    <p className="mb-2 text-[11px] text-slate-500">
+                      No BMC plugin is currently registered; existing BMC settings remain editable so you can review or clear them.
+                    </p>
+                  )}
+                  <form
+                    onSubmit={(event) => {
+                      event.preventDefault();
+                      void saveBmc();
+                    }}
+                  >
+                    <div className="grid grid-cols-[90px_minmax(0,1fr)] items-center gap-2">
+                      <label htmlFor="bmc-ip" className="text-xs text-slate-500">BMC IP</label>
                       <input
-                        id="bmc-password"
-                        type="password"
-                        className={`${input} min-w-0 flex-1`}
-                        value={bmcPassword}
-                        onChange={(event) => setBmcPassword(event.target.value)}
-                        placeholder={bmcConfigured ? 'Enter a new password' : 'BMC password'}
-                        autoComplete="new-password"
+                        id="bmc-ip"
+                        className={`${input} min-w-0`}
+                        value={bmcIp}
+                        onChange={(event) => setBmcIp(event.target.value)}
+                        placeholder="192.168.1.50"
+                        autoComplete="off"
                       />
-                      {bmcConfigured && (
-                        <>
-                          <span className="shrink-0 rounded-full bg-green-500/10 px-2 py-0.5 text-[10px] font-medium text-green-400">
-                            Password configured
-                          </span>
-                          <button
-                            type="button"
-                            title="Clear stored BMC password"
-                            disabled={bmcSaving}
-                            onClick={() => void clearBmcPassword()}
-                            className="shrink-0 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
-                          >
-                            Clear
-                          </button>
-                        </>
-                      )}
+                      <label htmlFor="bmc-user" className="text-xs text-slate-500">BMC Username</label>
+                      <input
+                        id="bmc-user"
+                        className={`${input} min-w-0`}
+                        value={bmcUser}
+                        onChange={(event) => setBmcUser(event.target.value)}
+                        placeholder="root"
+                        autoComplete="off"
+                      />
+                      <label htmlFor="bmc-password" className="text-xs text-slate-500">BMC Password</label>
+                      <div className="flex min-w-0 items-center gap-2">
+                        <input
+                          id="bmc-password"
+                          type="password"
+                          className={`${input} min-w-0 flex-1`}
+                          value={bmcPassword}
+                          onChange={(event) => setBmcPassword(event.target.value)}
+                          placeholder={bmcConfigured ? 'Enter a new password' : 'BMC password'}
+                          autoComplete="new-password"
+                        />
+                        {bmcConfigured && (
+                          <>
+                            <span className="shrink-0 rounded-full bg-green-500/10 px-2 py-0.5 text-[10px] font-medium text-green-400">
+                              Password configured
+                            </span>
+                            <button
+                              type="button"
+                              title="Clear stored BMC password"
+                              disabled={bmcSaving}
+                              onClick={() => void clearBmcPassword()}
+                              className="shrink-0 rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              Clear
+                            </button>
+                          </>
+                        )}
+                      </div>
                     </div>
-                  </div>
-                  <p className="mt-2 text-[11px] text-slate-600">
-                    The password is write-only. Saving without a new password keeps the configured secret.
-                  </p>
-                  <div className="mt-3 flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={bmcSaving}
-                      className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
-                    >
-                      {bmcSaving ? 'Saving…' : 'Save'}
-                    </button>
-                  </div>
-                </form>
-              </section>
+                    <p className="mt-2 text-[11px] text-slate-600">
+                      The password is write-only. Saving without a new password keeps the configured secret.
+                    </p>
+                    <div className="mt-3 flex justify-end">
+                      <button
+                        type="submit"
+                        disabled={bmcSaving}
+                        className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:opacity-50"
+                      >
+                        {bmcSaving ? 'Saving…' : 'Save'}
+                      </button>
+                    </div>
+                  </form>
+                </section>
+              )}
 
               <NodePluginActions node={node} plugins={plugins} onCompleted={onPluginsChanged} />
 
@@ -572,9 +587,6 @@ function NodeDrawer({
                 >
                   <IconTrash className="!size-3.5" /> Delete Node (Re-discover)
                 </button>
-                <p className="mt-2 text-[11px] text-slate-600">
-                  v2: Diagnostics Boot Flag (warning-mode image) — planned, not in MVP.
-                </p>
               </div>
             </>
           )}

@@ -386,6 +386,7 @@ nodes:
     const mac = '52:54:00:aa:bb:42';
     const password = 'smoke-bmc-secret-do-not-return';
     const pluginName = 'smoke-farmhand';
+    const temporaryPluginName = 'smoke-notify';
     const checkin = await request.post('/api/v1/checkin', {
       data: {
         mac,
@@ -417,31 +418,45 @@ nodes:
       await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
       await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
       await expect(page.getByText('Plugin Actions', { exact: true })).toHaveCount(0);
+      await expect(page.locator('section[aria-label="Out-of-Band / BMC"]')).toHaveCount(0);
 
       await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
       const inspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
       await expect(inspector).toBeVisible();
       const bmc = inspector.locator('section[aria-label="Out-of-Band / BMC"]');
-      await bmc.getByLabel('BMC IP', { exact: true }).fill('192.0.2.42');
-      await bmc.getByLabel('BMC Username', { exact: true }).fill('smoke-admin');
-      await bmc.getByLabel('BMC Password', { exact: true }).fill(password);
-      await bmc.getByRole('button', { name: 'Save', exact: true }).click();
-      await expect(bmc.getByText('Password configured', { exact: true })).toBeVisible();
-      await expect(bmc.getByLabel('BMC Password', { exact: true })).toHaveValue('');
+      await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
+      await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
+      await expect(inspector.getByText('Plugin Actions', { exact: true })).toHaveCount(0);
+      await expect(bmc).toHaveCount(0);
 
-      const nodesResponse = await request.get('/api/v1/nodes');
-      expect(nodesResponse.ok()).toBeTruthy();
-      const nodesPayload = (await nodesResponse.json()) as {
-        nodes: Array<Record<string, unknown>>;
+      // A non-BMC plugin must not expose the BMC form on a fresh node.
+      const temporaryManifest = {
+        name: temporaryPluginName,
+        version: '1.0.0',
+        callback_url: companion.url,
+        needs_bmc_creds: false,
+        capabilities: [],
+        hooks: [],
       };
-      const savedNode = nodesPayload.nodes.find((node) => node.id === nodeID);
-      expect(savedNode).toBeDefined();
-      expect(savedNode?.bmc_ip).toBe('192.0.2.42');
-      expect(savedNode?.bmc_user).toBe('smoke-admin');
-      expect(savedNode?.has_bmc_password).toBe(true);
-      expect(JSON.stringify(nodesPayload)).not.toContain(password);
-      expect(JSON.stringify(nodesPayload)).not.toContain('"bmc_password"');
+      const temporaryRegistered = await request.post('/api/v1/plugins/register', {
+        data: temporaryManifest,
+      });
+      expect(temporaryRegistered.ok()).toBeTruthy();
+      const temporaryPlugins = page.waitForResponse(async (response) => {
+        if (!response.url().endsWith('/api/v1/plugins') || response.request().method() !== 'GET') return false;
+        const payload = (await response.json()) as { plugins?: Array<{ name: string }> };
+        return payload.plugins?.some((plugin) => plugin.name === temporaryPluginName) ?? false;
+      });
+      await page.reload();
+      await temporaryPlugins;
+      await expect(page.locator('section[aria-label="Plugins"]')).toBeVisible();
+      await expect(page.locator(`[data-plugin-name="${temporaryPluginName}"]`).first()).toBeVisible();
+      await expect(bmc).toHaveCount(0);
+      const temporaryDeleted = await request.delete(`/api/v1/plugins/${temporaryPluginName}`);
+      expect(temporaryDeleted.ok()).toBeTruthy();
 
+      // Registering a BMC-capable plugin exposes the editor even before any
+      // BMC data has been stored on the node.
       const manifest = {
         name: pluginName,
         version: '1.0.0',
@@ -474,7 +489,6 @@ nodes:
       };
       const registered = await request.post('/api/v1/plugins/register', { data: manifest });
       expect(registered.ok()).toBeTruthy();
-
       const registeredPlugins = page.waitForResponse(async (response) => {
         if (!response.url().endsWith('/api/v1/plugins') || response.request().method() !== 'GET') return false;
         const payload = (await response.json()) as { plugins?: Array<{ name: string }> };
@@ -485,8 +499,31 @@ nodes:
 
       const card = page.locator('section[aria-label="Plugins"]');
       await expect(card).toBeVisible();
-      await expect(card.locator('[data-plugin-name="smoke-farmhand"]').first()).toBeVisible();
+      await expect(card.locator(`[data-plugin-name="${pluginName}"]`).first()).toBeVisible();
       const currentInspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
+      await expect(currentInspector).toBeVisible();
+      await expect(bmc).toBeVisible();
+
+      await bmc.getByLabel('BMC IP', { exact: true }).fill('192.0.2.42');
+      await bmc.getByLabel('BMC Username', { exact: true }).fill('smoke-admin');
+      await bmc.getByLabel('BMC Password', { exact: true }).fill(password);
+      await bmc.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(bmc.getByText('Password configured', { exact: true })).toBeVisible();
+      await expect(bmc.getByLabel('BMC Password', { exact: true })).toHaveValue('');
+
+      const nodesResponse = await request.get('/api/v1/nodes');
+      expect(nodesResponse.ok()).toBeTruthy();
+      const nodesPayload = (await nodesResponse.json()) as {
+        nodes: Array<Record<string, unknown>>;
+      };
+      const savedNode = nodesPayload.nodes.find((node) => node.id === nodeID);
+      expect(savedNode).toBeDefined();
+      expect(savedNode?.bmc_ip).toBe('192.0.2.42');
+      expect(savedNode?.bmc_user).toBe('smoke-admin');
+      expect(savedNode?.has_bmc_password).toBe(true);
+      expect(JSON.stringify(nodesPayload)).not.toContain(password);
+      expect(JSON.stringify(nodesPayload)).not.toContain('"bmc_password"');
+
       const ping = currentInspector.getByRole('button', { name: 'Ping Node', exact: true });
       const configure = currentInspector.getByRole('button', { name: 'Configure Node', exact: true });
       await expect(ping).toBeVisible();
@@ -543,18 +580,33 @@ nodes:
       expect(globalRequest?.body).toMatchObject({ extra: {} });
       expect(globalRequest?.body).not.toHaveProperty('node_id');
 
-      // Removal restores the strict zero-plugin UI and registry state.
+      // Removing the plugin restores zero plugin UI while stored BMC data
+      // keeps the BMC editor available for review and cleanup.
       await card.getByRole('button', { name: 'Remove', exact: true }).click();
       const removeDialog = page.getByRole('dialog', { name: `Remove plugin ${pluginName}?`, exact: true });
       await removeDialog.getByRole('button', { name: 'Remove', exact: true }).click();
       await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
       await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
 
-      // Reopen the inspector to verify that its node actions disappeared too.
       await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
       const finalInspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
       await expect(finalInspector).toBeVisible();
+      await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
+      await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
       await expect(finalInspector.getByText('Plugin Actions', { exact: true })).toHaveCount(0);
+      const retainedBmc = finalInspector.locator('section[aria-label="Out-of-Band / BMC"]');
+      await expect(retainedBmc).toBeVisible();
+      await expect(retainedBmc).toContainText(
+        'No BMC plugin is currently registered; existing BMC settings remain editable so you can review or clear them.',
+      );
+
+      await retainedBmc.getByRole('button', { name: 'Clear', exact: true }).click();
+      await expect(retainedBmc.getByText('Password configured', { exact: true })).toHaveCount(0);
+      await retainedBmc.getByLabel('BMC IP', { exact: true }).fill('');
+      await retainedBmc.getByLabel('BMC Username', { exact: true }).fill('');
+      await retainedBmc.getByRole('button', { name: 'Save', exact: true }).click();
+      await expect(retainedBmc).toHaveCount(0);
+
       const remaining = await request.get('/api/v1/plugins');
       expect(await remaining.json()).toEqual({ plugins: [] });
 
@@ -562,6 +614,7 @@ nodes:
     } finally {
       await companion.close();
       await request.delete(`/api/v1/plugins/${pluginName}`).catch(() => undefined);
+      await request.delete(`/api/v1/plugins/${temporaryPluginName}`).catch(() => undefined);
       await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
     }
   });

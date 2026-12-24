@@ -52,7 +52,7 @@
 
 <h2>Using a plugin</h2>
 <ol>
-  <li><strong>Add BMC details in Node Inventory</strong> (for plugins that use out-of-band credentials): open a node's drawer on the <strong>Inventory</strong> page and fill in <strong>BMC IP</strong> (IPv4, IPv6, or hostname), <strong>BMC Username</strong>, and <strong>BMC Password</strong> (write-only). You can also bulk-load BMC fields via <strong>Import YAML</strong>.</li>
+  <li><strong>Add BMC details in Node Inventory</strong> (for plugins that use out-of-band credentials): open a node's drawer on the <strong>Inventory</strong> page and fill in <strong>BMC IP</strong> (IPv4, IPv6, or hostname), <strong>BMC Username</strong>, and <strong>BMC Password</strong> (write-only). The editor appears once a BMC-capable plugin registers or if BMC fields were pre-seeded via <strong>Import YAML</strong>; otherwise it stays hidden in standalone deployments.</li>
   <li><strong>Launch the companion container</strong> pointing <code>FASTFARM_URL</code> at your FastFarm server and <code>PLUGIN_CALLBACK_URL</code> at an address FastFarm can reach.</li>
   <li><strong>Trigger actions in the Web UI:</strong> once the plugin registers, a <strong>Plugins</strong> status card appears on the <strong>Inventory</strong> page showing online/offline state and any global actions. Node-scoped actions appear inside each matching node's inspector drawer — if a capability declares <code>params</code>, clicking it opens a form modal and forwards the inputs to the plugin.</li>
 </ol>
