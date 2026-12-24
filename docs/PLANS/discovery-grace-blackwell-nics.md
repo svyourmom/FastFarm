@@ -1,6 +1,6 @@
 # Plan: Discovery OS & Default Image NIC Expansion (Alpine 3.23 / Linux 6.18 LTS + Grace Blackwell & Datacenter NICs)
 
-> **Status**: 📋 **Proposed** — feasibility verified directly against Alpine 3.23 `aports` (`linux-lts` `6.18.71`, `lts.aarch64.config`, `lts.x86_64.config`, `busyboxconfig`, and `aarch64/APKINDEX`). Not yet implemented.
+> **Status**: ✅ **Merged on `main`** (`2bd3e72`) — Alpine 3.23 (`linux-lts` `6.18.71`), Grace Blackwell & datacenter NIC modules (`mlx5_core`, `r8169`, `i40e`, `ice`, `bnxt_en`, `bnx2x`, `tg3`, plus `x86_64` `igc`/`atlantic`), early-boot `/lib/firmware` staging, and boot-MAC / carrier-first multi-NIC DHCP prioritization complete. Verified across all 7 Heavy E2E CI jobs (`bundles` × 2, `qemu-pxe` × 3, `dhcp-netns`, `ui-playwright`). Live physical DGX Spark / Grace Blackwell hardware smoke gate (§5.3) remains open.
 > **Scope**: `discovery/Dockerfile.discovery`, `discovery/init`, `Dockerfile` (Stage 3 only), `packaging/check-discovery-drift.sh`, `packaging/default-image/Containerfile`, `docs/CUSTOM_IMAGES.md`, `docs/website/custom-images.html`, `docs/MIXED_ARCH_PXE.md`.
 
 ---
