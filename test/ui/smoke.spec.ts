@@ -420,9 +420,14 @@ nodes:
       await expect(page.getByText('Plugin Actions', { exact: true })).toHaveCount(0);
       await expect(page.locator('section[aria-label="Out-of-Band / BMC"]')).toHaveCount(0);
 
+      const inspectorPlugins = page.waitForResponse(
+        (response) => response.url().endsWith('/api/v1/plugins') && response.request().method() === 'GET',
+      );
       await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
+      await inspectorPlugins;
       const inspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
       await expect(inspector).toBeVisible();
+      await expect(inspector.getByText('Standard PC (Q35)')).toBeVisible();
       const bmc = inspector.locator('section[aria-label="Out-of-Band / BMC"]');
       await expect(page.locator('section[aria-label="Plugins"]')).toHaveCount(0);
       await expect(page.locator('[data-plugin-name]')).toHaveCount(0);
@@ -451,6 +456,7 @@ nodes:
       await temporaryPlugins;
       await expect(page.locator('section[aria-label="Plugins"]')).toBeVisible();
       await expect(page.locator(`[data-plugin-name="${temporaryPluginName}"]`).first()).toBeVisible();
+      await expect(inspector.getByText('Standard PC (Q35)')).toBeVisible();
       await expect(bmc).toHaveCount(0);
       const temporaryDeleted = await request.delete(`/api/v1/plugins/${temporaryPluginName}`);
       expect(temporaryDeleted.ok()).toBeTruthy();

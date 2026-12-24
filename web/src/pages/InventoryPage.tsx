@@ -86,15 +86,30 @@ function NodeDrawer({
     (i) => i.enabled && (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building'),
   );
 
-  // Keep the write-only password out of the form whenever the server record
-  // changes. IP/user edits remain local while the 15-second node poll runs.
+  // Keep local BMC IP/user synced when switching nodes or when those fields
+  // change on the server, without letting a password-only update (e.g. Clear)
+  // clobber in-progress IP/user edits.
   useEffect(() => {
-    if (!node) return;
+    if (!node) {
+      setBmcIp('');
+      setBmcUser('');
+      return;
+    }
     setBmcIp(node.bmc_ip ?? '');
     setBmcUser(node.bmc_user ?? '');
+  }, [node?.id, node?.bmc_ip, node?.bmc_user]);
+
+  // Keep the write-only password out of the form whenever the node or stored
+  // password status changes.
+  useEffect(() => {
+    if (!node) {
+      setBmcPassword('');
+      setBmcConfigured(false);
+      return;
+    }
     setBmcPassword('');
     setBmcConfigured(node.has_bmc_password);
-  }, [nodeId, node?.bmc_ip, node?.bmc_user, node?.has_bmc_password]);
+  }, [node?.id, node?.has_bmc_password]);
 
   const saveBmc = async () => {
     if (!node || bmcSaving) return;
