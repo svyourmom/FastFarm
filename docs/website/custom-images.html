@@ -118,6 +118,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 <ol start="4">
   <li>Repeats the POST every <strong>30 seconds</strong>. FastFarm marks the node <strong>Offline</strong> if no heartbeat arrives for over <strong>90 seconds</strong>.</li>
 </ol>
+<p>Optionally, inspect the <code>/ready</code> response for <code>"reboot_requested": true</code> and perform a soft in-band OS reboot after <code>sync</code>. FastFarm atomically consumes the flag, so it is delivered at most once and later heartbeats omit it; the node must not reboot-loop. This uses no SSH, IPMI, or BMC action and PXE-boots into the selected image. Older agents may ignore the response body without failing, and FastFarm still clears the flag on delivery.</p>
 <div class="warn">
 <p><strong>systemd gotcha:</strong> systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments. On systemd distros (e.g. Ubuntu 24.04), your ready-agent must read <code>FF_SERVER</code>, <code>FF_MAC</code>, and <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly.</p>
 </div>

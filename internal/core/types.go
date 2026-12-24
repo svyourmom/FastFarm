@@ -436,13 +436,14 @@ func HostArch() string {
 
 // Node is a managed bare-metal node (nodes table).
 type Node struct {
-	ID         string     `json:"id"`
-	MAC        string     `json:"mac"` // normalized lowercase, colon-separated
-	SystemUUID string     `json:"system_uuid,omitempty"`
-	Hostname   string     `json:"hostname,omitempty"`
-	Arch       string     `json:"arch"` // e.g. x86_64, arm64
-	Status     NodeStatus `json:"status"`
-	IPAddress  string     `json:"ip_address,omitempty"`
+	ID              string     `json:"id"`
+	MAC             string     `json:"mac"` // normalized lowercase, colon-separated
+	SystemUUID      string     `json:"system_uuid,omitempty"`
+	Hostname        string     `json:"hostname,omitempty"`
+	Arch            string     `json:"arch"` // e.g. x86_64, arm64
+	Status          NodeStatus `json:"status"`
+	RebootRequested bool       `json:"reboot_requested,omitempty"`
+	IPAddress       string     `json:"ip_address,omitempty"`
 
 	// Out-of-band management fields (migration 005, docs/PLUGINS.md). The
 	// password is write-only everywhere outside the plugin context: it must

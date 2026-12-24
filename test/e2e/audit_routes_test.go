@@ -35,16 +35,16 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-23 (inventory YAML Track B/C): server
-	// 48 → 50 for export/import; client 34 → 36 when the YAML methods are wired.
-	if len(clientRoutes) != 36 {
-		t.Fatalf("parsed %d client request() routes, want 36 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2026-12-24 (in-band reboot Track D): server
+	// 50 → 52 and client 36 → 38 for POST/DELETE /nodes/{id}/reboot.
+	if len(clientRoutes) != 38 {
+		t.Fatalf("parsed %d client request() routes, want 38 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 50 {
-		t.Fatalf("parsed %d server routes, want 50 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 52 {
+		t.Fatalf("parsed %d server routes, want 52 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {

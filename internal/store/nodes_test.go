@@ -360,6 +360,52 @@ func TestUpdateNodeNotFound(t *testing.T) {
 	}
 }
 
+func TestUpdateNodeRebootRequested(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	n := mustUpsert(t, s, "aa:bb:cc:dd:ee:26")
+	mustSetStatus(t, s, n.ID, core.StatusOnline)
+
+	requested := true
+	updated, err := s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &requested})
+	if err != nil {
+		t.Fatalf("UpdateNode(set reboot request): %v", err)
+	}
+	if !updated.RebootRequested {
+		t.Error("UpdateNode did not set reboot_requested")
+	}
+
+	cleared := false
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &cleared})
+	if err != nil {
+		t.Fatalf("UpdateNode(clear reboot request): %v", err)
+	}
+	if updated.RebootRequested {
+		t.Error("UpdateNode did not clear reboot_requested")
+	}
+
+	if _, err := s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &requested}); err != nil {
+		t.Fatalf("UpdateNode(set reboot request again): %v", err)
+	}
+	offline := core.StatusOffline
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{Status: &offline})
+	if err != nil {
+		t.Fatalf("UpdateNode(offline): %v", err)
+	}
+	if updated.RebootRequested {
+		t.Error("non-online status transition did not clear stale reboot request")
+	}
+
+	// An explicit flag patch takes precedence over the implicit status clear.
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{Status: &offline, RebootRequested: &requested})
+	if err != nil {
+		t.Fatalf("UpdateNode(explicit reboot request with offline status): %v", err)
+	}
+	if !updated.RebootRequested {
+		t.Error("explicit RebootRequested patch was overridden by status clearing")
+	}
+}
+
 func TestDeleteNodeCascadesReportsAndTags(t *testing.T) {
 	s := newTestStore(t)
 	ctx := context.Background()
@@ -525,6 +571,96 @@ func TestMarkOfflineBefore(t *testing.T) {
 	}
 	if again != 0 {
 		t.Errorf("second sweep affected = %d, want 0", again)
+	}
+}
+
+func TestConsumeNodeRebootSingleDelivery(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	n := mustUpsert(t, s, "aa:bb:cc:dd:ee:37")
+	requested := true
+	if _, err := s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &requested}); err != nil {
+		t.Fatalf("UpdateNode(set reboot request): %v", err)
+	}
+
+	const workers = 8
+	type result struct {
+		consumed bool
+		err      error
+	}
+	start := make(chan struct{})
+	results := make(chan result, workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			<-start
+			consumed, err := s.ConsumeNodeReboot(ctx, n.ID)
+			results <- result{consumed: consumed, err: err}
+		}()
+	}
+	close(start)
+
+	delivered := 0
+	for i := 0; i < workers; i++ {
+		r := <-results
+		if r.err != nil {
+			t.Errorf("ConsumeNodeReboot: %v", r.err)
+		}
+		if r.consumed {
+			delivered++
+		}
+	}
+	if delivered != 1 {
+		t.Errorf("successful deliveries = %d, want exactly 1", delivered)
+	}
+	stored, err := s.GetNodeByID(ctx, n.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID: %v", err)
+	}
+	if stored.RebootRequested {
+		t.Error("reboot_requested remains set after consumption")
+	}
+	consumed, err := s.ConsumeNodeReboot(ctx, n.ID)
+	if err != nil || consumed {
+		t.Errorf("second ConsumeNodeReboot = %v, %v; want false, nil", consumed, err)
+	}
+}
+
+func TestMarkOfflineBeforeClearsRebootRequested(t *testing.T) {
+	s := newTestStore(t)
+	ctx := context.Background()
+	oldNode := mustUpsert(t, s, "aa:bb:cc:dd:ee:38")
+	freshNode := mustUpsert(t, s, "aa:bb:cc:dd:ee:39")
+	mustSetStatus(t, s, oldNode.ID, core.StatusOnline)
+	mustSetStatus(t, s, freshNode.ID, core.StatusOnline)
+	setLastSeen(t, s, oldNode.ID, time.Now().Add(-time.Hour))
+	setLastSeen(t, s, freshNode.ID, time.Now().Add(time.Hour))
+
+	requested := true
+	for _, id := range []string{oldNode.ID, freshNode.ID} {
+		if _, err := s.UpdateNode(ctx, id, core.NodePatch{RebootRequested: &requested}); err != nil {
+			t.Fatalf("UpdateNode(set reboot request for %s): %v", id, err)
+		}
+	}
+	affected, err := s.MarkOfflineBefore(ctx, time.Now())
+	if err != nil {
+		t.Fatalf("MarkOfflineBefore: %v", err)
+	}
+	if affected != 1 {
+		t.Fatalf("MarkOfflineBefore affected = %d, want 1", affected)
+	}
+	oldNode, err = s.GetNodeByID(ctx, oldNode.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(old): %v", err)
+	}
+	if oldNode.RebootRequested {
+		t.Error("offline sweep left stale reboot_requested set")
+	}
+	freshNode, err = s.GetNodeByID(ctx, freshNode.ID)
+	if err != nil {
+		t.Fatalf("GetNodeByID(fresh): %v", err)
+	}
+	if !freshNode.RebootRequested {
+		t.Error("offline sweep cleared reboot_requested on an untouched online node")
 	}
 }
 

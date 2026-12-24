@@ -134,6 +134,20 @@ export async function deleteNode(id: string): Promise<void> {
   await request<void>(`/nodes/${encodeURIComponent(id)}`, { method: 'DELETE' });
 }
 
+/** Queue a one-shot soft in-band OS reboot for an Online node. */
+export async function rebootNode(id: string): Promise<NodeDTO> {
+  return USE_MOCKS
+    ? mockApi.rebootNode(id)
+    : request<NodeDTO>(`/nodes/${encodeURIComponent(id)}/reboot`, jsonPost());
+}
+
+/** Cancel a queued in-band reboot before the next ready heartbeat consumes it. */
+export async function cancelNodeReboot(id: string): Promise<NodeDTO> {
+  return USE_MOCKS
+    ? mockApi.cancelNodeReboot(id)
+    : request<NodeDTO>(`/nodes/${encodeURIComponent(id)}/reboot`, { method: 'DELETE' });
+}
+
 // --- Portable node inventory -------------------------------------------------
 
 /** GET /api/v1/inventory/export — deterministic nodes-only YAML download. */

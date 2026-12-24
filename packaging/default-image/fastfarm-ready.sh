@@ -1,34 +1,27 @@
 #!/bin/sh
 # fastfarm-ready.sh — boot-ready callback + heartbeat agent for FastFarm
-# target OS images (the default starter image bakes this in at
-# /usr/local/bin/fastfarm-ready; custom images can copy it into their init
-# hook).
-#
-# This file is the CANONICAL source for the default-image ready agent.
-# packaging/default-image/Containerfile embeds a byte-for-byte copy of this
-# file because the runtime image stages only the Containerfile into the
-# buildah context, so a COPY of this file is not possible there. Keep the
-# two copies in sync when editing.
-#
-# The boot contract (env vars, kernel args, POST shape) is IDENTICAL to
-# discovery/fastfarm-ready.sh, which the Discovery OS runs; that file is a
-# read-only reference and must not be imported or copied from here.
-#
-# Embedding constraint: the Containerfile writes embedded scripts with
-# RUN printf lines whose arguments are single-quoted, and buildah hands the
-# RUN body to the build container shell verbatim (RUN bodies get no variable
-# expansion). Single quotes therefore protect every $ and backslash, but a
-# single quote inside the script text would terminate its argument. This
-# file is therefore written without any single quote characters.
+# target OS images (the default starter image bakes this in; custom images
+# can copy it into their init hook).
 #
 # Behaviour (docs/DESIGN_SPEC.md §3 "Boot Confirmation & Heartbeat"):
 #   1. wait for a usable IPv4 address (bounded)
 #   2. inject the operator SSH public key (kernel arg, initramfs file, or
-#      fetched from the /boot/ssh_pubkey endpoint on the server)
-#   3. POST /api/v1/nodes/{mac}/ready with {ip, image, uptime_sec} — FastFarm
-#      flips the node to `online`
+#      fetched from the FastFarm /boot/ssh_pubkey endpoint)
+#   3. POST /api/v1/nodes/{mac}/ready with {ip, image, uptime_sec,
+#      node_time_ms, clock_tz, rtc_utc} — FastFarm flips the node to
+#      `online` and records the clock telemetry (server-computed skew,
+#      docs/DESIGN_SPEC.md §9.8)
 #   4. repeat the same POST every 30 s as a heartbeat (missed > 90 s ⇒ the
 #      server-side sweeper marks the node `offline`)
+#   5. honor a one-shot reboot_requested response by rebooting the OS
+#
+# Time management (docs/DESIGN_SPEC.md §9.8): once per boot the agent fetches
+# the node-facing time config (GET /api/v1/nodes/{mac}/time-config) and
+# applies it ephemerally in RAM — upstream NTP sources step the clock once
+# (best effort), the default timezone goes into TZ, and the hardware RTC is
+# written back ONLY when the opt-in switch (global setting or #rtc-sync tag)
+# is on. Everything degrades gracefully: an unreachable server or a pre-time-
+# management server (404) simply applies nothing.
 #
 # POSIX sh / BusyBox ash only.
 #
@@ -42,6 +35,11 @@
 #   FF_WAIT_NET_SEC    max seconds to wait for an IP (default 60)
 #   FF_HEARTBEAT_SEC   heartbeat interval (default 30)
 #   FF_RUNS            stop after N successful posts (test hook; 0 = forever)
+#   FF_NTPD_BIN        NTP client used for the one-shot step (default ntpd;
+#                      tests point it at a fake)
+#   FF_HWCLOCK_BIN     RTC writer used by the opt-in sync (default hwclock;
+#                      tests point it at a fake)
+#   FF_REBOOT_CMD      test hook command run instead of a real reboot
 
 set -u
 
@@ -109,6 +107,8 @@ heartbeat_sec="${FF_HEARTBEAT_SEC:-30}"
 case "$heartbeat_sec" in "" | *[!0-9]*) heartbeat_sec=30 ;; esac
 runs="${FF_RUNS:-0}"
 case "$runs" in "" | *[!0-9]*) runs=0 ;; esac
+ntp_bin="${FF_NTPD_BIN:-ntpd}"
+hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
 
 # ------------------------------------------------------- wait for IPv4
 
@@ -153,6 +153,116 @@ inject_ssh_key() {
 }
 inject_ssh_key
 
+# ------------------------------------------------------- time management
+
+# now_ms / detect_tz / rtc_utc_json — the same clock telemetry scan.sh
+# reports on checkin (docs/DESIGN_SPEC.md §9.8); every ready heartbeat
+# carries them so the server skew table stays fresh.
+now_ms() {
+    t=$(date +%s%3N 2>/dev/null)
+    case "$t" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+            printf "%s" "$t"
+            return
+            ;;
+    esac
+    s=$(date +%s 2>/dev/null)
+    case "$s" in
+        [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
+            printf "%s000" "$s"
+            return
+            ;;
+    esac
+    printf "0"
+}
+
+detect_tz() {
+    tz=""
+    if [ -r /etc/timezone ]; then
+        IFS= read -r tz </etc/timezone 2>/dev/null || tz=""
+    fi
+    if [ -z "$tz" ] && [ -L /etc/localtime ]; then
+        link=$(readlink /etc/localtime 2>/dev/null)
+        case "$link" in
+            */zoneinfo/*) tz=${link##*/zoneinfo/} ;;
+        esac
+    fi
+    printf "%s" "$tz"
+}
+
+rtc_utc_json() {
+    [ -r /etc/adjtime ] || {
+        printf ""
+        return
+    }
+    mode=$(tail -n 1 /etc/adjtime 2>/dev/null | tr -d " \t\r")
+    case "$mode" in
+        UTC) printf "true" ;;
+        LOCAL) printf "false" ;;
+        *) printf "" ;;
+    esac
+}
+
+# fetch_time_config — one-shot GET of the node-facing time config
+# (GET /api/v1/nodes/{mac}/time-config). Best effort: any failure (no server,
+# network, or a pre-time-management server answering 404) leaves the defaults
+# and the boot proceeds without applying anything.
+ff_ntp_servers=""
+ff_default_tz=""
+ff_rtc_sync=0
+fetch_time_config() {
+    [ -n "$base" ] || return 1
+    cfg=$(wget -q -T 5 -O - "$base/api/v1/nodes/$mac/time-config" 2>/dev/null) || return 1
+    [ -n "$cfg" ] || return 1
+    # "ntp_servers":["a","b"] → comma-separated (empty array → empty string).
+    ff_ntp_servers=$(printf "%s" "$cfg" |
+        sed -n "s/.*\"ntp_servers\":[[:space:]]*\[\([^]]*\)\].*/\1/p" |
+        tr -d "\"" | tr -d "[:space:]")
+    ff_default_tz=$(printf "%s" "$cfg" |
+        sed -n "s/.*\"default_tz\":[[:space:]]*\"\([^\"]*\)\".*/\1/p")
+    case "$cfg" in
+        *"\"rtc_sync\":true"*) ff_rtc_sync=1 ;;
+    esac
+    return 0
+}
+
+# apply_time_config — apply the fetched config ephemerally in RAM
+# (§9.8 "Non-Destructive by Default"): NTP sources step the clock once
+# (bounded, best effort — a dead server never stalls the boot flow), the
+# default timezone goes into TZ for this boot session, and the hardware RTC
+# is written back ONLY when the opt-in switch (global setting or #rtc-sync
+# tag) is on. Nothing persistent is ever touched by default.
+apply_time_config() {
+    if [ -n "$ff_ntp_servers" ] && command -v "$ntp_bin" >/dev/null 2>&1; then
+        old_ifs=$IFS
+        IFS=,
+        for srv in $ff_ntp_servers; do
+            [ -n "$srv" ] || continue
+            if command -v timeout >/dev/null 2>&1; then
+                timeout 10 "$ntp_bin" -n -q "$srv" 2>/dev/null || true
+            else
+                "$ntp_bin" -n -q "$srv" 2>/dev/null || true
+            fi
+        done
+        IFS=$old_ifs
+    fi
+    if [ -n "$ff_default_tz" ]; then
+        export TZ="$ff_default_tz"
+    fi
+    if [ "$ff_rtc_sync" = "1" ]; then
+        echo "fastfarm-ready: WARNING — hardware RTC sync enabled (global setting or #rtc-sync tag): writing system time to the BIOS/UEFI RTC" >&2
+        if command -v "$hwclock_bin" >/dev/null 2>&1; then
+            "$hwclock_bin" --systohc --utc 2>/dev/null ||
+                echo "fastfarm-ready: hwclock --systohc --utc failed — continuing" >&2
+        else
+            echo "fastfarm-ready: hwclock not available — skipping RTC sync" >&2
+        fi
+    fi
+}
+
+fetch_time_config
+apply_time_config
+
 # ------------------------------------------------------------ ready loop
 
 uptime_sec() {
@@ -161,13 +271,38 @@ uptime_sec() {
     printf "%s" "$up"
 }
 
+trigger_reboot() {
+    echo "fastfarm-ready: reboot requested by FastFarm — rebooting" >&2
+    sync 2>/dev/null || true
+    if [ -n "${FF_REBOOT_CMD:-}" ]; then
+        sh -c "$FF_REBOOT_CMD"
+        exit 0
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl reboot 2>/dev/null || reboot -f 2>/dev/null || echo b >/proc/sysrq-trigger 2>/dev/null || true
+    else
+        # The default image uses a shell script as PID 1, so plain reboot can
+        # silently do nothing there. Use the direct forced reboot syscall.
+        reboot -f 2>/dev/null || echo b >/proc/sysrq-trigger 2>/dev/null || true
+    fi
+}
+
 post_ready() {
     [ -n "$base" ] || return 1
-    body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec)}"
-    wget -q -T 10 -O /dev/null \
+    body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec),\"node_time_ms\":$(now_ms)"
+    tz=$(json_escape "$(detect_tz)")
+    [ -n "$tz" ] && body="$body,\"clock_tz\":\"$tz\""
+    rtc=$(rtc_utc_json)
+    [ -n "$rtc" ] && body="$body,\"rtc_utc\":$rtc"
+    body="$body}"
+    resp=$(wget -q -T 10 -O - \
         --header "Content-Type: application/json" \
         --post-data "$body" \
-        "$base/api/v1/nodes/$mac/ready" 2>/dev/null
+        "$base/api/v1/nodes/$mac/ready" 2>/dev/null) || return 1
+    if printf "%s" "$resp" | grep -Eq "\"reboot_requested\"[[:space:]]*:[[:space:]]*true"; then
+        trigger_reboot
+    fi
+    return 0
 }
 
 if [ -z "$base" ] || [ -z "$mac" ]; then

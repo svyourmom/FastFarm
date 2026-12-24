@@ -353,7 +353,7 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 - `GET /boot/{mac}.ipxe` — Returns dynamic iPXE boot script based on node state and image selection (transitions unknown node to `discovering`, known node to `booting`). A disabled node exits to local disk; a pre-seeded non-disabled node (`arch = ""`) enters Discovery OS before image selection. The optional `?arch=<arch>` query (sent by `autoexec.ipxe`) selects the Discovery bundle for the client's architecture; an unsupported or unstaged arch receives the `arch_missing` diagnostic script and publishes `EventError`.
 - `GET /boot/ssh_pubkey` — Returns the operator SSH public key as plain text for boot-time injection (`fastfarm-ready.sh`); 404 when no key is configured.
 - `POST /api/v1/checkin` — Accepts hardware JSON from Discovery OS, updates node/tags, returns selected image info.
-- `POST /api/v1/nodes/{mac}/ready` — Called on boot completion and as a 30s heartbeat by the booted OS with its live IP and booted image name; transitions node to `online`.
+- `POST /api/v1/nodes/{mac}/ready` — Called on boot completion and as a 30s heartbeat by the booted OS with its live IP and booted image name; transitions node to `online`. When it consumes a queued in-band reboot, the raw node response contains `reboot_requested: true`; the flag is atomically cleared and omitted on subsequent heartbeats (`omitempty`).
 - `GET /assets/{image_id}/{file}` — Streams kernel, initrd, and `rootfs.squashfs` over HTTP. Built-in Discovery OS artifacts are served per architecture: `/assets/discovery-x86_64/*` and `/assets/discovery-arm64/*` (`/assets/discovery/*` remains as the host-arch alias).
 
 ### Management API (Web UI / CLI-Facing)
@@ -362,6 +362,8 @@ The authoritative, runnable DDL (with indexes and `IF NOT EXISTS`) lives in
 - `GET /api/v1/logs` — Returns recent server log lines from the bounded in-memory log ring (backing the **Logs** view).
 - `GET /api/v1/nodes` / `GET /api/v1/nodes/{id}` — List nodes, status, live IP, derived tags, latest hardware report, selected image, and any `pending_pinned_image` name.
 - `PATCH /api/v1/nodes/{id}` — Update `hostname`, `status`, `pinned_image_id`, `pending_pinned_image`, BMC fields, or manual `tags`. Setting a concrete pin also clears a stale pending pin unless explicitly supplied otherwise.
+- `POST /api/v1/nodes/{id}/reboot` — Queue a one-shot soft in-band OS reboot for an `online` node; other statuses return `409 Conflict`. The next `/ready` heartbeat atomically consumes and returns the request. This is separate from BMC/IPMI plugin power actions.
+- `DELETE /api/v1/nodes/{id}/reboot` — Idempotently cancel a queued in-band reboot before the next heartbeat and return the updated `NodeDTO`.
 - `GET /api/v1/inventory/export` — Download deterministic, MAC-sorted nodes-only YAML; `?include_bmc_passwords=true` is the sole password opt-in.
 - `POST /api/v1/inventory/import?dry_run=true|false` — Strict YAML preview/atomic upsert-by-MAC with validation issues, warnings, per-node actions, and pending-build preview. Request bodies are capped at 4 MiB.
 - `DELETE /api/v1/nodes/{id}` — Delete node record to force Discovery OS auto-re-explore on next boot.

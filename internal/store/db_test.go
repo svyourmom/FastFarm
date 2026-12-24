@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,13 +134,13 @@ func TestMigrationsIdempotentAcrossSequentialOpens(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if n := queryInt(t, s2, `SELECT COUNT(*) FROM schema_migrations`); n != 7 {
-		t.Errorf("schema_migrations rows = %d, want 7", n)
+	if n := queryInt(t, s2, `SELECT COUNT(*) FROM schema_migrations`); n != 8 {
+		t.Errorf("schema_migrations rows = %d, want 8", n)
 	}
 	for _, want := range []struct {
 		version  int
 		filename string
-	}{{1, "001_init.sql"}, {2, "002_clusters.sql"}, {3, "003_time.sql"}, {4, "004_cluster_addons.sql"}, {5, "005_plugins.sql"}, {6, "006_on_demand_builds.sql"}, {7, "007_inventory_yaml.sql"}} {
+	}{{1, "001_init.sql"}, {2, "002_clusters.sql"}, {3, "003_time.sql"}, {4, "004_cluster_addons.sql"}, {5, "005_plugins.sql"}, {6, "006_on_demand_builds.sql"}, {7, "007_inventory_yaml.sql"}, {8, "008_reboot_requested.sql"}} {
 		var filename string
 		if err := s2.db.QueryRow(`SELECT filename FROM schema_migrations WHERE version = ?`, want.version).Scan(&filename); err != nil {
 			t.Fatalf("read schema_migrations version %d: %v", want.version, err)
@@ -155,6 +156,74 @@ func TestMigrationsIdempotentAcrossSequentialOpens(t *testing.T) {
 	}
 	if v != "first-open" {
 		t.Errorf("marker = %q, want first-open", v)
+	}
+}
+
+func TestMigration008RebootRequestedFromV7(t *testing.T) {
+	ctx := context.Background()
+	dbFile := filepath.Join(t.TempDir(), "fastfarm.db")
+
+	// Build a real v7 database using only migrations 001 through 007, including
+	// an existing node row. Opening it with the current embedded migrations must
+	// add reboot_requested without disturbing that row.
+	func() {
+		raw, err := sql.Open("sqlite", dsnFor(dbFile))
+		if err != nil {
+			t.Fatalf("sql.Open(v7): %v", err)
+		}
+		defer func() {
+			if err := raw.Close(); err != nil {
+				t.Errorf("close v7 database: %v", err)
+			}
+		}()
+		if _, err := raw.ExecContext(ctx, `CREATE TABLE schema_migrations (
+			version INTEGER PRIMARY KEY,
+			filename TEXT NOT NULL UNIQUE,
+			applied_at TEXT NOT NULL
+		)`); err != nil {
+			t.Fatalf("create v7 schema_migrations: %v", err)
+		}
+		names := []string{
+			"001_init.sql", "002_clusters.sql", "003_time.sql", "004_cluster_addons.sql",
+			"005_plugins.sql", "006_on_demand_builds.sql", "007_inventory_yaml.sql",
+		}
+		for i, name := range names {
+			body, err := migrationsFS.ReadFile("migrations/" + name)
+			if err != nil {
+				t.Fatalf("read %s: %v", name, err)
+			}
+			if _, err := raw.ExecContext(ctx, string(body)); err != nil {
+				t.Fatalf("apply %s: %v", name, err)
+			}
+			if _, err := raw.ExecContext(ctx,
+				`INSERT INTO schema_migrations (version, filename, applied_at) VALUES (?, ?, ?)`,
+				i+1, name, nowString()); err != nil {
+				t.Fatalf("record %s: %v", name, err)
+			}
+		}
+		if _, err := raw.ExecContext(ctx, `
+			INSERT INTO nodes (id, mac, arch, status, created_at)
+			VALUES (?, ?, ?, ?, ?)`,
+			"node-v7", "aa:bb:cc:dd:ee:70", "x86_64", "online",
+			"2026-01-01T00:00:00.000000000Z"); err != nil {
+			t.Fatalf("insert v7 node: %v", err)
+		}
+	}()
+
+	s, err := Open(dbFile)
+	if err != nil {
+		t.Fatalf("Open(v7 database): %v", err)
+	}
+	defer s.Close()
+	n, err := s.GetNodeByID(ctx, "node-v7")
+	if err != nil {
+		t.Fatalf("GetNodeByID after migration 008: %v", err)
+	}
+	if n.RebootRequested {
+		t.Error("existing v7 node reboot_requested = true, want default false")
+	}
+	if got := queryInt(t, s, `SELECT COUNT(*) FROM schema_migrations`); got != 8 {
+		t.Errorf("schema_migrations rows = %d, want 8", got)
 	}
 }
 
@@ -194,8 +263,8 @@ func TestConcurrentOpensOnFreshDatabase(t *testing.T) {
 		}
 	}()
 
-	if n := queryInt(t, stores[0], `SELECT COUNT(*) FROM schema_migrations`); n != 7 {
-		t.Errorf("schema_migrations rows = %d, want 7", n)
+	if n := queryInt(t, stores[0], `SELECT COUNT(*) FROM schema_migrations`); n != 8 {
+		t.Errorf("schema_migrations rows = %d, want 8", n)
 	}
 }
 

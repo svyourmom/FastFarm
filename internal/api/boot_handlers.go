@@ -63,6 +63,9 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	// A manual reboot into Discovery has already made any queued in-band request
+	// stale. Clear it before the rest of the check-in flow changes status.
+	s.clearStaleRebootRequest(ctx, node)
 	if node.Status == core.StatusDisabled {
 		writeError(w, http.StatusConflict, "node %s is disabled", node.MAC)
 		return
@@ -184,6 +187,22 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// clearStaleRebootRequest clears a request that was not delivered by the ready
+// heartbeat, for example because the node manually rebooted into Discovery or
+// PXE. Failures are logged without preventing the boot flow from continuing.
+func (s *Server) clearStaleRebootRequest(ctx context.Context, node *core.Node) {
+	if node == nil || !node.RebootRequested {
+		return
+	}
+	requested := false
+	updated, err := s.st.UpdateNode(ctx, node.ID, core.NodePatch{RebootRequested: &requested})
+	if err != nil {
+		log.Printf("boot: clear stale reboot request for %s: %v", node.MAC, err)
+		return
+	}
+	*node = *updated
+}
+
 // handleReady answers POST /api/v1/nodes/{mac}/ready (boot-completion
 // callback + 30s heartbeat): records the live IP, flips the node online when
 // the lifecycle allows it, records the booted image, and publishes an online
@@ -250,6 +269,26 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	// pre-time-management behavior. Best effort, same posture as the k8s
 	// state above.
 	s.captureClock(ctx, mac, req.NodeTimeMS, req.ClockTZ, req.RTCUtc)
+
+	// Deliver the one-shot in-band reboot request on this heartbeat. The store
+	// clears the persisted flag atomically; assigning consumed to the response
+	// also prevents a concurrent consumer from causing a duplicate delivery.
+	consumed, err := s.st.ConsumeNodeReboot(ctx, node.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	node.RebootRequested = consumed
+	if consumed {
+		log.Printf("boot: delivered in-band reboot request to %s", node.MAC)
+		s.publish(core.Event{
+			Type:    core.EventBoot,
+			Time:    s.now(),
+			NodeID:  node.ID,
+			MAC:     node.MAC,
+			Message: fmt.Sprintf("delivered reboot request to %s", node.MAC),
+		})
+	}
 
 	s.readyCallbacks.Add(1)
 	if prev.Status != core.StatusOnline || prev.IPAddress != req.IP || node.LastBootedImageID != prev.LastBootedImageID {
@@ -340,6 +379,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 			s.serveArchMissing(w, r, mac, requestedArch)
 			return
 		}
+		s.clearStaleRebootRequest(ctx, node)
 		log.Printf("boot: GET /boot/%s -> discovery (pre-seeded MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
@@ -426,6 +466,9 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 			s.serveArchMissing(w, r, mac, node.Arch)
 			return
 		}
+	}
+	if node.RebootRequested && (kind == pxe.ScriptDiscovery || kind == pxe.ScriptImage || kind == pxe.ScriptExit) {
+		s.clearStaleRebootRequest(ctx, node)
 	}
 
 	eventImage := selectedImageName(sel, selected)

@@ -39,6 +39,10 @@ type Store interface {
 	// pinned image) and lifecycle transitions.
 	UpdateNode(ctx context.Context, id string, patch NodePatch) (*Node, error)
 
+	// ConsumeNodeReboot atomically clears a pending one-shot reboot request and
+	// reports whether this call delivered it. Only one caller observes true.
+	ConsumeNodeReboot(ctx context.Context, id string) (bool, error)
+
 	// DeleteNode removes the node record (cascading reports/tags) so the next
 	// PXE boot treats the MAC as unknown and re-runs Discovery OS.
 	DeleteNode(ctx context.Context, id string) error
@@ -274,6 +278,7 @@ type Store interface {
 type NodePatch struct {
 	Hostname           *string
 	Status             *NodeStatus
+	RebootRequested    *bool
 	IPAddress          *string
 	BMCIP              *string
 	BMCUser            *string

@@ -197,6 +197,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/nodes/{id}", s.handleGetNode)
 	mux.HandleFunc("PATCH /api/v1/nodes/{id}", s.handlePatchNode)
 	mux.HandleFunc("DELETE /api/v1/nodes/{id}", s.handleDeleteNode)
+	mux.HandleFunc("POST /api/v1/nodes/{id}/reboot", s.handleRequestNodeReboot)
+	mux.HandleFunc("DELETE /api/v1/nodes/{id}/reboot", s.handleCancelNodeReboot)
 	mux.HandleFunc("GET /api/v1/images", s.handleListImages)
 	mux.HandleFunc("POST /api/v1/images", s.handleCreateImage)
 	mux.HandleFunc("PATCH /api/v1/images/{id}", s.handleUpdateImage)

@@ -191,6 +191,8 @@ export interface NodeDTO {
   /** hostname,omitempty */
   hostname?: string;
   status: NodeStatus;
+  /** reboot_requested,omitempty — one-shot in-band OS reboot delivery flag */
+  reboot_requested?: boolean;
   /** e.g. x86_64, arm64 */
   arch: string;
   /** ip_address,omitempty */

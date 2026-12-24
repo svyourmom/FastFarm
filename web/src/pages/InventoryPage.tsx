@@ -7,12 +7,14 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
+  cancelNodeReboot,
   deleteNode,
   getNode,
   listImages,
   listNodes,
   listPlugins,
   patchNode,
+  rebootNode,
 } from '../api/client';
 import type { InventoryImportResultDTO, NodeDTO, PluginDTO } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
@@ -44,6 +46,8 @@ function storage(n: NodeDTO): string {
 }
 
 const preseededTitle = 'Pre-seeded — awaits first Discovery PXE boot';
+const rebootUnavailableTitle =
+  'In-band OS reboot requires an Online node; use a BMC/IPMI plugin or physical power cycle for offline/hung nodes.';
 
 function PreseededDash() {
   return <span title={preseededTitle}>—</span>;
@@ -70,6 +74,8 @@ function NodeDrawer({
   const [tagInput, setTagInput] = useState('');
   const [deleting, setDeleting] = useState(false);
   const [confirmOpen, setConfirmOpen] = useState(false);
+  const [rebootConfirmOpen, setRebootConfirmOpen] = useState(false);
+  const [rebootBusy, setRebootBusy] = useState(false);
   const [bmcIp, setBmcIp] = useState('');
   const [bmcUser, setBmcUser] = useState('');
   const [bmcPassword, setBmcPassword] = useState('');
@@ -192,6 +198,37 @@ function NodeDrawer({
       toast(e instanceof Error ? e.message : 'Failed to delete node', 'error');
     } finally {
       setDeleting(false);
+    }
+  };
+
+  const requestReboot = async () => {
+    if (rebootBusy) return;
+    setRebootBusy(true);
+    try {
+      await rebootNode(nodeId);
+      setRebootConfirmOpen(false);
+      toast('OS reboot queued (≤30s)', 'success');
+      refresh();
+      onNodeChanged();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to queue OS reboot', 'error');
+    } finally {
+      setRebootBusy(false);
+    }
+  };
+
+  const cancelReboot = async () => {
+    if (rebootBusy) return;
+    setRebootBusy(true);
+    try {
+      await cancelNodeReboot(nodeId);
+      toast('OS reboot cancelled', 'success');
+      refresh();
+      onNodeChanged();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to cancel OS reboot', 'error');
+    } finally {
+      setRebootBusy(false);
     }
   };
 
@@ -356,6 +393,37 @@ function NodeDrawer({
                       next boot.
                     </p>
                   )}
+                  <div className="mt-1 flex items-center gap-2 border-t border-slate-800 pt-2.5">
+                    <span className="w-24 shrink-0 text-xs text-slate-500">OS Reboot</span>
+                    {node.reboot_requested ? (
+                      <>
+                        <span className="min-w-0 flex-1 rounded-full bg-amber-500/10 px-2 py-0.5 text-xs text-amber-300 ring-1 ring-amber-500/30">
+                          OS reboot queued (≤30s)
+                        </span>
+                        <button
+                          type="button"
+                          disabled={rebootBusy}
+                          onClick={() => void cancelReboot()}
+                          className="shrink-0 rounded-lg border border-amber-700/50 px-2.5 py-1.5 text-xs text-amber-200 hover:bg-amber-900/30 disabled:opacity-50"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        title={node.status !== 'online' ? rebootUnavailableTitle : undefined}
+                        disabled={node.status !== 'online' || rebootBusy}
+                        onClick={() => setRebootConfirmOpen(true)}
+                        className="rounded-lg border border-cyan-700/50 px-2.5 py-1.5 text-xs font-medium text-cyan-300 hover:bg-cyan-900/30 disabled:cursor-not-allowed disabled:opacity-40"
+                      >
+                        Reboot OS
+                      </button>
+                    )}
+                  </div>
+                  <p className="text-[11px] text-slate-500">
+                    Soft in-band fastfarm-ready reboot; not a BMC/IPMI power action.
+                  </p>
                 </div>
               </div>
 
@@ -615,6 +683,15 @@ function NodeDrawer({
         busy={deleting}
         onConfirm={doDelete}
         onCancel={() => setConfirmOpen(false)}
+      />
+      <ConfirmDialog
+        open={rebootConfirmOpen}
+        title="Reboot OS (in-band)?"
+        body="Queue a soft in-band OS reboot via the node's fastfarm-ready heartbeat agent (runs within ≤30 s; no SSH or IPMI/BMC used). The node will PXE-boot into its selected image."
+        confirmLabel="Reboot OS"
+        busy={rebootBusy}
+        onConfirm={() => void requestReboot()}
+        onCancel={() => setRebootConfirmOpen(false)}
       />
     </div>
   );

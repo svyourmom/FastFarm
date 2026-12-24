@@ -179,6 +179,7 @@ Build status and queue badges (Image Management):
 |                                               | Hostname: [node-01    ][Save]|
 |                                               | Pin Image: [Auto (Tags)   ▾] |
 |                                               | Boot State: [Enabled ▾]      |
+|                                               | OS Reboot: [Reboot OS]       |
 |                                               |                              |
 |                                               | ── Tags ──────────────────── |
 |                                               | Auto:   [#x86_64] [#nvidia]  |
@@ -201,6 +202,7 @@ Build status and queue badges (Image Management):
   - **Hostname Edit** → `PATCH /api/v1/nodes/{id}`
   - **Pin Image Dropdown** (`Auto (Tag Scoring)` or any enabled `ready`, `pending`, or `building` image) → `PATCH /api/v1/nodes/{id}`. Unbuilt entries are labeled `not built — builds on demand` or `building…`; pinning a pending image shows `Pinned to <name> — on-demand build queued`.
   - **Disable / Enable PXE Boot** (`status: disabled` exits iPXE to local disk) → `PATCH /api/v1/nodes/{id}`
+  - **Reboot OS (in-band)**: available only for an `online` node; other statuses disable the button with the tooltip *"In-band OS reboot requires an Online node; use a BMC/IPMI plugin or physical power cycle for offline/hung nodes."* Confirmation is titled **Reboot OS (in-band)?** and explains that the soft `fastfarm-ready` reboot runs within ≤30 s, uses no SSH/IPMI/BMC, and PXE-boots into the selected image. It calls `POST /api/v1/nodes/{id}/reboot`; the amber **OS reboot queued (≤30s)** badge offers **Cancel**, which calls `DELETE /api/v1/nodes/{id}/reboot`. This row is visually separate from **Out-of-Band / BMC** and plugin power actions.
   - **Manual Tags Editor**: Auto tags shown as read-only chips; manual tags can be added/removed (`PATCH /api/v1/nodes/{id}`).
   - **Out-of-Band / BMC Editor**: `BMC IP`, `BMC Username`, and a write-only `BMC Password` input. The section appears when a registered plugin has `needs_bmc_creds: true` **or** the node already has BMC IP, username, or stored password data; otherwise it is hidden. If plugin removal leaves existing BMC data, a muted note explains that the settings remain editable. Saving patches the node; a configured password is represented only by `has_bmc_password: true`, with an explicit **Clear** action to send `bmc_password: ""`. Omitting a new password preserves the stored secret.
   - **Conditional Plugins UI**: when `GET /api/v1/plugins` returns at least one manifest, a **Plugins** status/remove card shows liveness, last-seen time, and global actions; matching node capabilities appear in the inspector with tag filtering, offline-disabled buttons, confirmation, and dynamic parameter forms. With `{"plugins": []}`, the card, badges, and action buttons render nothing.

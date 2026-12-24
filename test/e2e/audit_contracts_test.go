@@ -31,7 +31,7 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		tsName     string
 		wantFields int // sanity: catches vacuous parses
 	}{
-		{core.NodeDTO{}, "NodeDTO", 30},
+		{core.NodeDTO{}, "NodeDTO", 31},
 		{core.ImageDTO{}, "ImageDTO", 18},
 		{core.PreviewRowDTO{}, "PreviewRowDTO", 12},
 		{core.PatchNodeRequest{}, "PatchNodeRequest", 8},

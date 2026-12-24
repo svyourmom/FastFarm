@@ -6,13 +6,14 @@
 # Behaviour (docs/DESIGN_SPEC.md §3 "Boot Confirmation & Heartbeat"):
 #   1. wait for a usable IPv4 address (bounded)
 #   2. inject the operator SSH public key (kernel arg, initramfs file, or
-#      fetched from the server's /boot/ssh_pubkey endpoint)
+#      fetched from the FastFarm /boot/ssh_pubkey endpoint)
 #   3. POST /api/v1/nodes/{mac}/ready with {ip, image, uptime_sec,
 #      node_time_ms, clock_tz, rtc_utc} — FastFarm flips the node to
 #      `online` and records the clock telemetry (server-computed skew,
 #      docs/DESIGN_SPEC.md §9.8)
 #   4. repeat the same POST every 30 s as a heartbeat (missed > 90 s ⇒ the
 #      server-side sweeper marks the node `offline`)
+#   5. honor a one-shot reboot_requested response by rebooting the OS
 #
 # Time management (docs/DESIGN_SPEC.md §9.8): once per boot the agent fetches
 # the node-facing time config (GET /api/v1/nodes/{mac}/time-config) and
@@ -38,11 +39,12 @@
 #                      tests point it at a fake)
 #   FF_HWCLOCK_BIN     RTC writer used by the opt-in sync (default hwclock;
 #                      tests point it at a fake)
+#   FF_REBOOT_CMD      test hook command run instead of a real reboot
 
 set -u
 
 cmdline_arg() {
-    tr ' ' '\n' < /proc/cmdline 2>/dev/null |
+    tr " " "\n" < /proc/cmdline 2>/dev/null |
         grep "^$1=" | tail -n 1 | cut -d= -f2-
 }
 
@@ -51,23 +53,23 @@ read_first_line() {
     if [ -r "$1" ]; then
         IFS= read -r line <"$1" 2>/dev/null || line=""
     fi
-    printf '%s' "$line"
+    printf "%s" "$line"
 }
 
 normalize_mac() {
-    m=$(printf '%s' "$1" | tr 'A-F' 'a-f' | tr -d ' ')
+    m=$(printf "%s" "$1" | tr A-F a-f | tr -d " ")
     case "$m" in
-        *-*) m=$(printf '%s' "$m" | tr '-' ':') ;;
+        *-*) m=$(printf "%s" "$m" | tr "-" ":") ;;
     esac
     case "$m" in
-        *:*) printf '%s' "$m" ;;
-        ????????????) printf '%s' "$m" | sed 's/../&:/g; s/:$//' ;;
-        *) printf '%s' "$m" ;;
+        *:*) printf "%s" "$m" ;;
+        ????????????) printf "%s" "$m" | sed "s/../&:/g; s/:$//" ;;
+        *) printf "%s" "$m" ;;
     esac
 }
 
 json_escape() {
-    printf '%s' "$1" | tr -d '\000-\037' | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+    printf "%s" "$1" | tr -d "\000-\037" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/\"/\\\\\"/g"
 }
 
 # ------------------------------------------------------------- parameters
@@ -102,9 +104,9 @@ image="${FF_IMAGE:-$(cmdline_arg FF_IMAGE)}"
 [ -n "$image" ] || image="default"
 
 heartbeat_sec="${FF_HEARTBEAT_SEC:-30}"
-case "$heartbeat_sec" in '' | *[!0-9]*) heartbeat_sec=30 ;; esac
+case "$heartbeat_sec" in "" | *[!0-9]*) heartbeat_sec=30 ;; esac
 runs="${FF_RUNS:-0}"
-case "$runs" in '' | *[!0-9]*) runs=0 ;; esac
+case "$runs" in "" | *[!0-9]*) runs=0 ;; esac
 ntp_bin="${FF_NTPD_BIN:-ntpd}"
 hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
 
@@ -112,7 +114,7 @@ hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
 
 detect_ip() {
     ip -4 -o addr show scope global 2>/dev/null |
-        awk '{print $4}' | cut -d/ -f1 | head -n 1
+        awk "{print \$4}" | cut -d/ -f1 | head -n 1
 }
 
 ip_addr="${FF_IP:-}"
@@ -147,7 +149,7 @@ inject_ssh_key() {
     auth="$ssh_dir/authorized_keys"
     touch "$auth" 2>/dev/null || return 0
     chmod 600 "$auth" 2>/dev/null || true
-    grep -qxF "$key" "$auth" 2>/dev/null || printf '%s\n' "$key" >>"$auth"
+    grep -qxF "$key" "$auth" 2>/dev/null || printf "%s\n" "$key" >>"$auth"
 }
 inject_ssh_key
 
@@ -155,23 +157,23 @@ inject_ssh_key
 
 # now_ms / detect_tz / rtc_utc_json — the same clock telemetry scan.sh
 # reports on checkin (docs/DESIGN_SPEC.md §9.8); every ready heartbeat
-# carries them so the server's skew table stays fresh.
+# carries them so the server skew table stays fresh.
 now_ms() {
     t=$(date +%s%3N 2>/dev/null)
     case "$t" in
         [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
-            printf '%s' "$t"
+            printf "%s" "$t"
             return
             ;;
     esac
     s=$(date +%s 2>/dev/null)
     case "$s" in
         [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
-            printf '%s000' "$s"
+            printf "%s000" "$s"
             return
             ;;
     esac
-    printf '0'
+    printf "0"
 }
 
 detect_tz() {
@@ -185,19 +187,19 @@ detect_tz() {
             */zoneinfo/*) tz=${link##*/zoneinfo/} ;;
         esac
     fi
-    printf '%s' "$tz"
+    printf "%s" "$tz"
 }
 
 rtc_utc_json() {
     [ -r /etc/adjtime ] || {
-        printf ''
+        printf ""
         return
     }
-    mode=$(tail -n 1 /etc/adjtime 2>/dev/null | tr -d ' \t\r')
+    mode=$(tail -n 1 /etc/adjtime 2>/dev/null | tr -d " \t\r")
     case "$mode" in
-        UTC) printf 'true' ;;
-        LOCAL) printf 'false' ;;
-        *) printf '' ;;
+        UTC) printf "true" ;;
+        LOCAL) printf "false" ;;
+        *) printf "" ;;
     esac
 }
 
@@ -213,13 +215,13 @@ fetch_time_config() {
     cfg=$(wget -q -T 5 -O - "$base/api/v1/nodes/$mac/time-config" 2>/dev/null) || return 1
     [ -n "$cfg" ] || return 1
     # "ntp_servers":["a","b"] → comma-separated (empty array → empty string).
-    ff_ntp_servers=$(printf '%s' "$cfg" |
-        sed -n 's/.*"ntp_servers":[[:space:]]*\[\([^]]*\)\].*/\1/p' |
-        tr -d '"' | tr -d '[:space:]')
-    ff_default_tz=$(printf '%s' "$cfg" |
-        sed -n 's/.*"default_tz":[[:space:]]*"\([^"]*\)".*/\1/p')
+    ff_ntp_servers=$(printf "%s" "$cfg" |
+        sed -n "s/.*\"ntp_servers\":[[:space:]]*\[\([^]]*\)\].*/\1/p" |
+        tr -d "\"" | tr -d "[:space:]")
+    ff_default_tz=$(printf "%s" "$cfg" |
+        sed -n "s/.*\"default_tz\":[[:space:]]*\"\([^\"]*\)\".*/\1/p")
     case "$cfg" in
-        *'"rtc_sync":true'*) ff_rtc_sync=1 ;;
+        *"\"rtc_sync\":true"*) ff_rtc_sync=1 ;;
     esac
     return 0
 }
@@ -233,7 +235,7 @@ fetch_time_config() {
 apply_time_config() {
     if [ -n "$ff_ntp_servers" ] && command -v "$ntp_bin" >/dev/null 2>&1; then
         old_ifs=$IFS
-        IFS=','
+        IFS=,
         for srv in $ff_ntp_servers; do
             [ -n "$srv" ] || continue
             if command -v timeout >/dev/null 2>&1; then
@@ -264,9 +266,25 @@ apply_time_config
 # ------------------------------------------------------------ ready loop
 
 uptime_sec() {
-    up=$(awk '{print int($1)}' /proc/uptime 2>/dev/null)
-    case "$up" in '' | *[!0-9]*) up=0 ;; esac
-    printf '%s' "$up"
+    up=$(awk "{print int(\$1)}" /proc/uptime 2>/dev/null)
+    case "$up" in "" | *[!0-9]*) up=0 ;; esac
+    printf "%s" "$up"
+}
+
+trigger_reboot() {
+    echo "fastfarm-ready: reboot requested by FastFarm — rebooting" >&2
+    sync 2>/dev/null || true
+    if [ -n "${FF_REBOOT_CMD:-}" ]; then
+        sh -c "$FF_REBOOT_CMD"
+        exit 0
+    fi
+    if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+        systemctl reboot 2>/dev/null || reboot -f 2>/dev/null || echo b >/proc/sysrq-trigger 2>/dev/null || true
+    else
+        # The default image uses a shell script as PID 1, so plain reboot can
+        # silently do nothing there. Use the direct forced reboot syscall.
+        reboot -f 2>/dev/null || echo b >/proc/sysrq-trigger 2>/dev/null || true
+    fi
 }
 
 post_ready() {
@@ -277,10 +295,14 @@ post_ready() {
     rtc=$(rtc_utc_json)
     [ -n "$rtc" ] && body="$body,\"rtc_utc\":$rtc"
     body="$body}"
-    wget -q -T 10 -O /dev/null \
-        --header 'Content-Type: application/json' \
+    resp=$(wget -q -T 10 -O - \
+        --header "Content-Type: application/json" \
         --post-data "$body" \
-        "$base/api/v1/nodes/$mac/ready" 2>/dev/null
+        "$base/api/v1/nodes/$mac/ready" 2>/dev/null) || return 1
+    if printf "%s" "$resp" | grep -Eq "\"reboot_requested\"[[:space:]]*:[[:space:]]*true"; then
+        trigger_reboot
+    fi
+    return 0
 }
 
 if [ -z "$base" ] || [ -z "$mac" ]; then

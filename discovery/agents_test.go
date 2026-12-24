@@ -1,6 +1,7 @@
 package discovery_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -424,6 +425,171 @@ func TestReadyShHeartbeats(t *testing.T) {
 		if rr.IP != "10.0.0.5" || rr.Image != "ubuntu-gpu" {
 			t.Errorf("post %d = %+v", i, rr)
 		}
+	}
+}
+
+func TestFastfarmReadyExecutesRebootOnFlag(t *testing.T) {
+	tests := []struct {
+		name        string
+		response    string
+		wantPosts   int
+		wantReboots int
+	}{
+		{
+			name:        "true triggers one reboot and stops the loop",
+			response:    `{"status":"online", "reboot_requested" : true}`,
+			wantPosts:   1,
+			wantReboots: 1,
+		},
+		{
+			name:        "omitted flag does not reboot",
+			response:    `{"status":"online"}`,
+			wantPosts:   2,
+			wantReboots: 0,
+		},
+		{
+			name:        "false flag does not reboot",
+			response:    `{"status":"online","reboot_requested":false}`,
+			wantPosts:   2,
+			wantReboots: 0,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := newPostServer(t, http.StatusOK)
+			ps.setBodies(tt.response)
+			tmp := t.TempDir()
+			bin := filepath.Join(tmp, "bin")
+			if err := os.MkdirAll(bin, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			// Keep the test host safe even if reboot handling regresses. The
+			// ready agent still uses the real wget from the original PATH.
+			for _, name := range []string{"sync", "reboot", "systemctl"} {
+				writeInitTestExecutable(t, filepath.Join(bin, name), "#!/bin/sh\nexit 0\n")
+			}
+			rebootLog := filepath.Join(tmp, "reboot.log")
+			rebootStub := filepath.Join(tmp, "reboot-stub")
+			writeInitTestExecutable(t, rebootStub, "#!/bin/sh\nprintf \"called\\n\" >> \"$FF_TEST_REBOOT_LOG\"\n")
+
+			runScript(t, "fastfarm-ready.sh",
+				"FF_SERVER="+ps.srv.URL,
+				"FF_IP=10.0.0.5",
+				"FF_MAC=52:54:00:aa:bb:01",
+				"FF_IMAGE=default",
+				"FF_HEARTBEAT_SEC=0",
+				"FF_RUNS=2",
+				"FF_SSH_PUBKEY=",
+				"FF_SSH_DIR="+filepath.Join(tmp, "ssh"),
+				"FF_REBOOT_CMD="+rebootStub,
+				"FF_TEST_REBOOT_LOG="+rebootLog,
+				"PATH="+bin+string(os.PathListSeparator)+os.Getenv("PATH"),
+			)
+
+			if got := ps.count(); got != tt.wantPosts {
+				t.Errorf("ready posts = %d, want %d", got, tt.wantPosts)
+			}
+			data, err := os.ReadFile(rebootLog)
+			if tt.wantReboots == 0 {
+				if err == nil && len(bytes.TrimSpace(data)) != 0 {
+					t.Errorf("reboot stub ran unexpectedly: %q", data)
+				} else if err != nil && !os.IsNotExist(err) {
+					t.Fatalf("read reboot log: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("reboot stub did not run: %v", err)
+			}
+			if got := bytes.Count(data, []byte("called\n")); got != tt.wantReboots {
+				t.Errorf("reboot stub calls = %d, want %d (log %q)", got, tt.wantReboots, data)
+			}
+		})
+	}
+}
+
+func extractEmbeddedReadyScript(t *testing.T, containerfile []byte) string {
+	t.Helper()
+	const prefix = "RUN printf '%s\\n' "
+	const target = "/usr/local/bin/fastfarm-ready"
+	var out strings.Builder
+	chunks := 0
+	for lineNo, line := range strings.Split(string(containerfile), "\n") {
+		if !strings.HasPrefix(line, "RUN printf") || !strings.HasSuffix(line, target) {
+			continue
+		}
+		end := strings.LastIndex(line, target)
+		if end < 0 {
+			t.Fatalf("Containerfile line %d has no ready-script target", lineNo+1)
+		}
+		before := strings.TrimSpace(line[:end])
+		redirect := ""
+		switch {
+		case strings.HasSuffix(before, ">>"):
+			redirect = ">>"
+			before = strings.TrimSpace(strings.TrimSuffix(before, ">>"))
+		case strings.HasSuffix(before, ">"):
+			redirect = ">"
+			before = strings.TrimSpace(strings.TrimSuffix(before, ">"))
+		default:
+			t.Fatalf("Containerfile line %d has no output redirection", lineNo+1)
+		}
+		wantRedirect := ">>"
+		if chunks == 0 {
+			wantRedirect = ">"
+		}
+		if redirect != wantRedirect {
+			t.Fatalf("Containerfile line %d has redirection %q, want %q", lineNo+1, redirect, wantRedirect)
+		}
+		if !strings.HasPrefix(before, prefix) {
+			t.Fatalf("Containerfile line %d has unexpected printf prefix: %s", lineNo+1, before)
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(before, prefix))
+		for payload != "" {
+			if payload[0] != '\'' {
+				t.Fatalf("Containerfile line %d has unquoted payload near %q", lineNo+1, payload)
+			}
+			endQuote := strings.IndexByte(payload[1:], '\'')
+			if endQuote < 0 {
+				t.Fatalf("Containerfile line %d has unterminated payload argument", lineNo+1)
+			}
+			out.WriteString(payload[1 : 1+endQuote])
+			out.WriteByte('\n')
+			payload = strings.TrimSpace(payload[endQuote+2:])
+		}
+		chunks++
+	}
+	if chunks == 0 {
+		t.Fatal("no embedded fastfarm-ready printf chunks found")
+	}
+	return out.String()
+}
+
+func TestDefaultImageReadyScriptSync(t *testing.T) {
+	discovery, err := os.ReadFile("fastfarm-ready.sh")
+	if err != nil {
+		t.Fatalf("read discovery ready script: %v", err)
+	}
+	if bytes.Contains(discovery, []byte("'")) {
+		t.Error("discovery/fastfarm-ready.sh contains a single quote; Containerfile embedding requires zero")
+	}
+	packaged, err := os.ReadFile(filepath.Join("..", "packaging", "default-image", "fastfarm-ready.sh"))
+	if err != nil {
+		t.Fatalf("read packaged ready script: %v", err)
+	}
+	if bytes.Contains(packaged, []byte("'")) {
+		t.Error("packaging/default-image/fastfarm-ready.sh contains a single quote")
+	}
+	if !bytes.Equal(discovery, packaged) {
+		t.Error("discovery and default-image fastfarm-ready.sh files differ")
+	}
+	containerfile, err := os.ReadFile(filepath.Join("..", "packaging", "default-image", "Containerfile"))
+	if err != nil {
+		t.Fatalf("read default-image Containerfile: %v", err)
+	}
+	embedded := extractEmbeddedReadyScript(t, containerfile)
+	if !bytes.Equal(discovery, []byte(embedded)) {
+		t.Error("embedded /usr/local/bin/fastfarm-ready content differs from discovery/fastfarm-ready.sh")
 	}
 }
 

@@ -14,7 +14,7 @@ import (
 
 // nodeColumns is the explicit column list for every nodes SELECT (order
 // matters for scanNode).
-const nodeColumns = `id, mac, system_uuid, hostname, arch, status, ip_address,
+const nodeColumns = `id, mac, system_uuid, hostname, arch, status, reboot_requested, ip_address,
 	bmc_ip, bmc_user, bmc_password,
 	pinned_image_id, pending_pinned_image, last_booted_image_id, cluster_id, cluster_role, cluster_image_id, k8s_node, k8s_ready,
 	clock_offset_ms, clock_tz, rtc_utc,
@@ -115,6 +115,13 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 	if patch.Status != nil {
 		add("status", string(*patch.Status))
 	}
+	if patch.RebootRequested != nil {
+		add("reboot_requested", boolInt(*patch.RebootRequested))
+	} else if patch.Status != nil && *patch.Status != core.StatusOnline {
+		// Leaving the online state makes an in-band request stale. An explicit
+		// RebootRequested patch still takes precedence over this implicit clear.
+		add("reboot_requested", 0)
+	}
 	if patch.IPAddress != nil {
 		add("ip_address", nullString(*patch.IPAddress))
 	}
@@ -156,6 +163,23 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 		}
 	}
 	return s.GetNodeByID(ctx, id)
+}
+
+// ConsumeNodeReboot atomically clears a pending reboot request. It returns true
+// only for the caller that changes reboot_requested from 1 to 0, so concurrent
+// heartbeats cannot deliver the same request more than once.
+func (s *Store) ConsumeNodeReboot(ctx context.Context, id string) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE nodes SET reboot_requested = 0
+		WHERE id = ? AND reboot_requested = 1`, id)
+	if err != nil {
+		return false, fmt.Errorf("store: consume reboot request for node %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n > 0, nil
 }
 
 // DeleteNode removes the node record; node_reports and node_tags rows
@@ -210,7 +234,7 @@ func (s *Store) MarkHeartbeat(ctx context.Context, mac, ipAddress string) (*core
 // last_seen_at, are untouched.
 func (s *Store) MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE nodes SET status = ?
+		UPDATE nodes SET status = ?, reboot_requested = 0
 		WHERE status IN (?, ?)
 		  AND last_seen_at IS NOT NULL
 		  AND last_seen_at < ?`,
@@ -236,19 +260,20 @@ func scanNode(row rowScanner) (*core.Node, error) {
 		clusterID, clusterRole                   sql.NullString
 		clusterImageID                           sql.NullString
 		k8sNode                                  sql.NullString
-		k8sReady                                 int64
+		k8sReady, rebootRequested                int64
 		clockOffset                              sql.NullInt64
 		clockTZ                                  sql.NullString
 		rtcUTC                                   sql.NullBool
 		status, createdAt                        string
 	)
-	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status,
+	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status, &rebootRequested,
 		&ipAddress, &n.BMCIP, &n.BMCUser, &n.BMCPassword, &pinned, &pendingPin, &lastBooted,
 		&clusterID, &clusterRole, &clusterImageID, &k8sNode, &k8sReady,
 		&clockOffset, &clockTZ, &rtcUTC, &lastSeen, &createdAt); err != nil {
 		return nil, err
 	}
 	n.Status = core.NodeStatus(status)
+	n.RebootRequested = rebootRequested != 0
 	n.SystemUUID = systemUUID.String
 	n.Hostname = hostname.String
 	n.IPAddress = ipAddress.String

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"net/http"
 	"strings"
 
@@ -164,6 +165,75 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, dto)
 }
 
+// handleRequestNodeReboot queues a one-shot soft in-band OS reboot for an
+// online node. The next ready heartbeat consumes and returns the request; this
+// is deliberately separate from out-of-band BMC/IPMI plugin power actions.
+func (s *Server) handleRequestNodeReboot(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	node, err := s.st.GetNodeByID(ctx, id)
+	if notFound(w, err) {
+		return
+	}
+	if node.Status != core.StatusOnline {
+		writeError(w, http.StatusConflict, "in-band reboot requires an online node (current status: %s)", node.Status)
+		return
+	}
+	requested := true
+	updated, err := s.st.UpdateNode(ctx, id, core.NodePatch{RebootRequested: &requested})
+	if notFound(w, err) {
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	msg := "in-band reboot requested for " + node.MAC + " (will execute on next heartbeat)"
+	log.Printf("boot: %s", msg)
+	s.publish(core.Event{
+		Type:    core.EventBoot,
+		Time:    s.now(),
+		NodeID:  node.ID,
+		MAC:     node.MAC,
+		Message: msg,
+	})
+	dto, err := s.nodeDTO(ctx, *updated, true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
+// handleCancelNodeReboot idempotently cancels a queued in-band reboot before
+// the next heartbeat consumes it.
+func (s *Server) handleCancelNodeReboot(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	node, err := s.st.GetNodeByID(ctx, id)
+	if notFound(w, err) {
+		return
+	}
+	requested := false
+	updated, err := s.st.UpdateNode(ctx, id, core.NodePatch{RebootRequested: &requested})
+	if notFound(w, err) {
+		return
+	}
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	if node.RebootRequested {
+		log.Printf("boot: canceled in-band reboot request for %s", node.MAC)
+	}
+	dto, err := s.nodeDTO(ctx, *updated, true)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "%v", err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dto)
+}
+
 // handleDeleteNode answers DELETE /api/v1/nodes/{id}: removes the node (and
 // cascaded reports/tags) so the next PXE boot re-runs Discovery.
 func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
@@ -239,6 +309,7 @@ func renderNodeDTO(n core.Node, tags []core.NodeTag, imageNames map[string]strin
 		MAC:                n.MAC,
 		Hostname:           n.Hostname,
 		Status:             n.Status,
+		RebootRequested:    n.RebootRequested,
 		Arch:               n.Arch,
 		IPAddress:          n.IPAddress,
 		BMCIP:              n.BMCIP,

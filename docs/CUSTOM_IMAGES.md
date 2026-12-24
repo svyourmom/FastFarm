@@ -101,6 +101,8 @@ To transition the node from `Booting` (Amber) to **`Online` (Green)** in FastFar
    - `uptime_sec` is optional integer seconds.
 4. Repeats the `POST` every **30 seconds** as a heartbeat. FastFarm's background sweeper marks a node **`Offline`** if no heartbeat arrives for **> 90 seconds**.
 
+Optionally, the agent may inspect the `/ready` response body for `"reboot_requested": true` and perform a soft in-band OS reboot (after `sync`, using the init system's reboot operation or a direct forced reboot). This is delivered at most once: FastFarm atomically consumes the flag, so later heartbeats omit it and the node must not reboot-loop. The reboot uses no SSH, IPMI, or BMC action and PXE-boots into the currently selected image. Older custom-image agents may ignore the response body without failing; FastFarm still clears the flag on delivery, so they do not leave a stale queued-reboot badge.
+
 ### 3.4 SSH Access & Operator Key Injection Contract *(Recommended)*
 To support FastFarm's one-click `ssh root@<node-ip>` workflow out of the box:
 - Install `openssh-server` and generate SSH host keys **at image build time** (`ssh-keygen -A`) so keys exist on first boot in the read-only squashfs.

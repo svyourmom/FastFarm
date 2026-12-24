@@ -1676,7 +1676,10 @@ export const mockApi = {
     const n = state.nodes.find((x) => x.id === id);
     if (!n) throw new Error(`node ${id} not found`);
     if (patch.hostname !== undefined) n.hostname = patch.hostname;
-    if (patch.status !== undefined) n.status = patch.status;
+    if (patch.status !== undefined) {
+      n.status = patch.status;
+      if (n.status !== 'online') n.reboot_requested = false;
+    }
     if (patch.pinned_image_id !== undefined) {
       n.pinned_image_id = patch.pinned_image_id || undefined;
       const img = state.images.find((i) => i.id === patch.pinned_image_id);
@@ -1705,6 +1708,23 @@ export const mockApi = {
       const desired = mockDesiredImage(n.tags, n.arch, n.pinned_image_id ?? '');
       if (desired) ensureOnDemandBuild(desired, `node pin ${n.mac}`);
     }
+    return clone(n);
+  },
+
+  async rebootNode(id: string): Promise<NodeDTO> {
+    await delay();
+    const n = state.nodes.find((x) => x.id === id);
+    if (!n) throw new Error(`node ${id} not found`);
+    if (n.status !== 'online') throw new Error(`in-band reboot requires an online node (current status: ${n.status})`);
+    n.reboot_requested = true;
+    return clone(n);
+  },
+
+  async cancelNodeReboot(id: string): Promise<NodeDTO> {
+    await delay();
+    const n = state.nodes.find((x) => x.id === id);
+    if (!n) throw new Error(`node ${id} not found`);
+    n.reboot_requested = false;
     return clone(n);
   },
 

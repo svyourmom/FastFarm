@@ -77,6 +77,7 @@ type NodeDTO struct {
 	MAC                 string     `json:"mac"`
 	Hostname            string     `json:"hostname,omitempty"`
 	Status              NodeStatus `json:"status"`
+	RebootRequested     bool       `json:"reboot_requested,omitempty"`
 	Arch                string     `json:"arch"`
 	IPAddress           string     `json:"ip_address,omitempty"`
 	BMCIP               string     `json:"bmc_ip,omitempty"`

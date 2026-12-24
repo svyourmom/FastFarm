@@ -192,6 +192,100 @@ test.describe('FastFarm Web UI smoke suite', () => {
     errs.assertClean();
   });
 
+  test('Inventory queues, cancels, and delivers one-shot in-band OS reboot', async ({ page, request }) => {
+    const errs = trackErrors(page);
+    const mac = '52:54:00:aa:bb:45';
+    const ip = '192.0.2.45';
+    const checkin = await request.post('/api/v1/checkin', {
+      data: {
+        mac,
+        arch: 'x86_64',
+        hostname: 'reboot-smoke-01',
+        system_uuid: '00000000-0000-0000-0000-525400aabb45',
+        manufacturer: 'QEMU',
+        product_name: 'Standard PC (Q35)',
+        cpu_model: 'Test Xeon',
+        cpu_cores: 2,
+        cpu_threads: 2,
+        memory_mib: 2048,
+        pci_devices: [],
+        nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+        block_devices: [],
+      },
+    });
+    expect(checkin.ok()).toBeTruthy();
+    const checkinBody = (await checkin.json()) as { node_id: string; status: string };
+    const nodeID = checkinBody.node_id;
+    expect(checkinBody.status).not.toBe('online');
+
+    const ready = async () => {
+      const response = await request.post(`/api/v1/nodes/${mac}/ready`, {
+        data: { ip, image: 'default-x86_64' },
+      });
+      expect(response.ok()).toBeTruthy();
+      return (await response.json()) as { reboot_requested?: boolean };
+    };
+
+    try {
+      await page.goto(`/inventory?node=${encodeURIComponent(nodeID)}`);
+      const inspector = page.getByRole('dialog', { name: `Node inspector ${nodeID}`, exact: true });
+      const rebootButton = inspector.getByRole('button', { name: 'Reboot OS', exact: true });
+      await expect(inspector).toBeVisible();
+      await expect(rebootButton).toBeDisabled();
+      await expect(rebootButton).toHaveAttribute(
+        'title',
+        'In-band OS reboot requires an Online node; use a BMC/IPMI plugin or physical power cycle for offline/hung nodes.',
+      );
+
+      const initialReady = await ready();
+      expect(initialReady.reboot_requested).toBeUndefined();
+      await page.reload();
+      await expect(inspector).toBeVisible();
+      await expect(rebootButton).toBeEnabled();
+
+      const queueReboot = async () => {
+        await rebootButton.click();
+        const confirmation = page.getByRole('dialog', { name: 'Reboot OS (in-band)?', exact: true });
+        await expect(confirmation).toBeVisible();
+        await expect(confirmation).toContainText('soft in-band OS reboot');
+        await expect(confirmation).toContainText('no SSH or IPMI/BMC used');
+        const requested = page.waitForResponse(
+          (response) =>
+            response.url().endsWith(`/api/v1/nodes/${nodeID}/reboot`) && response.request().method() === 'POST',
+        );
+        await confirmation.getByRole('button', { name: 'Reboot OS', exact: true }).click();
+        expect((await requested).ok()).toBeTruthy();
+        await expect(confirmation).toHaveCount(0);
+        await expect(inspector.getByText('OS reboot queued (≤30s)', { exact: true })).toBeVisible();
+        await expect(inspector.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+      };
+
+      await queueReboot();
+      const cancelled = page.waitForResponse(
+        (response) =>
+          response.url().endsWith(`/api/v1/nodes/${nodeID}/reboot`) && response.request().method() === 'DELETE',
+      );
+      await inspector.getByRole('button', { name: 'Cancel', exact: true }).click();
+      expect((await cancelled).ok()).toBeTruthy();
+      await expect(inspector.getByText('OS reboot queued (≤30s)', { exact: true })).toHaveCount(0);
+      await expect(rebootButton).toBeEnabled();
+
+      await queueReboot();
+      const delivered = await ready();
+      expect(delivered.reboot_requested).toBe(true);
+      await page.reload();
+      await expect(inspector).toBeVisible();
+      await expect(inspector.getByText('OS reboot queued (≤30s)', { exact: true })).toHaveCount(0);
+      await expect(rebootButton).toBeEnabled();
+
+      const followUp = await ready();
+      expect(followUp.reboot_requested).toBeUndefined();
+      errs.assertClean();
+    } finally {
+      await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
+    }
+  });
+
   test('pending image is labeled for on-demand pinning and shown in Selection Preview', async ({ page, request }) => {
     const errs = trackErrors(page);
     const mac = '52:54:00:aa:bb:43';
