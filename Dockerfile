@@ -78,10 +78,10 @@ RUN go build -trimpath -o /fastfarm ./cmd/fastfarm
 # root, not discovery/). packaging/check-discovery-drift.sh diffs the region
 # between the markers against the frozen file on every CI run; if the frozen
 # recipe changes, reconcile this stage — never edit the frozen file.
-FROM public.ecr.aws/docker/library/alpine:3.20 AS discovery
+FROM public.ecr.aws/docker/library/alpine:3.23 AS discovery
 
 # BEGIN frozen discovery recipe
-RUN apk add --no-cache cpio gzip linux-lts
+RUN apk add --no-cache cpio gzip linux-lts linux-firmware-none linux-firmware-rtl_nic linux-firmware-tigon
 
 COPY discovery/init discovery/scan.sh discovery/fastfarm-ready.sh discovery/default.script /discovery/
 
@@ -122,16 +122,19 @@ RUN set -eux; \
     cp /discovery/init /discovery/scan.sh /discovery/fastfarm-ready.sh \
         /initramfs/; \
     chmod +x /initramfs/init /initramfs/scan.sh /initramfs/fastfarm-ready.sh \
-        /initramfs/usr/share/udhcpc/default.script
+        /initramfs/usr/share/udhcpc/default.script; \
+    if [ -d /lib/firmware ]; then \
+        mkdir -p /initramfs/lib/firmware; \
+        cp -R /lib/firmware/. /initramfs/lib/firmware/; \
+    fi
 
-# Stage the NIC + NVMe kernel-module closure (virtio, e1000e, igb, r8169,
-# ixgbe, tg3, NVMe) so the Discovery OS can bring up DHCP on hardware whose
-# driver is a module. Best effort: the module set varies per arch (and some
-# drivers may be built into the kernel), so a seed that is absent from
-# modules.dep is skipped, never fatal. Alpine 3.20 compresses modules
-# (.ko.gz); busybox modprobe/depmod handle gzip in userspace, so they are
-# staged as-is together with the package-shipped modules.dep +
-# modules.builtin (modprobe reads both; no depmod re-run at boot).
+# Stage the NIC + NVMe kernel-module closure so the Discovery OS can bring up
+# DHCP on hardware whose driver is a module. Required seeds fail the build if
+# they are absent from both modules.dep and modules.builtin; extended NIC seeds
+# are best effort because igc and atlantic are x86_64-only in Alpine 3.23.
+# Alpine 3.23 compresses modules (.ko.gz); busybox modprobe/depmod handle gzip
+# in userspace, so they are staged as-is together with the package-shipped
+# modules.dep + modules.builtin (modprobe reads both; no depmod re-run at boot).
 RUN set -e; \
     kv=""; \
     for d in /lib/modules/*; do \
@@ -146,10 +149,24 @@ RUN set -e; \
         2>/dev/null || true; \
     : > /tmp/ff-mods.lines; \
     for m in af_packet virtio virtio_ring virtio_pci virtio_net virtio_blk e1000e igb \
-        r8169 ixgbe tg3 nvme; do \
+        r8169 ixgbe mlx5_core nvme; do \
         line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
-        [ -n "$line" ] || continue; \
-        printf '%s\n' "$line" >> /tmp/ff-mods.lines; \
+        if [ -z "$line" ]; then \
+            if grep -Eq "/$m\.ko" "$moddir/modules.builtin"; then \
+                echo "required module $m is built into the kernel"; \
+            else \
+                echo "required module $m not in modules.dep or modules.builtin" >&2; \
+                exit 1; \
+            fi; \
+        else \
+            printf '%s\n' "$line" >> /tmp/ff-mods.lines; \
+        fi; \
+    done; \
+    for m in igc i40e ice tg3 bnxt_en bnx2x atlantic; do \
+        line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+        if [ -n "$line" ]; then \
+            printf '%s\n' "$line" >> /tmp/ff-mods.lines; \
+        fi; \
     done; \
     while read -r line; do \
         for f in $line; do \

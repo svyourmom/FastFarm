@@ -42,7 +42,7 @@
 #   - shell variables in RUN bodies use a single $ (buildah does not
 #     re-quote the body before /bin/sh sees it; no $$ escaping)
 
-FROM public.ecr.aws/docker/library/alpine:3.20
+FROM public.ecr.aws/docker/library/alpine:3.23
 
 # Runtime packages for the target image plus the build-time tools needed to
 # assemble the netboot initramfs:
@@ -76,7 +76,7 @@ RUN set -e; \
 	printf '%s\n' "$kv" > /tmp/kver; \
 	ssh-keygen -A
 
-# Root account + sshd: key-only auth for root. Alpine 3.20 ships root with a
+# Root account + sshd: key-only auth for root. Alpine 3.23 ships root with a
 # `*` password field (no password login), but normalize whatever is there to
 # `*` so a locked (`!`) or empty field can never sneak in, then pin sshd to
 # pubkey-only. fastfarm-ready injects the operator key (FF_SSH_PUBKEY kernel
@@ -118,18 +118,22 @@ RUN set -e; \
 	cp /bin/busybox /stage/bin/busybox; \
 	cd /stage/bin; \
 	for applet in sh mount umount mknod modprobe insmod losetup switch_root \
-		udhcpc wget dmesg tail cat grep cut tr hostname halt ifconfig route \
+		udhcpc wget dmesg tail cat grep cut tr hostname halt ifconfig ip route \
 		mkdir rm cp ln sleep echo ls chmod uname dirname basename readlink \
 		sync poweroff reboot; do \
 		ln -s busybox "$applet"; \
 	done; \
 	cp /lib/ld-musl-*.so.1 /stage/lib/; \
+	if [ -d /lib/firmware ]; then \
+		mkdir -p /stage/lib/firmware; \
+		cp -R /lib/firmware/. /stage/lib/firmware/; \
+	fi; \
 	cp /etc/ssl/certs/ca-certificates.crt /stage/etc/ssl/certs/; \
 	: > /stage/etc/resolv.conf; \
 	cd /
 
 # /init — netboot PID 1. This Containerfile is the only copy; edit here.
-RUN printf '%s\n' '#!/bin/sh' '# /init — FastFarm netboot initramfs PID 1.' '#' '# Boot flow:' '#   1. mount the pseudo-filesystems and load the storage + NIC kernel modules' '#   2. take a DHCP lease on the first NIC that answers (udhcpc)' '#   3. fetch rootfs=<url> (kernel arg set by the iPXE script, see' '#      internal/pxe/ipxe.go) into tmpfs with busybox wget' '#   4. mount it read-only (loop + squashfs) and stack a tmpfs-backed' '#      overlayfs on top so the image stays writable for this boot' '#   5. switch_root into the image /sbin/init' '#' '# Any hard failure prints a loud banner plus diagnostics and drops to a' '# console shell (or halts), so a broken node is never silent.' '# POSIX sh / BusyBox ash only. No single-quote characters in this file: the' '# Containerfile embeds it via single-quoted printf arguments.' '' 'export PATH=/bin:/sbin' '' 'fail_boot() {' '	echo ""' '	echo "============================================================"' '	echo "  FASTFARM NETBOOT FAILED"' '	echo "  reason: $1"' '	echo "============================================================"' '	dmesg 2>/dev/null | tail -n 20' '	echo "--- network interfaces ---"' '	cat /proc/net/dev 2>/dev/null' '	echo ""' '	if [ -e /dev/console ]; then' '		echo "dropping to debug shell on /dev/console"' '		exec sh </dev/console' '	fi' '	halt -f' '}' '' 'cmdline_arg() {' '	tr " " "\n" < /proc/cmdline 2>/dev/null |' '		grep "^$1=" | tail -n 1 | cut -d= -f2-' '}' '' 'hostname fastfarm-netboot 2>/dev/null || true' '' '# Pseudo-filesystems. devtmpfs may already be mounted by the kernel' '# (CONFIG_DEVTMPFS_MOUNT), so every mount is guarded.' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' '' '# /tmp must be real tmpfs, not the initramfs rootfs: overlayfs refuses the' '# rootfs as upperdir/workdir, and the squashfs download plus the overlay' '# lower/upper/work dirs all live under /tmp. size=80% leaves headroom for' '# the downloaded rootfs on memory-backed storage.' 'mount -t tmpfs -o size=80% tmpfs /tmp || fail_boot "cannot mount tmpfs on /tmp"' '' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' '# Storage stack: hard requirements for the rootfs mount.' 'modprobe loop || fail_boot "cannot load loop module"' 'modprobe squashfs || fail_boot "cannot load squashfs module"' 'modprobe overlay || fail_boot "cannot load overlay module"' '' '# NIC + DHCP drivers: best effort (the driver may be built in or already bound).' 'for drv in af_packet e1000e r8169 ixgbe virtio_net virtio_pci virtio_blk virtio; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'rootfs_url=$(cmdline_arg rootfs)' '[ -n "$rootfs_url" ] || fail_boot "no rootfs=<url> kernel argument"' '' '# DHCP: first NIC that gets a lease wins. FF_SKIP_NET=1 keeps a manually' '# configured interface (static-IP nodes, test harnesses).' 'if [ "$(cmdline_arg FF_SKIP_NET)" = "1" ]; then' '	echo "FF_SKIP_NET=1: skipping DHCP"' 'else' '	lease=0' '	for nicdir in /sys/class/net/*; do' '		[ -d "$nicdir" ] || continue' '		nic=${nicdir##*/}' '		[ "$nic" = "lo" ] && continue' '		echo "trying DHCP on $nic"' '		if udhcpc -i "$nic" -n -q -t 5 -s /usr/share/udhcpc/default.script; then' '			lease=1' '			break' '		fi' '	done' '	[ "$lease" = "1" ] || fail_boot "no DHCP lease on any NIC"' 'fi' '' 'echo "fetching $rootfs_url"' 'wget -T 120 -O /tmp/rootfs.squashfs "$rootfs_url" ||' '	fail_boot "wget failed for $rootfs_url"' '[ -s /tmp/rootfs.squashfs ] || fail_boot "downloaded rootfs is empty"' '' '[ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0' 'losetup /dev/loop0 /tmp/rootfs.squashfs || fail_boot "losetup failed"' 'mkdir -p /tmp/ro /tmp/work/upper /tmp/work/work /newroot' 'mount -t squashfs -o ro /dev/loop0 /tmp/ro ||' '	fail_boot "squashfs mount failed"' 'mount -t overlay overlay \' '	-o lowerdir=/tmp/ro,upperdir=/tmp/work/upper,workdir=/tmp/work/work \' '	/newroot || fail_boot "overlay mount failed"' '[ -x /newroot/sbin/init ] || fail_boot "image has no executable /sbin/init"' '' 'echo "switching root into the FastFarm image"' 'exec switch_root /newroot /sbin/init' 'fail_boot "switch_root failed"' > /stage/init
+RUN printf '%s\n' '#!/bin/sh' '# /init — FastFarm netboot initramfs PID 1.' '#' '# Boot flow:' '#   1. mount the pseudo-filesystems and load the storage + NIC kernel modules' '#   2. take a DHCP lease using boot-MAC/carrier priority (udhcpc)' '#   3. fetch rootfs=<url> (kernel arg set by the iPXE script, see' '#      internal/pxe/ipxe.go) into tmpfs with busybox wget' '#   4. mount it read-only (loop + squashfs) and stack a tmpfs-backed' '#      overlayfs on top so the image stays writable for this boot' '#   5. switch_root into the image /sbin/init' '#' '# Any hard failure prints a loud banner plus diagnostics and drops to a' '# console shell (or halts), so a broken node is never silent.' '# POSIX sh / BusyBox ash only. No single-quote characters in this file: the' '# Containerfile embeds it via single-quoted printf arguments.' '' 'export PATH=/bin:/sbin' '' 'fail_boot() {' '	echo ""' '	echo "============================================================"' '	echo "  FASTFARM NETBOOT FAILED"' '	echo "  reason: $1"' '	echo "============================================================"' '	dmesg 2>/dev/null | tail -n 20' '	echo "--- network interfaces ---"' '	cat /proc/net/dev 2>/dev/null' '	echo ""' '	if [ -e /dev/console ]; then' '		echo "dropping to debug shell on /dev/console"' '		exec sh </dev/console' '	fi' '	halt -f' '}' '' 'cmdline_arg() {' '	tr " " "\n" < /proc/cmdline 2>/dev/null |' '		grep "^$1=" | tail -n 1 | cut -d= -f2-' '}' '' 'normalize_mac() {' '	m=$(printf "%s" "$1" | tr "[:upper:]" "[:lower:]" | tr -d " ")' '	case "$m" in' '		01-*) m=${m#01-} ;;' '	esac' '	case "$m" in' '		*-*) m=$(printf "%s" "$m" | tr "-" ":") ;;' '	esac' '	printf "%s" "$m"' '}' '' 'hostname fastfarm-netboot 2>/dev/null || true' '' '# Pseudo-filesystems. devtmpfs may already be mounted by the kernel' '# (CONFIG_DEVTMPFS_MOUNT), so every mount is guarded.' 'mount -t proc proc /proc 2>/dev/null || true' 'mount -t sysfs sysfs /sys 2>/dev/null || true' 'mount -t devtmpfs devtmpfs /dev 2>/dev/null || true' 'mount -t devpts devpts /dev/pts 2>/dev/null || true' '' '# /tmp must be real tmpfs, not the initramfs rootfs: overlayfs refuses the' '# rootfs as upperdir/workdir, and the squashfs download plus the overlay' '# lower/upper/work dirs all live under /tmp. size=80% leaves headroom for' '# the downloaded rootfs on memory-backed storage.' 'mount -t tmpfs -o size=80% tmpfs /tmp || fail_boot "cannot mount tmpfs on /tmp"' '' '[ -e /dev/null ] || mknod -m 666 /dev/null c 1 3' '[ -e /dev/console ] || mknod -m 666 /dev/console c 5 1' '' '# Storage stack: hard requirements for the rootfs mount.' 'modprobe loop || fail_boot "cannot load loop module"' 'modprobe squashfs || fail_boot "cannot load squashfs module"' 'modprobe overlay || fail_boot "cannot load overlay module"' '' '# NIC + DHCP drivers: best effort (the driver may be built in or already bound).' 'for drv in af_packet virtio_net virtio_pci virtio_blk virtio virtio_ring e1000e igb igc r8169 ixgbe i40e ice tg3 bnxt_en bnx2x mlx5_core atlantic; do' '	modprobe "$drv" 2>/dev/null || true' 'done' '' 'rootfs_url=$(cmdline_arg rootfs)' '[ -n "$rootfs_url" ] || fail_boot "no rootfs=<url> kernel argument"' '' '# DHCP: boot MAC first, then carrier-up NICs, then remaining NICs.' '# FF_SKIP_NET=1 keeps a manually configured interface (static-IP nodes).' 'if [ "$(cmdline_arg FF_SKIP_NET)" = "1" ]; then' '	echo "FF_SKIP_NET=1: skipping DHCP"' 'else' '	nics=""' '	for nicdir in /sys/class/net/*; do' '		[ -d "$nicdir" ] || continue' '		nic=${nicdir##*/}' '		[ "$nic" = "lo" ] && continue' '		nics="${nics}${nics:+ }$nic"' '		ifconfig "$nic" up 2>/dev/null || ip link set "$nic" up 2>/dev/null || true' '	done' '' '	boot_mac="${FF_BOOT_MAC:-${FF_MAC:-}}"' '	if [ -z "$boot_mac" ]; then' '		boot_mac=$(cmdline_arg FF_MAC)' '	fi' '	if [ -z "$boot_mac" ]; then' '		boot_mac=$(cmdline_arg BOOTIF)' '	fi' '	boot_mac=$(normalize_mac "$boot_mac")' '' '	if [ -n "$nics" ]; then' '		waited=0' '		while [ "$waited" -lt 2 ]; do' '			carrier_seen=0' '			for name in $nics; do' '				carrier=$(cat "/sys/class/net/$name/carrier" 2>/dev/null || true)' '				if [ "$carrier" = "1" ]; then' '					carrier_seen=1' '					break' '				fi' '			done' '			[ "$carrier_seen" = "1" ] && break' '			sleep 1' '			waited=$((waited + 1))' '		done' '	fi' '' '	try_order=""' '	for name in $nics; do' '		mac=$(normalize_mac "$(cat "/sys/class/net/$name/address" 2>/dev/null || true)")' '		if [ -n "$boot_mac" ] && [ "$mac" = "$boot_mac" ]; then' '			try_order="${try_order}${try_order:+ }$name"' '		fi' '	done' '	for name in $nics; do' '		case " $try_order " in' '			*" $name "*) continue ;;' '		esac' '		carrier=$(cat "/sys/class/net/$name/carrier" 2>/dev/null || true)' '		if [ "$carrier" = "1" ]; then' '			try_order="${try_order}${try_order:+ }$name"' '		fi' '	done' '	for name in $nics; do' '		case " $try_order " in' '			*" $name "*) continue ;;' '		esac' '		try_order="${try_order}${try_order:+ }$name"' '	done' '' '	lease=0' '	for name in $try_order; do' '		echo "trying DHCP on $name"' '		if udhcpc -i "$name" -n -q -t 5 -s /usr/share/udhcpc/default.script; then' '			lease=1' '			break' '		fi' '	done' '	[ "$lease" = "1" ] || fail_boot "no DHCP lease on any NIC"' 'fi' '' 'echo "fetching $rootfs_url"' 'wget -T 120 -O /tmp/rootfs.squashfs "$rootfs_url" ||' '	fail_boot "wget failed for $rootfs_url"' '[ -s /tmp/rootfs.squashfs ] || fail_boot "downloaded rootfs is empty"' '' '[ -e /dev/loop0 ] || mknod /dev/loop0 b 7 0' 'losetup /dev/loop0 /tmp/rootfs.squashfs || fail_boot "losetup failed"' 'mkdir -p /tmp/ro /tmp/work/upper /tmp/work/work /newroot' 'mount -t squashfs -o ro /dev/loop0 /tmp/ro ||' '	fail_boot "squashfs mount failed"' 'mount -t overlay overlay \' '	-o lowerdir=/tmp/ro,upperdir=/tmp/work/upper,workdir=/tmp/work/work \' '	/newroot || fail_boot "overlay mount failed"' '[ -x /newroot/sbin/init ] || fail_boot "image has no executable /sbin/init"' '' 'echo "switching root into the FastFarm image"' 'exec switch_root /newroot /sbin/init' 'fail_boot "switch_root failed"' > /stage/init
 RUN chmod 755 /stage/init
 
 # udhcpc event script for the initramfs copy of udhcpc (the -s flag in
@@ -142,24 +146,25 @@ RUN chmod 755 /stage/usr/share/udhcpc/default.script
 # depmod -b / <kver> regenerates /lib/modules/<kver>/modules.dep (it scans
 # the whole tree; names in it are paths relative to that directory, each
 # line the module key plus its full transitive dependency closure). We
-# collect the lines for every seed module, copy the referenced module files
-# preserving their layout (busybox modprobe resolves dependencies relative
-# to /lib/modules/$(uname -r)), and install modules.dep + modules.builtin
-# verbatim — no depmod re-run in the initramfs. Alpine 3.20's linux-lts
-# ships every module gzip-compressed (.ko.gz, CONFIG_MODULE_COMPRESS_GZIP):
-# busybox depmod/modprobe handle gzip in userspace (busybox modprobe
-# gunzips a module in memory when finit_module rejects it), so the .ko.gz
-# files are staged as-is. A seed missing from modules.dep is only fatal when
-# it is also absent from modules.builtin (built into the kernel): a bricked
-# netboot is worse than a failed build.
+# collect the lines for every required seed and best-effort NIC seed, copy the
+# referenced module files preserving their layout (busybox modprobe resolves
+# dependencies relative to /lib/modules/$(uname -r)), and install modules.dep +
+# modules.builtin verbatim — no depmod re-run in the initramfs. Alpine 3.23's
+# linux-lts ships every module gzip-compressed (.ko.gz,
+# CONFIG_MODULE_COMPRESS_GZIP): busybox depmod/modprobe handle gzip in userspace
+# (busybox modprobe gunzips a module in memory when finit_module rejects it), so
+# the .ko.gz files are staged as-is. A required seed missing from modules.dep is
+# fatal only when it is also absent from modules.builtin (built into the kernel);
+# extended NIC seeds are skipped when absent on the target architecture.
 RUN set -e; \
 	kv="$(cat /tmp/kver)"; \
 	depmod -b / "$kv"; \
 	moddir="/lib/modules/$kv"; \
 	test -f "$moddir/modules.dep"; \
 	test -f "$moddir/modules.builtin"; \
+	mkdir -p "/stage/lib/modules/$kv"; \
 	: > /tmp/seeds.lines; \
-	for m in af_packet loop squashfs overlay virtio_ring virtio virtio_pci virtio_net e1000e r8169 ixgbe; do \
+	for m in af_packet loop squashfs overlay virtio_ring virtio virtio_pci virtio_net e1000e igb r8169 ixgbe mlx5_core; do \
 		line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
 		if [ -z "$line" ]; then \
 			if grep -Eq "/$m\.ko" "$moddir/modules.builtin"; then \
@@ -170,6 +175,12 @@ RUN set -e; \
 			exit 1; \
 		fi; \
 		printf '%s\n' "$line" >> /tmp/seeds.lines; \
+	done; \
+	for m in igc i40e ice tg3 bnxt_en bnx2x atlantic; do \
+		line="$(grep -E "/$m\.ko(\.(gz|xz|zst))?:" "$moddir/modules.dep" || true)"; \
+		if [ -n "$line" ]; then \
+			printf '%s\n' "$line" >> /tmp/seeds.lines; \
+		fi; \
 	done; \
 	while read -r line; do \
 		for f in $line; do \

@@ -149,6 +149,130 @@ func runScript(t *testing.T, script string, env ...string) (*exec.Cmd, []byte) {
 	return cmd, out
 }
 
+type initNICFixture struct {
+	name    string
+	mac     string
+	carrier string
+}
+
+func writeInitTestFile(t *testing.T, root, rel, content string) {
+	t.Helper()
+	path := filepath.Join(root, rel)
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeInitTestExecutable(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.WriteFile(path, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// initDHCPOrder runs the real init script with a synthetic proc/sys tree and
+// records the interfaces passed to udhcpc. All network commands are stubs so
+// the test never touches the host's interfaces or DHCP configuration.
+func initDHCPOrder(t *testing.T, cmdline, macEnv, mac string, nics []initNICFixture) []string {
+	t.Helper()
+	root := t.TempDir()
+	writeFixture(t, root)
+	writeInitTestFile(t, root, "proc/cmdline", cmdline)
+	for _, nic := range nics {
+		writeInitTestFile(t, root, "sys/class/net/"+nic.name+"/address", nic.mac+"\n")
+		writeInitTestFile(t, root, "sys/class/net/"+nic.name+"/carrier", nic.carrier+"\n")
+	}
+
+	bin := filepath.Join(root, "bin")
+	if err := os.MkdirAll(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"ifconfig", "ip", "modprobe", "sleep", "hostname"} {
+		writeInitTestExecutable(t, filepath.Join(bin, name), "#!/bin/sh\nexit 0\n")
+	}
+	writeInitTestExecutable(t, filepath.Join(bin, "mount"), "#!/bin/sh\nexit 1\n")
+	dhcpLog := filepath.Join(root, "dhcp.log")
+	writeInitTestExecutable(t, filepath.Join(bin, "udhcpc"), `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "-i" ]; then
+        shift
+        printf "%s\n" "$1" >> "$FF_TEST_DHCP_LOG"
+        break
+    fi
+    shift
+done
+exit 1
+`)
+
+	env := []string{
+		"FIXTURE_ROOT=" + root,
+		"PATH=" + bin + string(os.PathListSeparator) + os.Getenv("PATH"),
+		"FF_TEST_DHCP_LOG=" + dhcpLog,
+		"FF_SERVER=",
+		"FF_SKIP_NET=0",
+		"FF_NO_REBOOT=1",
+		"FF_MAX_ATTEMPTS=1",
+		"FF_DELAY_BASE=0",
+		"FF_NO_IMAGE_WAIT=0",
+		"FF_MAC=",
+		"FF_BOOT_MAC=",
+	}
+	if macEnv != "" {
+		env = append(env, macEnv+"="+mac)
+	}
+	runScript(t, "init", env...)
+
+	data, err := os.ReadFile(dhcpLog)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.Fields(string(data))
+}
+
+func TestInitDHCPPrioritizesBootMACAndCarrier(t *testing.T) {
+	requireLinux(t)
+	nics := []initNICFixture{
+		{name: "eth0", mac: "52:54:00:aa:bb:01", carrier: "1"},
+		{name: "eth1", mac: "52:54:00:aa:bb:02", carrier: "0"},
+		{name: "eth2", mac: "52:54:00:aa:bb:03", carrier: "1"},
+		{name: "eth3", mac: "52:54:00:aa:bb:04", carrier: "0"},
+	}
+	tests := []struct {
+		name    string
+		cmdline string
+		macEnv  string
+		mac     string
+		want    string
+	}{
+		{
+			name:    "BOOTIF match precedes carrier",
+			cmdline: "BOOTIF=01-52-54-00-AA-BB-02 console=ttyS0\n",
+			want:    "eth1 eth0 eth2 eth3",
+		},
+		{
+			name:    "FF_MAC match is deduplicated",
+			cmdline: "console=ttyS0\n",
+			macEnv:  "FF_MAC",
+			mac:     "52-54-00-AA-BB-03",
+			want:    "eth2 eth0 eth1 eth3",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := initDHCPOrder(t, tt.cmdline, tt.macEnv, tt.mac, nics)
+			if strings.Join(got, " ") != tt.want {
+				t.Fatalf("DHCP order = %q, want %q", strings.Join(got, " "), tt.want)
+			}
+		})
+	}
+}
+
 func TestInitPostsCheckin(t *testing.T) {
 	root := t.TempDir()
 	writeFixture(t, root)

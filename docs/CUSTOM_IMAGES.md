@@ -60,7 +60,7 @@ Every custom image receives these parameters on `/proc/cmdline` (and as PID 1 en
 ## 3. Image Runtime Contracts (Required for Every Custom Image)
 
 A custom image conforms to FastFarm when it fulfills all four contracts below. Working, live-verified reference recipes are available in:
-- [`packaging/default-image/Containerfile`](../packaging/default-image/Containerfile) & [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh) (built-in Alpine 3.20 starter image)
+- [`packaging/default-image/Containerfile`](../packaging/default-image/Containerfile) & [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh) (built-in Alpine 3.23 starter image)
 - **[svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)** (ready-to-connect Git repository shipping live-verified `alpine-compute`, **`ubuntu-24.04`** LTS with `linux-image-generic` + real `systemd`, and direct-framebuffer `doom` recipes)
 
 ### 3.1 Netboot Initramfs Contract (`/boot/initramfs-*` or `/boot/initrd*`)
@@ -69,7 +69,7 @@ The initramfs extracted into `initrd.img` MUST:
 2. **Load required kernel modules** (or have them built into the kernel):
    - Storage/mount stack: `loop`, `squashfs`, `overlay`
    - DHCP raw-socket protocol: `af_packet` *(loadable module on Alpine `linux-lts`; without it `udhcpc` fails with `AF_PACKET: Address family not supported by protocol`)*
-   - Target NIC drivers (e.g. `virtio_net`, `virtio_pci`, `e1000e`, `igb`, `ixgbe`, `r8169`, `tg3`, plus any required NIC firmware blobs)
+   - Target NIC drivers (e.g. `virtio_net`, `virtio_pci`, `e1000e`, `igb`, `igc`, `ixgbe`, `r8169`, `tg3`, `mlx5_core`, `i40e`, `ice`, `bnxt_en`, `atlantic`, plus any required NIC firmware blobs). Stage needed `/lib/firmware` blobs into the initramfs (including compressed `rtl_nic` and `tigon` blobs) when the driver requires external firmware.
    - Dynamic loader if using dynamically linked BusyBox (e.g. `/lib/ld-musl-*.so.1` on Alpine).
 3. **Acquire a network lease**: Bring each non-loopback NIC up (including on `udhcpc` `deconfig` events!) and obtain an IPv4 address via DHCP (unless an opt-out arg like `FF_SKIP_NET=1` is set).
 4. **Fetch & Mount `rootfs=<url>`**:

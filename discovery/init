@@ -3,8 +3,8 @@
 #
 # Boot flow (docs/DESIGN_SPEC.md §3 "Discovery OS"):
 #   1. mount the pseudo-filesystems and bring up loopback
-#   2. best-effort load the staged NIC/NVMe modules, then acquire DHCP on
-#      the first non-loopback NIC (udhcpc; the event script
+#   2. best-effort load the staged NIC/NVMe modules, then acquire DHCP using
+#      boot-MAC, carrier, and fallback NIC priority (udhcpc; the event script
 #      /usr/share/udhcpc/default.script configures address, route and
 #      resolv.conf from the lease)
 #   3. run scan.sh and POST the JSON to /api/v1/checkin with exponential
@@ -29,7 +29,7 @@
 #   FF_NO_IMAGE_RETRY_DELAY
 #                    first poll delay while waiting for an image assignment
 #                    in seconds (default 5; doubles each poll, capped at 30)
-#   FIXTURE_ROOT     passed through to scan.sh (test hook)
+#   FIXTURE_ROOT     redirect proc/sys reads for scan.sh and network tests
 
 set -u
 
@@ -37,6 +37,9 @@ PATH="${PATH:-/bin:/sbin:/usr/bin:/usr/sbin}:/bin:/sbin:/usr/bin:/usr/sbin"
 export PATH
 
 SCRIPT_DIR=$(dirname "$0")
+ROOT="${FIXTURE_ROOT:-}"
+PROC_ROOT="$ROOT/proc"
+SYS_ROOT="$ROOT/sys"
 
 # ------------------------------------------------- 1. pseudo-filesystems
 
@@ -55,11 +58,26 @@ fi
 rm -f /tmp/.ff-tmpfs-probe 2>/dev/null || true
 hostname fastfarm-discovery 2>/dev/null || true
 
-# Resolve FF_SERVER from the environment, else from /proc/cmdline (mounted above).
+cmdline_arg() {
+    tr ' ' '\n' <"$PROC_ROOT/cmdline" 2>/dev/null |
+        grep "^$1=" | tail -n 1 | cut -d= -f2-
+}
+
+normalize_mac() {
+    m=$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -d ' ')
+    case "$m" in
+        01-*) m=${m#01-} ;;
+    esac
+    case "$m" in
+        *-*) m=$(printf '%s' "$m" | tr '-' ':') ;;
+    esac
+    printf '%s' "$m"
+}
+
+# Resolve FF_SERVER from the environment, else from the kernel command line.
 server="${FF_SERVER:-}"
 if [ -z "$server" ]; then
-    server=$(tr ' ' '\n' < /proc/cmdline 2>/dev/null |
-        grep '^FF_SERVER=' | tail -n 1 | cut -d= -f2-)
+    server=$(cmdline_arg FF_SERVER)
 fi
 case "$server" in
     http://* | https://*) base="$server" ;;
@@ -77,19 +95,86 @@ if [ "${FF_SKIP_NET:-0}" != "1" ]; then
     # initramfs at build time (modules.dep + modules.builtin ship with it).
     # Missing modules are fine — the driver may be built into the kernel or
     # already bound; busybox modprobe resolves .ko.gz in userspace.
-    for drv in af_packet virtio_net virtio_pci virtio_blk virtio virtio_ring e1000e igb \
-        r8169 ixgbe tg3 nvme; do
+    for drv in af_packet virtio_net virtio_pci virtio_blk virtio virtio_ring e1000e igb igc \
+        r8169 ixgbe i40e ice tg3 bnxt_en bnx2x mlx5_core atlantic nvme; do
         modprobe "$drv" 2>/dev/null || true
     done
 
+    # Bring every non-loopback NIC up before waiting for carrier. Keeping the
+    # interface list in sysfs order makes the fallback order deterministic.
+    nics=""
     nic_found=0
-    lease_ok=0
-    for path in /sys/class/net/*; do
+    for path in "$SYS_ROOT"/class/net/*; do
         [ -d "$path" ] || continue
         name=${path##*/}
         [ "$name" = "lo" ] && continue
         nic_found=1
+        nics="${nics}${nics:+ }$name"
         ifconfig "$name" up 2>/dev/null || ip link set "$name" up 2>/dev/null || true
+    done
+
+    # The boot MAC wins over link state. Environment overrides take precedence
+    # over kernel arguments; BOOTIF uses iPXE's 01- hex-dash representation.
+    boot_mac="${FF_BOOT_MAC:-${FF_MAC:-}}"
+    if [ -z "$boot_mac" ]; then
+        boot_mac=$(cmdline_arg FF_MAC)
+    fi
+    if [ -z "$boot_mac" ]; then
+        boot_mac=$(cmdline_arg BOOTIF)
+    fi
+    boot_mac=$(normalize_mac "$boot_mac")
+
+    # Give slow carriers up to two seconds to appear, but never delay a NIC
+    # that already has carrier. This bounds the settle time on multi-port servers.
+    if [ "$nic_found" = "1" ]; then
+        waited=0
+        while [ "$waited" -lt 2 ]; do
+            carrier_seen=0
+            # shellcheck disable=SC2086
+            for name in $nics; do
+                carrier=$(cat "$SYS_ROOT/class/net/$name/carrier" 2>/dev/null || true)
+                if [ "$carrier" = "1" ]; then
+                    carrier_seen=1
+                    break
+                fi
+            done
+            [ "$carrier_seen" = "1" ] && break
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
+
+    # Build a deduplicated try order: boot MAC, then carrier-up NICs, then all
+    # remaining NICs as a fallback for virtual or slow-carrier interfaces.
+    try_order=""
+    # shellcheck disable=SC2086
+    for name in $nics; do
+        mac=$(normalize_mac "$(cat "$SYS_ROOT/class/net/$name/address" 2>/dev/null || true)")
+        if [ -n "$boot_mac" ] && [ "$mac" = "$boot_mac" ]; then
+            try_order="${try_order}${try_order:+ }$name"
+        fi
+    done
+    # shellcheck disable=SC2086
+    for name in $nics; do
+        case " $try_order " in
+            *" $name "*) continue ;;
+        esac
+        carrier=$(cat "$SYS_ROOT/class/net/$name/carrier" 2>/dev/null || true)
+        if [ "$carrier" = "1" ]; then
+            try_order="${try_order}${try_order:+ }$name"
+        fi
+    done
+    # shellcheck disable=SC2086
+    for name in $nics; do
+        case " $try_order " in
+            *" $name "*) continue ;;
+        esac
+        try_order="${try_order}${try_order:+ }$name"
+    done
+
+    lease_ok=0
+    # shellcheck disable=SC2086
+    for name in $try_order; do
         echo "fastfarm: trying DHCP on $name" >&2
         # Try each NIC briefly; the first one to get a lease wins.
         if udhcpc -i "$name" -n -q -t 5 \
@@ -100,7 +185,7 @@ if [ "${FF_SKIP_NET:-0}" != "1" ]; then
         fi
     done
     if [ "$nic_found" = "0" ]; then
-        echo "fastfarm: WARNING no non-loopback NICs found in /sys/class/net" >&2
+        echo "fastfarm: WARNING no non-loopback NICs found in $SYS_ROOT/class/net" >&2
     elif [ "$lease_ok" = "0" ]; then
         echo "fastfarm: WARNING no DHCP lease obtained on any NIC" >&2
     fi

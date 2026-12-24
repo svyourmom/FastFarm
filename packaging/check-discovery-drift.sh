@@ -51,13 +51,22 @@ grep -q "$BEGIN_MARKER" "$ROOT_DOCKERFILE" ||
 grep -q "$END_MARKER" "$ROOT_DOCKERFILE" ||
     fail "no '$END_MARKER' marker in $ROOT_DOCKERFILE"
 
+# The builder and inlined discovery stages must use the same base image
+# reference verbatim. Keep this check independent of the Alpine release tag.
+frozen_base=$(awk '/^FROM .* AS builder$/ { print $2; exit }' "$FROZEN_RECIPE")
+root_base=$(awk '/^FROM .* AS discovery$/ { print $2; exit }' "$ROOT_DOCKERFILE")
+[ -n "$frozen_base" ] || fail "no 'FROM <ref> AS builder' line in $FROZEN_RECIPE"
+[ -n "$root_base" ] || fail "no 'FROM <ref> AS discovery' line in $ROOT_DOCKERFILE"
+[ "$frozen_base" = "$root_base" ] ||
+    fail "base image mismatch: $FROZEN_RECIPE uses $frozen_base, $ROOT_DOCKERFILE uses $root_base"
+
 # Extract the frozen recipe body: everything from the builder stage's FROM
 # up to (not including) the final FROM scratch.
 frozen_body() {
     awk '
-        /^FROM .*alpine:3\.20 AS builder$/ { inblock = 1; next }
-        /^FROM scratch$/                 { inblock = 0 }
-        inblock                          { print }
+        /^FROM .* AS builder$/ { inblock = 1; next }
+        /^FROM scratch$/       { inblock = 0 }
+        inblock                { print }
     ' "$FROZEN_RECIPE"
 }
 

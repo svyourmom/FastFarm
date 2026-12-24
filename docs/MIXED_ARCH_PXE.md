@@ -218,6 +218,11 @@ the PXE page for missing Discovery/default bundles.
   **`default-arm64`**, seeded from the per-arch bundles (or built natively
   when no bundle is present). On upgrade from a pre-mixed-arch release the
   legacy `default` row is migrated onto `default-<arch>` automatically.
+- **Grace Blackwell / DGX Spark (`arm64`)**: Discovery OS and
+  `default-arm64` use Alpine 3.23 / Linux 6.18 LTS with `r8169` and staged
+  `rtl_nic` firmware for RTL8127, plus `mlx5_core` for ConnectX-7/8 and
+  BlueField-3. `atlantic` is `x86_64`-only in stock Alpine `linux-lts`, so it
+  is staged best effort and skipped on `arm64`.
 - **Custom images built from a `Containerfile` are host-native only**: the
   builder runs inside the FastFarm container, so an `x86_64` host produces
   `x86_64` images and an `arm64` host produces `arm64` images. It cannot
