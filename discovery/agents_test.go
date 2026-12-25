@@ -966,6 +966,9 @@ func runScriptExpectStatusTimeout(t *testing.T, timeout time.Duration, script st
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", script)
+	// Do not hang in CombinedOutput waiting on an orphaned background child
+	// (such as fastfarm-ready.sh) if the parent script times out.
+	cmd.WaitDelay = time.Second
 	cmd.Env = append(os.Environ(), env...)
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
@@ -1323,6 +1326,17 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 	}
 }
 
+func symlinkHostTool(t *testing.T, binDir, name string) {
+	t.Helper()
+	path, err := exec.LookPath(name)
+	if err != nil {
+		t.Fatalf("%s not found on host PATH: %v", name, err)
+	}
+	if err := os.Symlink(path, filepath.Join(binDir, name)); err != nil {
+		t.Fatalf("symlink %s: %v", name, err)
+	}
+}
+
 func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 	t.Run("missing binary fails before kubeconfig wait", func(t *testing.T) {
 		cs := newClusterTestServer(t,
@@ -1334,6 +1348,10 @@ func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 		if err := os.MkdirAll(bin, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		// Keep wget reachable when PATH is narrowed to /usr/bin:/bin (e.g.
+		// Homebrew on macOS installs wget under /opt/homebrew/bin) without
+		// exposing any host-installed k3s binary from that directory.
+		symlinkHostTool(t, bin, "wget")
 		oldK3SBin, hadK3SBin := os.LookupEnv("FF_K3S_BIN")
 		if err := os.Unsetenv("FF_K3S_BIN"); err != nil {
 			t.Fatalf("unset FF_K3S_BIN: %v", err)
@@ -1427,6 +1445,7 @@ func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 		if err := os.MkdirAll(bin, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		symlinkHostTool(t, bin, "wget")
 		pathLog := filepath.Join(tmp, "path.txt")
 		fakeK3s := filepath.Join(bin, "k3s")
 		writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\nprintf \"%s\\n\" \"$PATH\" > \""+pathLog+"\"\n")
