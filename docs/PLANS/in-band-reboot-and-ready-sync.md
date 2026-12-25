@@ -1,6 +1,6 @@
 # Plan: In-Band Heartbeat Reboot & `fastfarm-ready` Time/Default-Image Sync
 
-> **Status**: 📋 **Proposed** — design verified against `internal/core`, `internal/store`, `internal/api`, `discovery/fastfarm-ready.sh`, `packaging/default-image/Containerfile`, and `test/e2e/audit_*_test.go`. Not yet implemented.
+> **Status**: ✅ **Implemented** — merged to `main` (commit `4b6ac64`); verified by local `go test -race -count=1`, `shellcheck`, CI (`ci.yml`), and Heavy E2E (`e2e-heavy.yml`). Live hardware check (§5 item 3) runs post-merge.
 > **Scope**: `internal/store/migrations/008_reboot_requested.sql`, `internal/core/{types,ports,dto}.go`, `internal/store/nodes*.go`, `internal/api/{server,node_handlers,boot_handlers,sweeper}*`, `discovery/{fastfarm-ready.sh,agents_test.go}`, `packaging/default-image/{fastfarm-ready.sh,Containerfile}`, `web/src/{api,pages}/`, `test/e2e/audit_*_test.go`, `test/ui/smoke.spec.ts`, `docs/{CUSTOM_IMAGES,DESIGN_SPEC,GETTING_STARTED,UI_LAYOUT}.md`, `docs/website/{custom-images,getting-started}.html`.
 
 ---
