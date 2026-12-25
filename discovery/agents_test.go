@@ -1140,6 +1140,7 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 		"FF_K3S_DEFAULT_RUNTIME=nvidia",
 		"FF_K3S_LOG_DIR="+tmp,
 		"FF_KUBECONFIG_FILE="+kcFile,
+		"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
 		// One reconciler tick (unscripted manifests answer 204) so the CP
 		// path exits instead of looping forever.
 		"FF_K3S_MANIFEST_DIR="+filepath.Join(tmp, "manifests"),
@@ -1256,6 +1257,7 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 		"FF_K3S_BIN="+fakeK3s,
 		"FF_K3S_LOG_DIR="+tmp,
 		"FF_KUBECONFIG_FILE="+kcFile,
+		"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
 		"FF_K3S_MANIFEST_DIR="+manifestDir,
 		"FF_K8S_ADDON_SYNC_SEC=0",
 		"FF_K8S_ADDON_RUNS=3",
@@ -1349,8 +1351,10 @@ func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 		if output, err := pathCmd.CombinedOutput(); err == nil {
 			t.Skipf("test requires k3s to be absent from PATH, found: %s", output)
 		}
-		if _, err := os.Stat("/usr/local/bin/k3s"); err == nil {
-			t.Skip("test requires /usr/local/bin/k3s to be absent")
+		for _, localBin := range []string{"/usr/local/bin/k3s", "/usr/local/sbin/k3s"} {
+			if _, err := os.Stat(localBin); err == nil {
+				t.Skipf("test requires %s to be absent because the script appends local binary directories", localBin)
+			}
 		}
 		out, elapsed := runScriptExpectStatusTimeout(t, 5*time.Second, "k8s-agent.sh", 1,
 			"FF_SERVER="+cs.srv.URL,
@@ -1551,6 +1555,47 @@ func TestK8sAgentStateAndReadyReportsK8sFields(t *testing.T) {
 				t.Errorf("k8s_ready = %v, err = %v, want %v", ready, err, tt.wantReady)
 			}
 		})
+	}
+}
+
+func TestK8sAgentDryRunWithoutStateOverrideIsStateless(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"deadbeef","cp_endpoint":"https://10.0.0.60:6443"}`,
+	)
+	tmp := t.TempDir()
+	agentData, err := os.ReadFile("k8s-agent.sh")
+	if err != nil {
+		t.Fatalf("read k8s-agent.sh: %v", err)
+	}
+	writeInitTestFile(t, tmp, "k8s-agent.sh", string(agentData))
+	readyStatePath := filepath.Join(tmp, "ready-state-path")
+	writeInitTestExecutable(t, filepath.Join(tmp, "fastfarm-ready"),
+		"#!/bin/sh\nprintf \"%s\\n\" \"$FF_K8S_STATE_FILE\" > \""+readyStatePath+"\"\n")
+
+	// An empty environment value is treated as unset. The fake heartbeat records
+	// the path it inherits without reading or writing the host's default file.
+	t.Setenv("FF_K8S_STATE_FILE", "")
+	runScript(t, filepath.Join(tmp, "k8s-agent.sh"),
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:35",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.74",
+		"FF_K8S_DRY_RUN=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K8S_STATE_FILE=",
+	)
+	pathData, err := os.ReadFile(readyStatePath)
+	if err != nil {
+		t.Fatalf("read heartbeat state path: %v", err)
+	}
+	gotPath := strings.TrimSpace(string(pathData))
+	if gotPath == "" || gotPath == "/run/fastfarm/k8s-state" {
+		t.Fatalf("dry-run heartbeat inherited shared state path %q", gotPath)
+	}
+	if _, err := os.Stat(gotPath); !os.IsNotExist(err) {
+		t.Fatalf("dry-run wrote a state file despite no explicit override: %s (stat err = %v)", gotPath, err)
 	}
 }
 

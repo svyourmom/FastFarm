@@ -163,7 +163,17 @@ cp_wait=$(num_or 600 "${FF_K8S_CP_WAIT_SEC:-$(cmdline_arg FF_K8S_CP_WAIT_SEC)}")
 kubeconfig_file="${FF_KUBECONFIG_FILE:-$(cmdline_arg FF_KUBECONFIG_FILE)}"
 [ -n "$kubeconfig_file" ] || kubeconfig_file=/etc/rancher/k3s/k3s.yaml
 k8s_state_file="${FF_K8S_STATE_FILE:-$(cmdline_arg FF_K8S_STATE_FILE)}"
-[ -n "$k8s_state_file" ] || k8s_state_file=/run/fastfarm/k8s-state
+k8s_state_file_explicit=0
+if [ -n "$k8s_state_file" ]; then
+    k8s_state_file_explicit=1
+else
+    k8s_state_file=/run/fastfarm/k8s-state
+fi
+# A dry run without an explicit handoff path must not consume state left by a
+# previous real agent. Give its heartbeat a private, nonexistent path instead.
+if [ "$dry_run" = "1" ] && [ "$k8s_state_file_explicit" != "1" ]; then
+    k8s_state_file="/run/fastfarm/k8s-state.dry-run.$$"
+fi
 export FF_K8S_STATE_FILE="$k8s_state_file"
 k3s_bin="${FF_K3S_BIN:-$(cmdline_arg FF_K3S_BIN)}"
 if [ -z "$k3s_bin" ]; then
@@ -308,10 +318,13 @@ ensure_k3s_bin() {
     exit 1
 }
 
-write_k8s_state
 if [ "$dry_run" != "1" ]; then
+    write_k8s_state
     ensure_k3s_bin
     hostname "$node_name" 2>/dev/null || true
+elif [ "$k8s_state_file_explicit" = "1" ]; then
+    # Explicit dry-run handoffs are useful for testing the ready-agent contract.
+    write_k8s_state
 fi
 
 # -------------------------------------------------------- role dispatch
