@@ -517,7 +517,13 @@ func (s *Server) handleUploadClusterKubeconfig(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusBadRequest, "read body: %v", err)
 		return
 	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		log.Printf("cluster: kubeconfig upload rejected for %s from %s: empty body", id, mac)
+		writeError(w, http.StatusBadRequest, "kubeconfig body cannot be empty")
+		return
+	}
 	if len(body) > maxKubeconfigBytes {
+		log.Printf("cluster: kubeconfig upload rejected for %s from %s: %d bytes exceeds limit", id, mac, len(body))
 		writeError(w, http.StatusBadRequest, "kubeconfig exceeds the %d byte limit", maxKubeconfigBytes)
 		return
 	}
@@ -537,6 +543,7 @@ func (s *Server) handleUploadClusterKubeconfig(w http.ResponseWriter, r *http.Re
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	log.Printf("cluster: kubeconfig uploaded for %s from %s (%d bytes)", id, mac, len(body))
 	w.WriteHeader(http.StatusNoContent)
 }
 

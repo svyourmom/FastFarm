@@ -421,6 +421,18 @@ func TestKubeconfigFlow(t *testing.T) {
 		t.Errorf("has_kubeconfig = false after upload")
 	}
 
+	// Empty or whitespace-only upload → 400 without clobbering the stored blob.
+	for _, empty := range []string{"", "   \n\t"} {
+		w = requestRaw(t, ts, http.MethodPost, uploadURL+"aa:bb:cc:00:00:01", empty)
+		if w.Code != http.StatusBadRequest {
+			t.Errorf("empty upload %q: %d, want 400", empty, w.Code)
+		}
+	}
+	w = request(t, ts, http.MethodGet, "/api/v1/clusters/"+clusterID+"/kubeconfig", nil)
+	if w.Body.String() != blob {
+		t.Errorf("blob clobbered by empty upload: %q", w.Body.String())
+	}
+
 	// Oversized upload → 400 (bounded blob, D7).
 	w = requestRaw(t, ts, http.MethodPost, uploadURL+"aa:bb:cc:00:00:01",
 		strings.Repeat("x", maxKubeconfigBytes+1))

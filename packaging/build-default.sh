@@ -180,7 +180,8 @@ mksquashfs "$tmp/rootfs" "$tmp/rootfs.squashfs" \
     -e var/cache/dnf \
     -e var/cache/yum \
     -e var/cache/pacman/pkg \
-    -e var/cache/apk
+    -e var/cache/apk \
+    -p "tmp d 1777 0 0"
 
 # Verify all three artifacts before publishing anything into <out-dir>: the
 # builder's validateArtifacts gate must never see a partial bundle.

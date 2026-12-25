@@ -231,7 +231,7 @@ func TestPackRootfsArgs(t *testing.T) {
 		t.Fatalf("packRootfs: %v", err)
 	}
 	joined := strings.Join(got, " ")
-	for _, want := range []string{"-comp zstd", "-noappend", "-e boot", "-e tmp", "-e var/cache/apt"} {
+	for _, want := range []string{"-comp zstd", "-noappend", "-e boot", "-e tmp", "-e var/cache/apt", "-p tmp d 1777 0 0"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("mksquashfs args %q missing %q", joined, want)
 		}

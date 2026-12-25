@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -649,9 +650,26 @@ func TestClusterKubeconfig(t *testing.T) {
 		t.Errorf("kubeconfig = %q, want %q after overwrite", kc, "second")
 	}
 
+	// Empty and whitespace-only blobs are rejected without clobbering.
+	for _, empty := range [][]byte{nil, {}, []byte("   \n\t")} {
+		if err := s.SaveClusterKubeconfig(ctx, c.ID, empty); err == nil {
+			t.Fatalf("empty kubeconfig %q accepted, want error", empty)
+		}
+	}
+	kc, err = s.GetClusterKubeconfig(ctx, c.ID)
+	if err != nil {
+		t.Fatalf("GetClusterKubeconfig: %v", err)
+	}
+	if string(kc) != "second" {
+		t.Errorf("kubeconfig = %q after rejected empty upload, want %q unchanged", kc, "second")
+	}
+
 	// Oversized blob is rejected (D7 bound) without clobbering the stored
 	// one; exactly-at-the-limit is accepted.
 	big := make([]byte, maxKubeconfigBytes+1)
+	for i := range big {
+		big[i] = 'x'
+	}
 	if err := s.SaveClusterKubeconfig(ctx, c.ID, big); err == nil {
 		t.Fatal("oversized kubeconfig accepted, want error")
 	}
@@ -662,7 +680,7 @@ func TestClusterKubeconfig(t *testing.T) {
 	if string(kc) != "second" {
 		t.Errorf("kubeconfig = %q after rejected upload, want %q unchanged", kc, "second")
 	}
-	atLimit := make([]byte, maxKubeconfigBytes)
+	atLimit := bytes.Repeat([]byte("x"), maxKubeconfigBytes)
 	if err := s.SaveClusterKubeconfig(ctx, c.ID, atLimit); err != nil {
 		t.Fatalf("kubeconfig at limit rejected: %v", err)
 	}
@@ -701,9 +719,10 @@ func TestHasClusterKubeconfig(t *testing.T) {
 		t.Error("HasClusterKubeconfig = false after upload, want true")
 	}
 
-	// An empty blob counts as unset (matches the DTO's len > 0 semantics).
-	if err := s.SaveClusterKubeconfig(ctx, c.ID, []byte("")); err != nil {
-		t.Fatalf("SaveClusterKubeconfig(empty): %v", err)
+	// A legacy 0-byte blob in SQLite still counts as unset (matches the DTO's
+	// len > 0 semantics, even though SaveClusterKubeconfig now rejects empty writes).
+	if _, err := s.db.ExecContext(ctx, `UPDATE clusters SET kubeconfig = ? WHERE id = ?`, []byte(""), c.ID); err != nil {
+		t.Fatalf("seed empty kubeconfig: %v", err)
 	}
 	has, err = s.HasClusterKubeconfig(ctx, c.ID)
 	if err != nil {

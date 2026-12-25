@@ -23,7 +23,7 @@ FastFarm's build pipeline (`internal/builder`) converts that container rootfs in
 3. **Pack Rootfs (`rootfs.squashfs`)**:
    - Runs `mksquashfs <rootfs> rootfs.squashfs -comp zstd -noappend`, automatically excluding:
      - `/boot`
-     - `/tmp`
+     - `/tmp` (build-time contents excluded; an empty `1777` `/tmp` mountpoint is preserved via `-p "tmp d 1777 0 0"`)
      - `/var/cache/apt`, `/var/cache/dnf`, `/var/cache/yum`, `/var/cache/pacman/pkg`, `/var/cache/apk`
 4. **Validate & Atomic Swap**:
    - Verifies all three artifacts (`vmlinuz`, `initrd.img`, `rootfs.squashfs`) exist and are non-empty, then atomically swaps the staging directory into `/data/images/<image_id>/`.

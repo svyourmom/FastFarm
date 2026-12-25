@@ -329,28 +329,50 @@ fi
 
 # -------------------------------------------------------- role dispatch
 
+# ensure_tmp_dir ensures a writable scratch directory exists for kubeconfig
+# staging and add-on manifest downloads (defends against images whose /tmp
+# mountpoint was missing at boot).
+ensure_tmp_dir() {
+    tmp_dir="${TMPDIR:-/tmp}"
+    if [ ! -d "$tmp_dir" ]; then
+        mkdir -p "$tmp_dir" 2>/dev/null || true
+        [ "$tmp_dir" = "/tmp" ] && chmod 1777 "$tmp_dir" 2>/dev/null || true
+    fi
+    if [ ! -d "$tmp_dir" ] || [ ! -w "$tmp_dir" ]; then
+        tmp_dir="/run/fastfarm"
+        mkdir -p "$tmp_dir" 2>/dev/null || true
+    fi
+}
+
 upload_kubeconfig() {
     url="$base/api/v1/clusters/$cluster_id/kubeconfig?mac=$mac"
-    kc_tmp="/tmp/fastfarm-kubeconfig.$$"
-    if [ -n "$ip_addr" ]; then
-        sed "s|https://127.0.0.1:6443|https://$ip_addr:6443|g" "$kubeconfig_file" >"$kc_tmp" 2>/dev/null ||
-            cp "$kubeconfig_file" "$kc_tmp"
-    else
-        cp "$kubeconfig_file" "$kc_tmp"
-    fi
     attempt=0
     backoff=$poll_base
     while :; do
         attempt=$((attempt + 1))
-        if command -v curl >/dev/null 2>&1; then
-            if curl -fsS -m 30 -X POST \
+        ensure_tmp_dir
+        kc_tmp="$tmp_dir/fastfarm-kubeconfig.$$"
+        rm -f "$kc_tmp" 2>/dev/null || true
+        if [ -n "$ip_addr" ]; then
+            sed "s|https://127.0.0.1:6443|https://$ip_addr:6443|g" "$kubeconfig_file" >"$kc_tmp" 2>/dev/null ||
+                cp "$kubeconfig_file" "$kc_tmp" 2>/dev/null || true
+        else
+            cp "$kubeconfig_file" "$kc_tmp" 2>/dev/null || true
+        fi
+        if [ ! -s "$kc_tmp" ]; then
+            rm -f "$kc_tmp" 2>/dev/null || true
+            echo "k8s-agent: kubeconfig staging file $kc_tmp is empty (source: $kubeconfig_file); retrying in ${backoff}s" >&2
+        elif command -v curl >/dev/null 2>&1; then
+            if err=$(curl -fsS -m 30 -X POST \
                     -H "Content-Type: application/yaml" \
                     --data-binary "@$kc_tmp" \
-                    "$url" >/dev/null 2>&1; then
+                    "$url" 2>&1 >/dev/null); then
                 rm -f "$kc_tmp"
                 echo "k8s-agent: kubeconfig uploaded for cluster $cluster_id"
                 return 0
             fi
+            rm -f "$kc_tmp"
+            echo "k8s-agent: kubeconfig upload attempt $attempt failed ($err); retrying in ${backoff}s" >&2
         else
             if wget -q -T 30 -O /dev/null \
                     --header "Content-Type: application/yaml" \
@@ -360,8 +382,9 @@ upload_kubeconfig() {
                 echo "k8s-agent: kubeconfig uploaded for cluster $cluster_id"
                 return 0
             fi
+            rm -f "$kc_tmp"
+            echo "k8s-agent: kubeconfig upload attempt $attempt failed; retrying in ${backoff}s" >&2
         fi
-        echo "k8s-agent: kubeconfig upload attempt $attempt failed; retrying in ${backoff}s"
         sleep "$backoff"
         backoff=$((backoff * 2))
         [ "$backoff" -le "$poll_max" ] || backoff=$poll_max
@@ -494,8 +517,9 @@ reconcile_addons() {
     tick=0
     echo "k8s-agent: add-on reconciler running (manifest: $addon_file, sync every ${addon_sync_sec}s)"
     while :; do
-        hdr="/tmp/fastfarm-addons-headers.$$"
-        body="/tmp/fastfarm-addons-body.$$"
+        ensure_tmp_dir
+        hdr="$tmp_dir/fastfarm-addons-headers.$$"
+        body="$tmp_dir/fastfarm-addons-body.$$"
         set -- -s -m 30 -o "$body" -D "$hdr" -w "%{http_code}"
         [ -n "$etag" ] && set -- "$@" -H "If-None-Match: $etag"
         set -- "$@" "$manifests_url"

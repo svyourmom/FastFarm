@@ -396,6 +396,18 @@ if [ "$SSH_UNAME" != "$EXPECT_UNAME" ]; then
     exit 1
 fi
 
+SSH_TMP_CHECK="$(ns_exec ssh \
+    -i "$TMPDIR_WORK/id_ed25519" \
+    -o StrictHostKeyChecking=no \
+    -o UserKnownHostsFile=/dev/null \
+    -o BatchMode=yes \
+    -o ConnectTimeout=5 \
+    "root@$NODE_IP" 'test -d /tmp && test -w /tmp && touch /tmp/.ff-e2e && rm -f /tmp/.ff-e2e && stat -c %a /tmp' 2>/dev/null | tr -d '\r\n' || true)"
+if [ "$SSH_TMP_CHECK" != "1777" ]; then
+    echo "ERROR: /tmp check inside booted VM failed: got mode '$SSH_TMP_CHECK', want '1777'" >&2
+    exit 1
+fi
+
 HEALTH_FINAL="$(ns_exec curl -sf http://10.77.0.1:8080/api/v1/pxe/health)"
 TFTP_REQS="$(printf '%s' "$HEALTH_FINAL" | jq -r '.counters.tftp_requests // 0')"
 IPXE_REQS="$(printf '%s' "$HEALTH_FINAL" | jq -r '.counters.ipxe_scripts_served // 0')"

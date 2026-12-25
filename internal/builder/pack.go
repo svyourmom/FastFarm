@@ -120,6 +120,9 @@ func (b *Builder) packRootfs(ctx context.Context, rootfsDir, stagingDir string, 
 		"-e", "var/cache/yum",
 		"-e", "var/cache/pacman/pkg",
 		"-e", "var/cache/apk",
+		// Keep an empty sticky /tmp mountpoint in the squashfs even though
+		// build-time /tmp contents are excluded above.
+		"-p", "tmp d 1777 0 0",
 	}
 	if _, err := runLogged(ctx, b.runner, "mksquashfs", args, lg); err != nil {
 		return fmt.Errorf("builder: pack rootfs: %w", err)

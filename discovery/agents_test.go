@@ -1699,6 +1699,71 @@ func TestK8sAgentDryRunWithoutStateOverrideIsStateless(t *testing.T) {
 	}
 }
 
+func TestK8sAgentCreatesMissingTmpDirForKubeconfigAndAddons(t *testing.T) {
+	// Regression test: if a rootfs image lacks /tmp (e.g. mksquashfs -e tmp
+	// without a mountpoint), k8s-agent must still create a writable scratch
+	// dir instead of letting curl --data-binary @<missing> send a 0-byte POST.
+	etagVal := strings.Repeat("b", 64)
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+	)
+	cs.scriptManifests(
+		[]int{http.StatusOK},
+		[]string{"manifest-from-missing-tmp\n"},
+		[]string{`"` + etagVal + `"`},
+	)
+	tmp := t.TempDir()
+	missingTmp := filepath.Join(tmp, "missing-tmp")
+	manifestDir := filepath.Join(tmp, "manifests")
+	kcFile := filepath.Join(tmp, "k3s.yaml")
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	fakeScript := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"server\" ]; then\n" +
+		"    printf 'apiVersion: v1\\nclusters:\\n- cluster:\\n    server: https://127.0.0.1:6443\\n' > \"" + kcFile + "\"\n" +
+		"fi\n" +
+		"exit 0\n"
+	if err := os.WriteFile(fakeK3s, []byte(fakeScript), 0o755); err != nil {
+		t.Fatalf("write fake k3s: %v", err)
+	}
+
+	runScript(t, "k8s-agent.sh",
+		"TMPDIR="+missingTmp,
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:36",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.75",
+		"FF_K8S_DRY_RUN=0",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K8S_READY_CMD=exit 0",
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_KUBECONFIG_FILE="+kcFile,
+		"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+		"FF_K3S_MANIFEST_DIR="+manifestDir,
+		"FF_K8S_ADDON_SYNC_SEC=0",
+		"FF_K8S_ADDON_RUNS=1",
+	)
+
+	uploads := cs.kubeconfigUploads()
+	if len(uploads) != 1 {
+		t.Fatalf("kubeconfig uploads = %d, want 1", len(uploads))
+	}
+	if !strings.Contains(string(uploads[0].Body), "server: https://10.0.0.75:6443") {
+		t.Errorf("uploaded kubeconfig = %q, want rewritten non-empty YAML", uploads[0].Body)
+	}
+	manifestData, err := os.ReadFile(filepath.Join(manifestDir, "fastfarm-addons.yaml"))
+	if err != nil {
+		t.Fatalf("add-on manifest not applied with missing TMPDIR: %v", err)
+	}
+	if string(manifestData) != "manifest-from-missing-tmp\n" {
+		t.Errorf("manifest = %q, want %q", manifestData, "manifest-from-missing-tmp\n")
+	}
+}
+
 func TestK8sAgentNoSingleQuotes(t *testing.T) {
 	data, err := os.ReadFile("k8s-agent.sh")
 	if err != nil {

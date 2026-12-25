@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -504,6 +505,9 @@ func (s *Store) AllClusterLiveness(ctx context.Context) (map[string]core.Cluster
 // maxKubeconfigBytes are rejected. Returns sql.ErrNoRows when the cluster is
 // unknown.
 func (s *Store) SaveClusterKubeconfig(ctx context.Context, clusterID string, kubeconfig []byte) error {
+	if len(bytes.TrimSpace(kubeconfig)) == 0 {
+		return fmt.Errorf("store: save kubeconfig for cluster %s: kubeconfig cannot be empty", clusterID)
+	}
 	if len(kubeconfig) > maxKubeconfigBytes {
 		return fmt.Errorf("store: save kubeconfig for cluster %s: %d bytes exceeds the %d byte limit",
 			clusterID, len(kubeconfig), maxKubeconfigBytes)
