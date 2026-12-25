@@ -2,7 +2,7 @@
 
 > **Purpose**: Defines *how* FastFarm is decomposed into conflict-free workstreams, documents the repository and package layout, tracks milestone/wave status, and specifies the verification gates required before merging each slice.
 >
-> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, End-to-End Custom Images (`aff7977`), Mixed-Arch PXE, Kubernetes Clustering (Slices A & B — k3s + NVIDIA CUDA / AMD ROCm GPU Operators), Time Management (`/time`), Opt-In 2-NIC Head-Node Mode (`FF_DHCP_ENABLED`), Heavy CI E2E Suite (QEMU `x86_64` UEFI/BIOS + `arm64` UEFI + `netns` DHCP/NAT + Playwright), Companion Plugin System, On-Demand Serialized Image Builds, and Inventory YAML Export/Import are all merged on `main`.** Verified live on `x86_64` UEFI hardware (Discovery OS, built-in `default-x86_64`, SSH key injection, inline & Git-synced custom images from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)) and across all 7 heavy CI jobs. Remaining physical-hardware smoke gates and v2 backlog items are tracked in Section 6.
+> **Current Status**: ✅ **MVP Waves 0–3, Real-Boot Hardening (3.5–3.7), Logs Page, End-to-End Custom Images (`aff7977`), Mixed-Arch PXE, Kubernetes Clustering (Slices A & B — k3s + NVIDIA CUDA / AMD ROCm GPU Operators), Time Management (`/time`), Opt-In 2-NIC Head-Node Mode (`FF_DHCP_ENABLED`), Heavy CI E2E Suite (QEMU `x86_64` UEFI/BIOS + `arm64` UEFI + `netns` DHCP/NAT + Playwright), Companion Plugin System, On-Demand Serialized Image Builds, Inventory YAML Export/Import, Alpine 3.23 Grace Blackwell / Datacenter NIC Support, and One-Shot In-Band OS Reboot are all merged on `main`.** Verified live on `x86_64` UEFI hardware (Discovery OS, built-in `default-x86_64`, SSH key injection, inline & Git-synced custom images from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)) and across all 7 heavy CI jobs. Remaining physical-hardware smoke gates and v2 backlog items are tracked in Section 6.
 
 ---
 
@@ -269,6 +269,12 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 
 ### Inventory YAML Export / Import, Pending Pins & Pre-Seeded Nodes (PR 2 of 2) *(Merged on `main`)*
 - Execution plan: [docs/PLANS/inventory-yaml.md](./PLANS/inventory-yaml.md) — ✅ **merged on `main`**: deterministic nodes-only YAML export, strict bounded dry-run/atomic import, password-safe BMC backups (IP/hostname), pending image-name pins resolved by image create/rename/Git sync, and pre-seeded Discovery that preserves operator configuration. The Inventory UI includes YAML dialogs, pending badges/clearing, and pre-seeded hardware placeholders.
+
+### Alpine 3.23 + Grace Blackwell / Datacenter NIC Drivers *(Merged on `main`)*
+- Execution plan: [docs/PLANS/alpine323-blackwell-nics.md](./PLANS/alpine323-blackwell-nics.md) — ✅ **merged on `main`**: upgraded Discovery OS and built-in `default` images to Alpine 3.23 (Linux 6.18.71) with `mlx5_core` (ConnectX-7/8, BlueField-3), `r8169` + `linux-firmware-rtl_nic` (DGX Spark RTL8127), `i40e`, `ice`, `bnxt_en`, `bnx2x`, `tg3`, and multi-NIC `FF_MAC`/`BOOTIF` + `carrier == 1` DHCP prioritization (verified in 7/7 Heavy CI jobs; physical Blackwell/ConnectX hardware check optional).
+
+### One-Shot In-Band OS Reboot & `fastfarm-ready` Sync *(Merged on `main`)*
+- Execution plan: [docs/PLANS/in-band-reboot-and-ready-sync.md](./PLANS/in-band-reboot-and-ready-sync.md) — ✅ **merged on `main`**: zero-SSH / no-BMC **Reboot OS** control in Node Inventory (`POST`/`DELETE /api/v1/nodes/{id}/reboot`), atomic one-shot `reboot_requested: true` delivery on `/ready`, unified `fastfarm-ready.sh` with Time Management + systemd/non-systemd reboot parity across `FastFarm` and all 8 `svyourmom/fastfarm-images` recipes (verified in 7/7 Heavy CI jobs; live hardware smoke check open).
 
 ### Small v1.0 Remaining Checks & QoL
 - ✅ Done: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** automated QEMU boot gates verified green in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml).

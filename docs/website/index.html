@@ -84,7 +84,7 @@ docker compose logs -f fastfarm</code></pre>
 
 <h2>Project status</h2>
 <div class="note">
-<p><strong>Alpha / active hardware testing.</strong> End-to-end network boot is verified live on x86_64 UEFI hardware: discovery, the built-in default image, SSH key injection, and custom images (including Ubuntu 24.04 LTS with systemd). Mixed-architecture PXE (x86_64 UEFI, x86_64 Legacy BIOS, and arm64 UEFI), opt-in 2-NIC Head-Node DHCP/NAT Mode, and Web UI workflows are verified end-to-end in automated QEMU / Linux-<code>netns</code> / Playwright CI. Time Management (<code>/time</code>), Kubernetes clustering with NVIDIA CUDA &amp; AMD ROCm GPU operators, the Companion Plugin System, on-demand serialized image builds, and Inventory YAML export/import are merged on <code>main</code>, with physical-hardware smoke gates ongoing.</p>
+<p><strong>Alpha / active hardware testing.</strong> End-to-end network boot is verified live on x86_64 UEFI hardware: discovery, the built-in default image, SSH key injection, and custom images (including Ubuntu 24.04 LTS with systemd). Mixed-architecture PXE (x86_64 UEFI, x86_64 Legacy BIOS, and arm64 UEFI), opt-in 2-NIC Head-Node DHCP/NAT Mode, one-shot in-band OS reboot, and Web UI workflows are verified end-to-end in automated QEMU / Linux-<code>netns</code> / Playwright CI. Time Management (<code>/time</code>), Kubernetes clustering with NVIDIA CUDA &amp; AMD ROCm GPU operators, the Companion Plugin System, on-demand serialized image builds, Inventory YAML export/import, and Alpine 3.23 datacenter/Blackwell NIC drivers are merged on <code>main</code>, with physical-hardware smoke gates ongoing.</p>
 </div>
 
 <p>

@@ -11,7 +11,7 @@ Deploy one container via Docker Compose (`network_mode: host`), PXE-boot your ma
 > **🚀 Status — Alpha / Active Hardware Testing (`x86_64` + `arm64`)**
 > Multi-arch container images publish to `ghcr.io/svyourmom/fastfarm:latest`. Verified live on `x86_64` UEFI hardware: PXE → Discovery OS → built-in `default-x86_64` image → SSH key injection (`Online` + `ssh root@<ip>`), inline Web UI `Containerfile` builds, and Git-synced custom images (`alpine-compute`, **Ubuntu 24.04 LTS + `systemd`**, and framebuffer `doom` from [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images)).
 >
-> Mixed-arch PXE (`x86_64` UEFI, `x86_64` Legacy BIOS, and `arm64` UEFI), opt-in 2-NIC Head-Node DHCP/NAT Mode, and Web UI flows are verified end-to-end in automated QEMU / Linux-`netns` / Playwright CI ([e2e-heavy.yml](.github/workflows/e2e-heavy.yml)). Time Management (`/time`), Kubernetes clustering with NVIDIA CUDA & AMD ROCm GPU operators, the Companion Plugin System, on-demand serialized image builds, and portable Inventory YAML export/import are merged on `main`; remaining physical-hardware smoke gates are tracked in [docs/WORK_PLAN.md](docs/WORK_PLAN.md).
+> Mixed-arch PXE (`x86_64` UEFI, `x86_64` Legacy BIOS, and `arm64` UEFI), opt-in 2-NIC Head-Node DHCP/NAT Mode, one-shot in-band OS reboot, and Web UI flows are verified end-to-end in automated QEMU / Linux-`netns` / Playwright CI ([e2e-heavy.yml](.github/workflows/e2e-heavy.yml)). Time Management (`/time`), Kubernetes clustering with NVIDIA CUDA & AMD ROCm GPU operators, the Companion Plugin System, on-demand serialized image builds, portable Inventory YAML export/import, and Alpine 3.23 Discovery/Default NIC support (ConnectX-7/8, BlueField-3, Realtek RTL8127, Intel/Broadcom) are merged on `main`; remaining physical-hardware smoke gates are tracked in [docs/WORK_PLAN.md](docs/WORK_PLAN.md).
 
 ---
 
@@ -23,6 +23,7 @@ Deploy one container via Docker Compose (`network_mode: host`), PXE-boot your ma
 - **Portable Inventory YAML Export / Import (`/inventory`)** — Back up and restore hostnames, manual tags, image-name pins, disabled state, and BMC configuration as deterministic, MAC-sorted YAML (passwords omitted by default). Pre-seed an entire rack before first PXE boot; unknown image names stay as `pending:` pins until the image is created or Git-synced.
 - **Turnkey Kubernetes + GPU Operators (`/clustering`)** — Bootstrap single-node or multi-node k3s clusters with automatic join tokens, kubeconfig download, per-node image overrides, and one-click **NVIDIA CUDA** & **AMD ROCm** GPU Operator add-ons.
 - **Opt-In 2-NIC Head-Node Mode (`FF_DHCP_ENABLED=true`)** — Keep your existing router DHCP by default, or attach a dedicated isolated cluster switch and let FastFarm run managed `dnsmasq` DHCPv4/Option-93/DNS + scoped IPv4 NAT with five fail-closed rogue-DHCP guardrails.
+- **In-Band OS Reboot (Zero SSH / No BMC Required)** — Re-image or restart any **Online** node directly from **Node Inventory** via **Reboot OS** (with **Cancel** before delivery). FastFarm delivers a one-shot `reboot_requested: true` flag on the node's next 30 s `fastfarm-ready` heartbeat (`systemctl reboot` on systemd images, `reboot -f` on Alpine images) and consumes it atomically to prevent reboot loops—kept visually separate from out-of-band BMC/IPMI plugin actions.
 - **Companion Plugin System** — Extend FastFarm with decoupled, stateless companion containers (such as [svyourmom/farmhand](https://github.com/svyourmom/farmhand) for Redfish/IPMI power & virtual-media control) via push registration, action proxying, lifecycle hooks, and authoritative node BMC fields — with zero UI footprint when no plugins are running.
 - **Time Management & Live Logs (`/time`, `/logs`)** — Monitor per-node clock skew with non-destructive stateless NTP (plus opt-in BIOS/UEFI RTC sync) and tail live TFTP, HTTP, and `buildah` logs directly in the Web UI.
 
@@ -33,7 +34,7 @@ Deploy one container via Docker Compose (`network_mode: host`), PXE-boot your ma
 1. Point your router's DHCP PXE options (`66` / `67` / `93`) at your FastFarm host IP — or enable opt-in **Head-Node Mode** on a dedicated second NIC.
 2. Boot any unknown bare-metal node over PXE (or pre-seed your rack ahead of time via **Import YAML**) — FastFarm serves **Discovery OS** in RAM to scan its hardware.
 3. FastFarm registers the node, derives hardware `#tags`, and scores eligible images (or honors a manual node pin, queueing an on-demand build if the target image is still `pending`).
-4. The node reboots into its assigned image (starting with the built-in `default-x86_64` / `default-arm64` image) and reports back **Online** with its live IP and copyable `ssh root@<ip>` command.
+4. The node reboots into its assigned image (starting with the built-in `default-x86_64` / `default-arm64` image) and reports back **Online** with its live IP and copyable `ssh root@<ip>` command. When you pin or assign a new image later, click **Reboot OS** in **Node Inventory** to soft-reboot any **Online** node straight into it within ≤30 s—no SSH or BMC required.
 
 ---
 

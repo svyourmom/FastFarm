@@ -112,15 +112,18 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 <pre><code>{
   "ip": "192.168.1.42",
   "image": "my-custom-image",
-  "uptime_sec": 18
+  "uptime_sec": 18,
+  "node_time_ms": 1735084800000,
+  "clock_tz": "UTC",
+  "rtc_utc": true
 }</code></pre>
-<p><code>ip</code> is required (non-empty IPv4); <code>image</code> records what the node booted; <code>uptime_sec</code> is optional.</p>
+<p><code>ip</code> is required (non-empty IPv4); <code>image</code> records what the node booted; <code>uptime_sec</code> and the Time Management fields (<code>node_time_ms</code>, <code>clock_tz</code>, <code>rtc_utc</code>, paired with an optional boot-time <code>GET /api/v1/nodes/$FF_MAC/time-config</code>) are optional.</p>
 <ol start="4">
   <li>Repeats the POST every <strong>30 seconds</strong>. FastFarm marks the node <strong>Offline</strong> if no heartbeat arrives for over <strong>90 seconds</strong>.</li>
 </ol>
 <p>Optionally, inspect the <code>/ready</code> response for <code>"reboot_requested": true</code> and perform a soft in-band OS reboot after <code>sync</code>. FastFarm atomically consumes the flag, so it is delivered at most once and later heartbeats omit it; the node must not reboot-loop. This uses no SSH, IPMI, or BMC action and PXE-boots into the selected image. Older agents may ignore the response body without failing, and FastFarm still clears the flag on delivery.</p>
 <div class="warn">
-<p><strong>systemd gotcha:</strong> systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments. On systemd distros (e.g. Ubuntu 24.04), your ready-agent must read <code>FF_SERVER</code>, <code>FF_MAC</code>, and <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly.</p>
+<p><strong>systemd &amp; PID 1 gotchas:</strong> (1) systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments — on systemd distros (e.g. Ubuntu 24.04), read <code>FF_SERVER</code>, <code>FF_MAC</code>, and <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly. (2) For in-band reboot, use <code>systemctl reboot</code> on systemd images and <code>reboot -f</code> on minimal shell-PID-1 images (plain BusyBox <code>reboot</code> signals PID 1, which Linux ignores on shell scripts). The unified <code>fastfarm-ready.sh</code> handles both automatically.</p>
 </div>
 
 <h3>4. SSH access and key injection (recommended)</h3>
@@ -173,7 +176,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
 <h2>Preview and verify</h2>
 <ol>
   <li>Click <strong>Preview Selection</strong> on the Images page to see which discovered nodes would switch to your image on their next reboot (rows that would change are highlighted).</li>
-  <li>Reboot a matching node — or pin a test node in Inventory to be certain.</li>
+  <li>Pin a test node (or let tag scoring match it) in <strong>Inventory</strong>, then click <strong>Reboot OS</strong> on an <strong>Online</strong> node to soft-reboot it in-band within ≤30 seconds (or power-cycle / use a BMC plugin if offline).</li>
   <li>Watch <strong>Node Status</strong> and <strong>Logs</strong>: the node skips Discovery, downloads its three artifacts, boots into RAM, calls the ready endpoint, and turns <strong>Online</strong> with your image name in the Active Image column.</li>
 </ol>
 

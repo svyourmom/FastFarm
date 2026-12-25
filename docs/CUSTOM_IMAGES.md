@@ -93,15 +93,21 @@ To transition the node from `Booting` (Amber) to **`Online` (Green)** in FastFar
    {
      "ip": "192.168.1.42",
      "image": "my-custom-image",
-     "uptime_sec": 18
+     "uptime_sec": 18,
+     "node_time_ms": 1735084800000,
+     "clock_tz": "UTC",
+     "rtc_utc": true
    }
    ```
    - `ip` is **required** (non-empty IPv4 string).
    - `image` records the node's `last_booted_image` in FastFarm.
    - `uptime_sec` is optional integer seconds.
+   - `node_time_ms`, `clock_tz`, and `rtc_utc` are optional Time Management telemetry fields (paired with an optional boot-time `GET $FF_SERVER/api/v1/nodes/$FF_MAC/time-config` fetch for stateless NTP/TZ and opt-in RTC sync; see [`discovery/fastfarm-ready.sh`](../discovery/fastfarm-ready.sh)).
 4. Repeats the `POST` every **30 seconds** as a heartbeat. FastFarm's background sweeper marks a node **`Offline`** if no heartbeat arrives for **> 90 seconds**.
 
-Optionally, the agent may inspect the `/ready` response body for `"reboot_requested": true` and perform a soft in-band OS reboot (after `sync`, using the init system's reboot operation or a direct forced reboot). This is delivered at most once: FastFarm atomically consumes the flag, so later heartbeats omit it and the node must not reboot-loop. The reboot uses no SSH, IPMI, or BMC action and PXE-boots into the currently selected image. Older custom-image agents may ignore the response body without failing; FastFarm still clears the flag on delivery, so they do not leave a stale queued-reboot badge.
+Optionally, the agent may inspect the `/ready` response body for `"reboot_requested": true` and perform a soft in-band OS reboot (after `sync`). This is delivered at most once: FastFarm atomically consumes the flag, so later heartbeats omit it and the node must not reboot-loop. The reboot uses no SSH, IPMI, or BMC action and PXE-boots into the currently selected image. Older custom-image agents may ignore the response body without failing; FastFarm still clears the flag on delivery, so they do not leave a stale queued-reboot badge.
+
+> **PID 1 reboot gotcha:** Use `systemctl reboot` on systemd images (`[ -d /run/systemd/system ]`), and `reboot -f` (with `/proc/sysrq-trigger` fallback) on minimal shell-PID-1 images (such as BusyBox/Alpine netboot images where `/sbin/init` is a shell script rather than BusyBox `init`—plain `reboot` sends `SIGTERM` to PID 1, which Linux ignores silently). [`discovery/fastfarm-ready.sh`](../discovery/fastfarm-ready.sh) (byte-identical to [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh)) implements all of this out of the box.
 
 ### 3.4 SSH Access & Operator Key Injection Contract *(Recommended)*
 To support FastFarm's one-click `ssh root@<node-ip>` workflow out of the box:
@@ -185,7 +191,7 @@ Common auto-derived node tags you can target: `#x86_64`, `#arm64`, `#nvidia`, `#
 
 ### Preview & Boot
 1. Click **Preview Selection** on the **Images** page to verify which discovered nodes will switch to your custom image on next reboot (rows changing images are highlighted in amber).
-2. Reboot a matching node (or pin a test node in **Node Inventory**).
+2. Pin a test node (or let tag scoring match it) in **Node Inventory**, then click **Reboot OS** on an **Online** node to soft-reboot it in-band within ≤30 s (or power-cycle / trigger a BMC plugin reboot if the node is offline).
 3. Watch **Node Status** and **Logs** (`/logs`): the node skips Discovery OS, downloads `/assets/<image_id>/{vmlinuz,initrd.img,rootfs.squashfs}`, boots into RAM, calls `/api/v1/nodes/{mac}/ready`, and turns **Green (`Online`)** with **Active Image** set to your custom image name.
 
 ---

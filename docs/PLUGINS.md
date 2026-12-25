@@ -13,6 +13,7 @@ FastFarm supports optional, decoupled companion containers—such as Redfish/IPM
 - **FastFarm is authoritative; plugins are stateless executors:** Node inventory, including optional BMC IP and credentials, lives in FastFarm's SQLite database. A plugin container needs **no mounted config files, secret volumes, or local database**—it can start anywhere it can reach the target network (e.g., an IPMI/OOB VLAN), receive commands + authoritative context from FastFarm, do the work, and return the result.
 - **Push-based registration & liveness:** Plugins register themselves on startup and refresh liveness via periodic heartbeats (`30s` interval / `90s` TTL — matching FastFarm's node heartbeat model).
 - **No authentication (trusted lab network):** Plugins communicate over the local/trusted lab network without bearer tokens, consistent with FastFarm's homelab design posture (see §7 for credential hygiene & future hardening).
+- **Complement to built-in in-band OS reboot:** FastFarm's built-in **Reboot OS** control (`POST /api/v1/nodes/{id}/reboot`) triggers a soft in-band reboot through a healthy **Online** node's `fastfarm-ready` agent without BMC or SSH credentials. Out-of-band BMC/Redfish plugins such as `svyourmom/farmhand` cover everything an in-band agent cannot: powering on cold/off machines, recovering hung or BIOS-locked hosts, setting one-time PXE boot overrides, and mounting virtual media.
 
 ---
 
