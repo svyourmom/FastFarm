@@ -114,7 +114,7 @@ case "$server" in
     *) base="http://$server" ;;
 esac
 
-mac="${FF_MAC:-}"
+mac="${FF_MAC:-$(cmdline_arg FF_MAC)}"
 [ -n "$mac" ] && mac=$(normalize_mac "$mac")
 if [ -z "$mac" ]; then
     bootif=$(cmdline_arg BOOTIF)
