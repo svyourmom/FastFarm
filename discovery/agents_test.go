@@ -565,6 +565,41 @@ func extractEmbeddedReadyScript(t *testing.T, containerfile []byte) string {
 	return out.String()
 }
 
+func TestFastfarmReadyWritesConsoleBannerOnce(t *testing.T) {
+	ps := newPostServer(t, http.StatusOK)
+	tmp := t.TempDir()
+	ttyFile := filepath.Join(tmp, "tty0")
+	if err := os.WriteFile(ttyFile, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runScript(t, "fastfarm-ready.sh",
+		"FF_SERVER="+ps.srv.URL,
+		"FF_IP=192.168.1.67",
+		"FF_MAC=52:54:00:aa:bb:09",
+		"FF_IMAGE=default-x86_64",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=2",
+		"FF_SSH_PUBKEY=",
+		"FF_SSH_DIR="+filepath.Join(tmp, "ssh"),
+		"FF_CONSOLE_TTY="+ttyFile,
+	)
+
+	gotBytes, err := os.ReadFile(ttyFile)
+	if err != nil {
+		t.Fatalf("read tty file: %v", err)
+	}
+	got := string(gotBytes)
+	if count := strings.Count(got, "FastFarm Online"); count != 1 {
+		t.Errorf("banner count = %d, want 1:\n%s", count, got)
+	}
+	for _, want := range []string{"Image: default-x86_64", "IP:    192.168.1.67", "SSH:   ssh root@192.168.1.67"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("banner missing %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestDefaultImageReadyScriptSync(t *testing.T) {
 	discovery, err := os.ReadFile("fastfarm-ready.sh")
 	if err != nil {

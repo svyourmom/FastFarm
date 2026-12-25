@@ -254,6 +254,7 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
      - [x] `x86_64` Legacy BIOS (`undionly.kpxe` + Option 175 `autoexec.ipxe`): full Discovery → `default-x86_64` → **Online** + SSH verified via automated QEMU/KVM CI (run `50574937195`)
      - [x] `arm64` UEFI (`ipxe-arm64.efi`): full Discovery → `default-arm64` → **Online** + SSH verified via automated QEMU CI on `ubuntu-24.04-arm` (run `50574937195`)
      - [x] Custom Containerfile / Git-synced image build → tag match → boot → **Online** (verified with `alpine-compute`, `ubuntu-24.04` LTS + `systemd`, and framebuffer `doom` via [svyourmom/fastfarm-images](https://github.com/svyourmom/fastfarm-images))
+     - [x] One-shot in-band **Reboot OS**: Alpine 3.23 `default-x86_64` boot → **Online** → pin new image → **Reboot OS** → PXE-boot into pinned image without SSH or BMC (verified on live `x86_64` hardware + Playwright/QEMU CI)
 
 ---
 
@@ -273,8 +274,8 @@ With the greenfield MVP waves complete, ongoing work transitions from monolithic
 ### Alpine 3.23 + Grace Blackwell / Datacenter NIC Drivers *(Merged on `main`)*
 - Execution plan: [docs/PLANS/alpine323-blackwell-nics.md](./PLANS/alpine323-blackwell-nics.md) — ✅ **merged on `main`**: upgraded Discovery OS and built-in `default` images to Alpine 3.23 (Linux 6.18.71) with `mlx5_core` (ConnectX-7/8, BlueField-3), `r8169` + `linux-firmware-rtl_nic` (DGX Spark RTL8127), `i40e`, `ice`, `bnxt_en`, `bnx2x`, `tg3`, and multi-NIC `FF_MAC`/`BOOTIF` + `carrier == 1` DHCP prioritization (verified in 7/7 Heavy CI jobs; physical Blackwell/ConnectX hardware check optional).
 
-### One-Shot In-Band OS Reboot & `fastfarm-ready` Sync *(Merged on `main`)*
-- Execution plan: [docs/PLANS/in-band-reboot-and-ready-sync.md](./PLANS/in-band-reboot-and-ready-sync.md) — ✅ **merged on `main`**: zero-SSH / no-BMC **Reboot OS** control in Node Inventory (`POST`/`DELETE /api/v1/nodes/{id}/reboot`), atomic one-shot `reboot_requested: true` delivery on `/ready`, unified `fastfarm-ready.sh` with Time Management + systemd/non-systemd reboot parity across `FastFarm` and all 8 `svyourmom/fastfarm-images` recipes (verified in 7/7 Heavy CI jobs; live hardware smoke check open).
+### One-Shot In-Band OS Reboot & `fastfarm-ready` Sync *(Merged & Live-Verified)*
+- Execution plan: [docs/PLANS/in-band-reboot-and-ready-sync.md](./PLANS/in-band-reboot-and-ready-sync.md) — ✅ **merged on `main` & live-verified**: zero-SSH / no-BMC **Reboot OS** control in Node Inventory (`POST`/`DELETE /api/v1/nodes/{id}/reboot`), atomic one-shot `reboot_requested: true` delivery on `/ready`, unified `fastfarm-ready.sh` with Time Management + systemd/non-systemd reboot parity across `FastFarm` and all 8 `svyourmom/fastfarm-images` recipes (verified in 7/7 Heavy CI jobs and on live `x86_64` hardware: boot → **Online** → pin → **Reboot OS** → re-image).
 
 ### Small v1.0 Remaining Checks & QoL
 - ✅ Done: **Legacy BIOS (`undionly.kpxe`)** and **`arm64` UEFI** automated QEMU boot gates verified green in [e2e-heavy.yml](../.github/workflows/e2e-heavy.yml).

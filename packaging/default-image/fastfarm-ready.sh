@@ -40,6 +40,8 @@
 #   FF_HWCLOCK_BIN     RTC writer used by the opt-in sync (default hwclock;
 #                      tests point it at a fake)
 #   FF_REBOOT_CMD      test hook command run instead of a real reboot
+#   FF_CONSOLE_TTY     physical console TTY for the one-time Online/reboot
+#                      banner (default /dev/tty0; empty disables)
 
 set -u
 
@@ -109,6 +111,7 @@ runs="${FF_RUNS:-0}"
 case "$runs" in "" | *[!0-9]*) runs=0 ;; esac
 ntp_bin="${FF_NTPD_BIN:-ntpd}"
 hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
+console_tty="${FF_CONSOLE_TTY-/dev/tty0}"
 
 # ------------------------------------------------------- wait for IPv4
 
@@ -271,8 +274,29 @@ uptime_sec() {
     printf "%s" "$up"
 }
 
+can_write_console_tty() {
+    [ -n "$console_tty" ] || return 1
+    [ -w "$console_tty" ] || return 1
+    [ -n "${FF_CONSOLE_TTY:-}" ] || [ -c "$console_tty" ]
+}
+
+print_ready_banner() {
+    can_write_console_tty || return 0
+    {
+        printf "\n============================================================\n"
+        printf "  FastFarm Online\n"
+        printf "  Image: %s\n" "$image"
+        printf "  IP:    %s\n" "$ip_addr"
+        printf "  SSH:   ssh root@%s\n" "$ip_addr"
+        printf "============================================================\n"
+    } >"$console_tty" 2>/dev/null || true
+}
+
 trigger_reboot() {
     echo "fastfarm-ready: reboot requested by FastFarm — rebooting" >&2
+    if can_write_console_tty; then
+        printf "\nFastFarm: in-band reboot requested — rebooting...\n" >"$console_tty" 2>/dev/null || true
+    fi
     sync 2>/dev/null || true
     if [ -n "${FF_REBOOT_CMD:-}" ]; then
         sh -c "$FF_REBOOT_CMD"
@@ -314,6 +338,9 @@ posted=0
 while :; do
     if post_ready; then
         posted=$((posted + 1))
+        if [ "$posted" -eq 1 ]; then
+            print_ready_banner
+        fi
         if [ "$runs" -gt 0 ] && [ "$posted" -ge "$runs" ]; then
             exit 0
         fi

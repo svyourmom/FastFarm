@@ -132,9 +132,10 @@ RUN set -eux; \
 # DHCP on hardware whose driver is a module. Required seeds fail the build if
 # they are absent from both modules.dep and modules.builtin; extended NIC seeds
 # are best effort because igc and atlantic are x86_64-only in Alpine 3.23.
-# Alpine 3.23 compresses modules (.ko.gz); busybox modprobe/depmod handle gzip
-# in userspace, so they are staged as-is together with the package-shipped
-# modules.dep + modules.builtin (modprobe reads both; no depmod re-run at boot).
+# Alpine 3.23 compresses modules (.ko.gz); decompress staged .ko.gz modules to
+# plain .ko and rewrite modules.dep at build time so busybox modprobe loads
+# them directly via finit_module without kernel "Invalid ELF header magic"
+# fallback spam (the final cpio|gzip -9 initramfs still compresses them).
 RUN set -e; \
     kv=""; \
     for d in /lib/modules/*; do \
@@ -172,7 +173,13 @@ RUN set -e; \
         for f in $line; do \
             f="${f%:}"; \
             case "$f" in \
-            */*.ko | */*.ko.gz | */*.ko.xz | */*.ko.zst) \
+            */*.ko.gz) \
+                d="${f%/*}"; \
+                out="/initramfs/lib/modules/$kv/${f%.gz}"; \
+                mkdir -p "/initramfs/lib/modules/$kv/$d"; \
+                [ -f "$out" ] || gzip -dc "$moddir/$f" > "$out"; \
+                ;; \
+            */*.ko | */*.ko.xz | */*.ko.zst) \
                 d="${f%/*}"; \
                 mkdir -p "/initramfs/lib/modules/$kv/$d"; \
                 cp "$moddir/$f" "/initramfs/lib/modules/$kv/$f"; \
@@ -180,7 +187,7 @@ RUN set -e; \
             esac; \
         done; \
     done < /tmp/ff-mods.lines; \
-    cp "$moddir/modules.dep" "/initramfs/lib/modules/$kv/modules.dep"; \
+    sed 's/\.ko\.gz/.ko/g' "$moddir/modules.dep" > "/initramfs/lib/modules/$kv/modules.dep"; \
     echo "staged $(find /initramfs/lib/modules -name "*.ko*" | wc -l) module files"
 
 # Sanity: chroot resolves busybox's PT_INTERP (/lib/ld-musl-<arch>.so.1)
