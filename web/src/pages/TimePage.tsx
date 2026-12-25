@@ -9,9 +9,10 @@
  * detection.
  */
 
-import { useState } from 'react';
-import { getTime, updateTime } from '../api/client';
+import { useEffect, useState } from 'react';
+import { cancelNodeReboot, getTime, rebootNode, updateTime } from '../api/client';
 import type { NodeClockDTO, TimeSettingsDTO, UpstreamNTPDTO } from '../api/types';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { IconAlert, IconClock, IconRefresh } from '../components/Icons';
 import { toast } from '../components/Toast';
 import { NodeStatusBadge } from '../components/StatusBadge';
@@ -80,11 +81,10 @@ function UpstreamCard({
       <div className="p-4">
         {relay ? (
           <p className="text-sm text-slate-400">
-            No upstream NTP sources configured — the FastFarm host's clock is the
-            cluster time source{' '}
-            <span className="font-semibold text-cyan-300">(relay mode)</span>. Fine for
-            isolated LANs; point the sources below at real NTP servers when the
-            cluster needs to track external time.
+            No upstream NTP sources configured — <span className="font-semibold text-cyan-300">relay mode</span>.
+            At boot, each node steps its in-RAM clock from the FastFarm host clock over
+            HTTP using <code className="text-slate-300">server_time_ms</code>. Keep the
+            FastFarm host itself synchronized for accurate cluster time.
           </p>
         ) : (
           <ul className="divide-y divide-slate-800/60">
@@ -115,8 +115,9 @@ function UpstreamCard({
           </ul>
         )}
         <p className="mt-3 text-[11px] text-slate-600">
-          FastFarm probes upstreams at most once a minute and never serves time
-          itself — nodes step their clocks from these sources at boot.
+          Configured upstreams are probed at most once a minute. At boot, nodes try
+          <code className="mx-1 text-slate-400">ntpd -n -q -p</code> and fall back to
+          the FastFarm HTTP relay clock when every NTP peer fails.
         </p>
       </div>
     </section>
@@ -135,12 +136,20 @@ function SettingsCard({
   settings: TimeSettingsDTO;
   onSaved: () => void;
 }) {
-  const [ntpServers, setNtpServers] = useState(settings.ntp_servers.join(', '));
+  const savedNtpServers = settings.ntp_servers.join(', ');
+  const [ntpServers, setNtpServers] = useState(savedNtpServers);
   const [defaultTZ, setDefaultTZ] = useState(settings.default_tz);
   const [rtcSync, setRtcSync] = useState(settings.rtc_sync);
   const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    setNtpServers(savedNtpServers);
+    setDefaultTZ(settings.default_tz);
+    setRtcSync(settings.rtc_sync);
+  }, [savedNtpServers, settings.default_tz, settings.rtc_sync]);
+
   const dirty =
-    ntpServers !== settings.ntp_servers.join(', ') ||
+    ntpServers !== savedNtpServers ||
     defaultTZ !== settings.default_tz ||
     rtcSync !== settings.rtc_sync;
 
@@ -212,8 +221,10 @@ function SettingsCard({
             </label>
             <p className="mt-0.5 text-[11px] text-slate-400">
               Runs <code className="text-slate-300">hwclock --systohc --utc</code> on nodes at
-              boot. Off by default — FastFarm never modifies a node's RTC without explicit
-              consent. Scope it globally or per-node with the <code className="text-slate-300">#rtc-sync</code> tag.
+              boot to persist an already-synced OS clock to BIOS/UEFI. Useful for nodes skewed
+              by whole hours from Windows local-time RTCs; it does not sync clocks on its own
+              without NTP or relay sync. Off by default — scope it globally or per-node with
+              the <code className="text-slate-300">#rtc-sync</code> tag.
             </p>
           </div>
         </div>
@@ -225,74 +236,177 @@ function SettingsCard({
   );
 }
 
-/** Per-node clock table: server-computed skew, sync state, tz / RTC flags. */
-function ClockTable({ rows }: { rows: NodeClockDTO[] }) {
+/** Actionable guidance shown while any node needs clock remediation. */
+function SkewResolutionCard() {
   return (
-    <section className={card}>
-      <h2 className={cardHeader}>Node clocks</h2>
-      <div className="overflow-x-auto p-4">
-        <table className="w-full text-left text-sm">
-          <thead className="text-xs text-slate-500">
-            <tr className="border-b border-slate-800">
-              <th className="py-2 pr-3 font-medium">Node</th>
-              <th className="py-2 pr-3 font-medium">Status</th>
-              <th className="py-2 pr-3 font-medium">Skew</th>
-              <th className="py-2 pr-3 font-medium">Sync</th>
-              <th className="py-2 pr-3 font-medium">Timezone</th>
-              <th className="py-2 pr-3 font-medium">RTC</th>
-              <th className="py-2 font-medium">Notes</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.id} className="border-b border-slate-800/60 align-top">
-                <td className="py-2 pr-3">
-                  <div className="font-mono text-slate-200">{r.hostname || r.mac}</div>
-                  <div className="font-mono text-[11px] text-slate-600">{r.mac}</div>
-                </td>
-                <td className="py-2 pr-3">
-                  <NodeStatusBadge status={r.status} />
-                </td>
-                <td className="py-2 pr-3 font-mono text-slate-300">
-                  {r.reported ? fmtOffset(r.offset_ms) : <span className="text-slate-600">—</span>}
-                </td>
-                <td className="py-2 pr-3">
-                  <SyncBadge row={r} />
-                </td>
-                <td className="py-2 pr-3 text-slate-300">{r.tz || <span className="text-slate-600">unknown</span>}</td>
-                <td className="py-2 pr-3">
-                  <RtcLabel rtcUtc={r.rtc_utc} />
-                </td>
-                <td className="py-2 text-xs">
-                  {r.issues.length === 0 ? (
-                    <span className="text-slate-600">—</span>
-                  ) : (
-                    <ul className="space-y-0.5">
-                      {r.issues.map((iss, i) => (
-                        <li key={i} className="flex items-start gap-1 text-amber-400/90">
-                          <span className="mt-0.5 inline-flex shrink-0">
-                            <IconAlert className="size-3" />
-                          </span>
-                          {iss}
-                        </li>
-                      ))}
-                    </ul>
-                  )}
-                </td>
-              </tr>
-            ))}
-            {rows.length === 0 && (
-              <tr>
-                <td colSpan={7} className="py-6 text-center text-sm text-slate-600">
-                  No nodes have reported clock telemetry yet — it arrives on the first
-                  Discovery check-in / ready heartbeat.
-                </td>
-              </tr>
-            )}
-          </tbody>
-        </table>
-      </div>
+    <section className="rounded-xl border border-amber-600/40 bg-amber-600/10">
+      <h2 className="border-b border-amber-600/30 px-4 py-2.5 text-xs font-semibold tracking-wide text-amber-300 uppercase">
+        How to resolve clock skew
+      </h2>
+      <ol className="list-decimal space-y-2 p-4 pl-8 text-sm text-amber-100/80">
+        <li>
+          <strong className="text-amber-200">Verify time source:</strong> In relay mode, verify
+          the FastFarm host clock is accurate with <code>timedatectl</code> or its host NTP
+          service. For sub-second precision, add upstream NTP servers above and click
+          <strong> Save settings</strong>.
+        </li>
+        <li>
+          <strong className="text-amber-200">Hours-off BIOS clock (optional):</strong> If skew is
+          a multiple of one hour (for example, -5h/-6h from a Windows local-time RTC), enable
+          hardware RTC sync globally or tag that node <code>#rtc-sync</code> for one boot, then
+          turn it back off.
+        </li>
+        <li>
+          <strong className="text-amber-200">Apply on boot:</strong> Time settings apply when a
+          node boots — click <strong>Reboot OS</strong> on any Online skewed node below (or
+          power-cycle offline nodes). If a custom image predates this update, click
+          <strong> Sync All → Rebuild</strong> on the Images page first.
+        </li>
+      </ol>
     </section>
+  );
+}
+
+/** Per-node clock table: server-computed skew, sync state, tz / RTC flags, and remediation. */
+function ClockTable({ rows, onChanged }: { rows: NodeClockDTO[]; onChanged: () => void }) {
+  const [rebootTarget, setRebootTarget] = useState<NodeClockDTO | null>(null);
+  const [rebootBusy, setRebootBusy] = useState(false);
+
+  const requestReboot = async () => {
+    if (!rebootTarget || rebootBusy) return;
+    setRebootBusy(true);
+    try {
+      await rebootNode(rebootTarget.id);
+      setRebootTarget(null);
+      toast('OS reboot queued (≤30s)', 'success');
+      onChanged();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to queue OS reboot', 'error');
+    } finally {
+      setRebootBusy(false);
+    }
+  };
+
+  const cancelReboot = async (id: string) => {
+    if (rebootBusy) return;
+    setRebootBusy(true);
+    try {
+      await cancelNodeReboot(id);
+      toast('OS reboot cancelled', 'success');
+      onChanged();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to cancel OS reboot', 'error');
+    } finally {
+      setRebootBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <section className={card}>
+        <h2 className={cardHeader}>Node clocks</h2>
+        <div className="overflow-x-auto p-4">
+          <table className="w-full text-left text-sm">
+            <thead className="text-xs text-slate-500">
+              <tr className="border-b border-slate-800">
+                <th className="py-2 pr-3 font-medium">Node</th>
+                <th className="py-2 pr-3 font-medium">Status</th>
+                <th className="py-2 pr-3 font-medium">Skew</th>
+                <th className="py-2 pr-3 font-medium">Sync</th>
+                <th className="py-2 pr-3 font-medium">Timezone</th>
+                <th className="py-2 pr-3 font-medium">RTC</th>
+                <th className="py-2 pr-3 font-medium">Notes</th>
+                <th className="py-2 font-medium">Action</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((r) => (
+                <tr key={r.id} className="border-b border-slate-800/60 align-top">
+                  <td className="py-2 pr-3">
+                    <div className="font-mono text-slate-200">{r.hostname || r.mac}</div>
+                    <div className="font-mono text-[11px] text-slate-600">{r.mac}</div>
+                  </td>
+                  <td className="py-2 pr-3">
+                    <NodeStatusBadge status={r.status} />
+                  </td>
+                  <td className="py-2 pr-3 font-mono text-slate-300">
+                    {r.reported ? fmtOffset(r.offset_ms) : <span className="text-slate-600">—</span>}
+                  </td>
+                  <td className="py-2 pr-3">
+                    <SyncBadge row={r} />
+                  </td>
+                  <td className="py-2 pr-3 text-slate-300">{r.tz || <span className="text-slate-600">unknown</span>}</td>
+                  <td className="py-2 pr-3">
+                    <RtcLabel rtcUtc={r.rtc_utc} />
+                  </td>
+                  <td className="py-2 pr-3 text-xs">
+                    {r.issues.length === 0 ? (
+                      <span className="text-slate-600">—</span>
+                    ) : (
+                      <ul className="space-y-0.5">
+                        {r.issues.map((iss, i) => (
+                          <li key={i} className="flex items-start gap-1 text-amber-400/90">
+                            <span className="mt-0.5 inline-flex shrink-0">
+                              <IconAlert className="size-3" />
+                            </span>
+                            {iss}
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </td>
+                  <td className="py-2">
+                    {r.reboot_requested ? (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="inline-flex rounded-full border border-amber-600/40 bg-amber-600/10 px-2 py-0.5 text-[11px] font-semibold text-amber-400">
+                          Queued (≤30s)
+                        </span>
+                        <button
+                          type="button"
+                          className="rounded-lg border border-slate-700 px-2 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                          onClick={() => void cancelReboot(r.id)}
+                          disabled={rebootBusy}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : r.status === 'online' && (!r.synced || r.issues.length > 0) ? (
+                      <button
+                        type="button"
+                        className="rounded-lg border border-cyan-600/50 px-2 py-1 text-xs font-medium text-cyan-300 hover:bg-cyan-600/10 disabled:opacity-50"
+                        onClick={() => setRebootTarget(r)}
+                        disabled={rebootBusy}
+                      >
+                        Reboot OS
+                      </button>
+                    ) : (
+                      <span className="text-slate-600">—</span>
+                    )}
+                  </td>
+                </tr>
+              ))}
+              {rows.length === 0 && (
+                <tr>
+                  <td colSpan={8} className="py-6 text-center text-sm text-slate-600">
+                    No nodes have reported clock telemetry yet — it arrives on the first
+                    Discovery check-in / ready heartbeat.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
+      </section>
+      <ConfirmDialog
+        open={rebootTarget !== null}
+        title="Reboot OS (in-band)?"
+        body="Queue a soft in-band OS reboot via the node's fastfarm-ready heartbeat agent (runs within ≤30 s; no SSH or IPMI/BMC used). The node will PXE-boot into its selected image."
+        confirmLabel="Reboot OS"
+        busy={rebootBusy}
+        onConfirm={() => void requestReboot()}
+        onCancel={() => setRebootTarget(null)}
+      />
+    </>
   );
 }
 
@@ -361,7 +475,10 @@ export function TimePage() {
             <UpstreamCard relay={data.relay} upstream={data.upstream} />
             <SettingsCard settings={data.settings} onSaved={time.refresh} />
           </div>
-          <ClockTable rows={data.nodes} />
+          {data.nodes.some((r) => (r.reported && !r.synced) || r.issues.length > 0) && (
+            <SkewResolutionCard />
+          )}
+          <ClockTable rows={data.nodes} onChanged={time.refresh} />
         </>
       )}
     </div>

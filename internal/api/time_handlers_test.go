@@ -26,11 +26,16 @@ func TestGetTimeRelayMode(t *testing.T) {
 	if err := st.MarkClockState(ctx, skewed.MAC, ptr(int64(2500)), "Europe/Berlin", ptr(false)); err != nil {
 		t.Fatalf("mark clock state: %v", err)
 	}
+	setRebootFlagForTest(t, st, skewed.ID, true)
 	healthy := seedNode(t, st, "aa:bb:cc:00:00:02")
 	if err := st.MarkClockState(ctx, healthy.MAC, ptr(int64(40)), "UTC", ptr(true)); err != nil {
 		t.Fatalf("mark clock state: %v", err)
 	}
 	seedNode(t, st, "aa:bb:cc:00:00:03") // never reported telemetry
+	withinWindow := seedNode(t, st, "aa:bb:cc:00:00:04")
+	if err := st.MarkClockState(ctx, withinWindow.MAC, ptr(int64(-1200)), "UTC", ptr(true)); err != nil {
+		t.Fatalf("mark within-window clock state: %v", err)
+	}
 
 	if err := st.SetSetting(ctx, core.SettingTimeDefaultTz, "UTC"); err != nil {
 		t.Fatalf("set default tz: %v", err)
@@ -64,6 +69,9 @@ func TestGetTimeRelayMode(t *testing.T) {
 	if !skewRow.Reported || skewRow.Synced || skewRow.OffsetMS == nil || *skewRow.OffsetMS != 2500 {
 		t.Errorf("skewed row = %+v, want reported/unsynced/+2500ms", skewRow)
 	}
+	if !skewRow.RebootRequested {
+		t.Error("skewed row omitted reboot_requested=true")
+	}
 	// Skew + timezone drift + local RTC under a UTC cluster default.
 	if len(skewRow.Issues) != 3 {
 		t.Errorf("skewed issues = %v, want 3 (skew, timezone, RTC)", skewRow.Issues)
@@ -85,6 +93,14 @@ func TestGetTimeRelayMode(t *testing.T) {
 	quietRow := byMAC["aa:bb:cc:00:00:03"]
 	if quietRow.Reported || quietRow.Synced || quietRow.OffsetMS != nil || len(quietRow.Issues) != 0 {
 		t.Errorf("quiet row = %+v, want unreported/unsynced/no issues", quietRow)
+	}
+
+	withinWindowRow := byMAC["aa:bb:cc:00:00:04"]
+	if !withinWindowRow.Reported || !withinWindowRow.Synced || len(withinWindowRow.Issues) != 0 {
+		t.Errorf("within-window row = %+v (issues %v), want reported/synced/no issues", withinWindowRow, withinWindowRow.Issues)
+	}
+	if !strings.Contains(w.Body.String(), `"reboot_requested":true`) {
+		t.Errorf("GET /api/v1/time did not expose reboot_requested: %s", w.Body.String())
 	}
 }
 
@@ -170,7 +186,8 @@ func TestUpdateTimeSettings(t *testing.T) {
 func TestNodeTimeConfig(t *testing.T) {
 	st := openTestStore(t)
 	bus := newTestBus(t)
-	srv := newTestServer(t, st, bus)
+	fixed := time.Date(2026, 12, 17, 12, 0, 0, 123456789, time.UTC)
+	srv := newTestServer(t, st, bus, WithNow(func() time.Time { return fixed }))
 	ts := newTestAPIServer(t, srv)
 	ctx := context.Background()
 
@@ -190,6 +207,9 @@ func TestNodeTimeConfig(t *testing.T) {
 	cfg := decode[core.TimeConfigDTO](t, w)
 	if len(cfg.NtpServers) != 0 || cfg.DefaultTZ != "" || cfg.RTCSync {
 		t.Errorf("default config = %+v, want empty/off", cfg)
+	}
+	if cfg.ServerTimeMS != fixed.UnixMilli() {
+		t.Errorf("server_time_ms = %d, want %d", cfg.ServerTimeMS, fixed.UnixMilli())
 	}
 
 	// Tag scope: #rtc-sync opts one node in while the global switch stays off.
@@ -227,5 +247,8 @@ func TestNodeTimeConfig(t *testing.T) {
 	}
 	if cfg.DefaultTZ != "Europe/Berlin" || !cfg.RTCSync {
 		t.Errorf("config = %+v, want default_tz Europe/Berlin + rtc_sync true", cfg)
+	}
+	if cfg.ServerTimeMS != fixed.UnixMilli() {
+		t.Errorf("server_time_ms with upstream config = %d, want %d", cfg.ServerTimeMS, fixed.UnixMilli())
 	}
 }

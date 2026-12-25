@@ -192,6 +192,92 @@ test.describe('FastFarm Web UI smoke suite', () => {
     errs.assertClean();
   });
 
+  test('Time page queues, cancels, and clears skewed node remediation', async ({ page, request }) => {
+    test.setTimeout(60_000);
+    const errs = trackErrors(page);
+    const mac = '52:54:00:aa:bb:46';
+    const ip = '192.0.2.46';
+    let nodeID: string | undefined;
+
+    const ready = async (nodeTimeMS: number) => {
+      const response = await request.post(`/api/v1/nodes/${mac}/ready`, {
+        data: {
+          ip,
+          image: 'default-x86_64',
+          node_time_ms: nodeTimeMS,
+          clock_tz: 'UTC',
+          rtc_utc: true,
+        },
+      });
+      expect(response.ok()).toBeTruthy();
+    };
+
+    try {
+      const checkin = await request.post('/api/v1/checkin', {
+        data: {
+          mac,
+          arch: 'x86_64',
+          hostname: 'time-skew-smoke-01',
+          system_uuid: '00000000-0000-0000-0000-525400aabb46',
+          manufacturer: 'QEMU',
+          product_name: 'Standard PC (Q35)',
+          cpu_model: 'Test Xeon',
+          cpu_cores: 2,
+          cpu_threads: 2,
+          memory_mib: 2048,
+          pci_devices: [],
+          nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+          block_devices: [],
+        },
+      });
+      expect(checkin.ok()).toBeTruthy();
+      nodeID = ((await checkin.json()) as { node_id: string }).node_id;
+      await ready(Date.now() - 5000);
+
+      await page.goto('/time');
+      const row = page.getByRole('row').filter({ hasText: mac });
+      await expect(row).toBeVisible();
+      await expect(row).toContainText('skewed');
+      const guidance = page.getByRole('heading', { name: 'How to resolve clock skew', exact: true });
+      await expect(guidance).toBeVisible();
+      const rebootButton = row.getByRole('button', { name: 'Reboot OS', exact: true });
+      await expect(rebootButton).toBeEnabled();
+
+      await rebootButton.click();
+      const confirmation = page.getByRole('dialog', { name: 'Reboot OS (in-band)?', exact: true });
+      await expect(confirmation).toBeVisible();
+      await expect(confirmation).toContainText('soft in-band OS reboot');
+      await expect(confirmation).toContainText('no SSH or IPMI/BMC used');
+      const requested = page.waitForResponse(
+        (response) =>
+          response.url().endsWith(`/api/v1/nodes/${nodeID}/reboot`) && response.request().method() === 'POST',
+      );
+      await confirmation.getByRole('button', { name: 'Reboot OS', exact: true }).click();
+      expect((await requested).ok()).toBeTruthy();
+      await expect(confirmation).toHaveCount(0);
+      await expect(row.getByText('Queued (≤30s)', { exact: true })).toBeVisible();
+      await expect(row.getByRole('button', { name: 'Cancel', exact: true })).toBeVisible();
+
+      const cancelled = page.waitForResponse(
+        (response) =>
+          response.url().endsWith(`/api/v1/nodes/${nodeID}/reboot`) && response.request().method() === 'DELETE',
+      );
+      await row.getByRole('button', { name: 'Cancel', exact: true }).click();
+      expect((await cancelled).ok()).toBeTruthy();
+      await expect(row.getByText('Queued (≤30s)', { exact: true })).toHaveCount(0);
+      await expect(rebootButton).toBeEnabled();
+
+      // A heartbeat within the ±2 s window clears both skew and the guidance card.
+      await ready(Date.now() - 1000);
+      await page.reload();
+      await expect(row).toContainText('synced');
+      await expect(guidance).toHaveCount(0);
+      errs.assertClean();
+    } finally {
+      if (nodeID) await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
+    }
+  });
+
   test('Inventory queues, cancels, and delivers one-shot in-band OS reboot', async ({ page, request }) => {
     const errs = trackErrors(page);
     const mac = '52:54:00:aa:bb:45';

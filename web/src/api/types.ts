@@ -845,6 +845,8 @@ export interface NodeClockDTO {
   /** hostname,omitempty */
   hostname?: string;
   status: NodeStatus;
+  /** reboot_requested,omitempty */
+  reboot_requested?: boolean;
   /** node has sent clock telemetry at least once */
   reported: boolean;
   /** offset_ms,omitempty — node − server clock offset (ms) */
@@ -878,6 +880,8 @@ export interface TimeConfigDTO {
   default_tz: string;
   /** resolved per node: global setting OR a #rtc-sync tag */
   rtc_sync: boolean;
+  /** server_time_ms,omitempty — FastFarm host clock for HTTP relay sync */
+  server_time_ms?: number;
 }
 
 // ---------------------------------------------------------------------------

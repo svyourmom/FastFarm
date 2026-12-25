@@ -73,9 +73,9 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		{core.TimeSettingsDTO{}, "TimeSettingsDTO", 3},
 		{core.UpdateTimeSettingsRequest{}, "UpdateTimeSettingsRequest", 3},
 		{core.UpstreamNTPDTO{}, "UpstreamNTPDTO", 7},
-		{core.NodeClockDTO{}, "NodeClockDTO", 11},
+		{core.NodeClockDTO{}, "NodeClockDTO", 12},
 		{core.TimeDTO{}, "TimeDTO", 5},
-		{core.TimeConfigDTO{}, "TimeConfigDTO", 3},
+		{core.TimeConfigDTO{}, "TimeConfigDTO", 4},
 	}
 	for _, c := range cases {
 		goFields := goJSONFields(c.goValue)

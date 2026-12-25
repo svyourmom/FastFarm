@@ -37,6 +37,8 @@
 #   FF_RUNS            stop after N successful posts (test hook; 0 = forever)
 #   FF_NTPD_BIN        NTP client used for the one-shot step (default ntpd;
 #                      tests point it at a fake)
+#   FF_DATE_BIN        UTC clock writer for relay fallback (default date;
+#                      tests point it at a fake)
 #   FF_HWCLOCK_BIN     RTC writer used by the opt-in sync (default hwclock;
 #                      tests point it at a fake)
 #   FF_REBOOT_CMD      test hook command run instead of a real reboot
@@ -112,6 +114,7 @@ case "$heartbeat_sec" in "" | *[!0-9]*) heartbeat_sec=30 ;; esac
 runs="${FF_RUNS:-0}"
 case "$runs" in "" | *[!0-9]*) runs=0 ;; esac
 ntp_bin="${FF_NTPD_BIN:-ntpd}"
+date_bin="${FF_DATE_BIN:-date}"
 hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
 console_tty="${FF_CONSOLE_TTY-/dev/tty0}"
 k8s_state_file="${FF_K8S_STATE_FILE:-/run/fastfarm/k8s-state}"
@@ -176,7 +179,7 @@ now_ms() {
     s=$(date +%s 2>/dev/null)
     case "$s" in
         [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
-            printf "%s000" "$s"
+            printf "%s500" "$s"
             return
             ;;
     esac
@@ -217,6 +220,7 @@ rtc_utc_json() {
 ff_ntp_servers=""
 ff_default_tz=""
 ff_rtc_sync=0
+ff_server_time_ms=""
 fetch_time_config() {
     [ -n "$base" ] || return 1
     cfg=$(wget -q -T 5 -O - "$base/api/v1/nodes/$mac/time-config" 2>/dev/null) || return 1
@@ -227,6 +231,8 @@ fetch_time_config() {
         tr -d "\"" | tr -d "[:space:]")
     ff_default_tz=$(printf "%s" "$cfg" |
         sed -n "s/.*\"default_tz\":[[:space:]]*\"\([^\"]*\)\".*/\1/p")
+    ff_server_time_ms=$(printf "%s" "$cfg" |
+        sed -n "s/.*\"server_time_ms\":[[:space:]]*\([0-9][0-9]*\).*/\1/p")
     case "$cfg" in
         *"\"rtc_sync\":true"*) ff_rtc_sync=1 ;;
     esac
@@ -234,24 +240,57 @@ fetch_time_config() {
 }
 
 # apply_time_config — apply the fetched config ephemerally in RAM
-# (§9.8 "Non-Destructive by Default"): NTP sources step the clock once
-# (bounded, best effort — a dead server never stalls the boot flow), the
-# default timezone goes into TZ for this boot session, and the hardware RTC
-# is written back ONLY when the opt-in switch (global setting or #rtc-sync
-# tag) is on. Nothing persistent is ever touched by default.
+# (§9.8 "Non-Destructive by Default"): configured NTP peers step the clock
+# once, in order, until one succeeds. Empty relay mode or failed NTP peers
+# fall back to the FastFarm host clock over HTTP. The default timezone goes
+# into TZ for this boot session, and the hardware RTC is written back ONLY
+# when the opt-in switch (global setting or #rtc-sync tag) is on. Nothing
+# persistent is ever touched by default.
 apply_time_config() {
-    if [ -n "$ff_ntp_servers" ] && command -v "$ntp_bin" >/dev/null 2>&1; then
-        old_ifs=$IFS
-        IFS=,
-        for srv in $ff_ntp_servers; do
-            [ -n "$srv" ] || continue
-            if command -v timeout >/dev/null 2>&1; then
-                timeout 10 "$ntp_bin" -n -q "$srv" 2>/dev/null || true
-            else
-                "$ntp_bin" -n -q "$srv" 2>/dev/null || true
-            fi
-        done
-        IFS=$old_ifs
+    synced=0
+    if [ -n "$ff_ntp_servers" ]; then
+        if command -v "$ntp_bin" >/dev/null 2>&1; then
+            set -- "$ntp_bin"
+        elif [ "$ntp_bin" = "ntpd" ] && command -v busybox >/dev/null 2>&1; then
+            set -- busybox ntpd
+        else
+            set --
+        fi
+        if [ "$#" -gt 0 ]; then
+            old_ifs=$IFS
+            IFS=,
+            for srv in $ff_ntp_servers; do
+                [ -n "$srv" ] || continue
+                if command -v timeout >/dev/null 2>&1; then
+                    if timeout 10 "$@" -n -q -p "$srv" 2>/dev/null; then
+                        synced=1
+                        break
+                    fi
+                elif "$@" -n -q -p "$srv" 2>/dev/null; then
+                    synced=1
+                    break
+                fi
+            done
+            IFS=$old_ifs
+        fi
+        if [ "$synced" != "1" ]; then
+            echo "fastfarm-ready: WARNING — NTP sync failed; trying FastFarm relay clock" >&2
+        fi
+    fi
+    if [ "$synced" != "1" ]; then
+        case "$ff_server_time_ms" in
+            "" | *[!0-9]*) ;;
+            *)
+                if [ "$ff_server_time_ms" -ge 1000000000000 ] 2>/dev/null; then
+                    srv_sec=$(( (ff_server_time_ms + 500) / 1000 ))
+                    if "$date_bin" -u -s "@$srv_sec" >/dev/null 2>&1; then
+                        synced=1
+                    else
+                        echo "fastfarm-ready: WARNING — FastFarm relay clock step failed — continuing" >&2
+                    fi
+                fi
+                ;;
+        esac
     fi
     if [ -n "$ff_default_tz" ]; then
         export TZ="$ff_default_tz"

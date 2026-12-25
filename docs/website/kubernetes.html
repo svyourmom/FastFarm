@@ -58,6 +58,7 @@
   </li>
   <li><strong>Matching node architecture:</strong> <code>x86_64</code> nodes for <code>k8s-x86_64</code> (assigning a mismatched-architecture node is rejected with HTTP 400).</li>
   <li><strong>Optional:</strong> a manual <span class="tag">#k8s</span> tag on candidate nodes. Not required to assign nodes, but it powers the Clustering page's bulk "Add all #k8s nodes" action and matches the image's required-tag convention.</li>
+  <li><strong>Synchronized clocks (recommended):</strong> etcd quorum and k3s TLS certificates are sensitive to skew. Open <strong>Time</strong> (<code>/time</code>); the threshold is <strong>±2 seconds</strong>. In relay mode, verify the FastFarm host clock and let nodes step from its HTTP <code>server_time_ms</code>, or configure upstream NTP and save. For whole-hour Windows local-time RTC offsets, optionally use <span class="tag">#rtc-sync</span> for one boot, then save and click <strong>Reboot OS</strong>.</li>
 </ul>
 
 <h2>Workflow: create → boot → kubectl</h2>
@@ -186,7 +187,7 @@ kubectl logs rocm-smoke</code></pre>
   </tr>
   <tr>
     <td>Amber clock-skew alert on a member</td>
-    <td>The node's clock differs significantly from the cluster clock. Open the <strong>Time</strong> page (<code>/time</code>) to inspect skew and enable RTC sync if needed so etcd and TLS work cleanly.</td>
+    <td>Open the <strong>Time</strong> page (<code>/time</code>) and follow <strong>How to resolve clock skew</strong>. Verify the FastFarm host clock in relay mode, configure reachable upstream NTP servers if needed, and for whole-hour Windows local-time RTC offsets optionally use <span class="tag">#rtc-sync</span> for one boot. Save settings and click <strong>Reboot OS</strong> on the Online member (or power-cycle an offline one); rebuild older custom images first if needed. See the <a href="troubleshooting.html#time--clock-skew">clock-skew troubleshooting guide</a>.</td>
   </tr>
   <tr>
     <td>Cluster degrades after a node dies</td>

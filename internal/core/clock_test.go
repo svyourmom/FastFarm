@@ -19,6 +19,7 @@ func TestClockSynced(t *testing.T) {
 		{"-threshold boundary", ptr(int64(-ClockSkewThresholdMS)), true},
 		{"just beyond +threshold", ptr(int64(ClockSkewThresholdMS + 1)), false},
 		{"just beyond -threshold", ptr(int64(-ClockSkewThresholdMS - 1)), false},
+		{"one second plus jitter remains synced", ptr(int64(1200)), true},
 		{"large drift", ptr(int64(-90000)), false},
 	}
 	for _, tc := range cases {
@@ -51,7 +52,7 @@ func TestClockIssues(t *testing.T) {
 		{
 			name: "skew beyond threshold", offsetMS: ptr(int64(2500)), tz: "UTC",
 			rtcUTC: &utcRTC, defaultTZ: "UTC",
-			want: []string{"clock skew +2500ms exceeds ±500ms"},
+			want: []string{"clock skew +2500ms exceeds ±2000ms"},
 		},
 		{
 			name: "timezone drift", offsetMS: ptr(int64(0)), tz: "Europe/Berlin",

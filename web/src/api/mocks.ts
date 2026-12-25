@@ -263,7 +263,7 @@ const seedNodes: NodeDTO[] = [
     cluster_role: 'control-plane',
     k8s_node: 'node-01',
     k8s_ready: true,
-    // Synced within the ±500ms threshold; UTC RTC.
+    // Synced within the ±2000ms threshold; UTC RTC.
     clock_offset_ms: 12,
     clock_tz: 'UTC',
     rtc_utc: true,
@@ -288,7 +288,7 @@ const seedNodes: NodeDTO[] = [
     last_booted_image_name: 'default',
     cluster_id: 'cluster-beta',
     cluster_role: 'control-plane',
-    // Significantly skewed (|−2400| > 500ms): trips the Time page's skew
+    // Significantly skewed (|−2400| > 2000ms): trips the Time page's skew
     // warning and the K8s clock-skew preflight on cluster-beta.
     clock_offset_ms: -2400,
     clock_tz: 'UTC',
@@ -1355,7 +1355,7 @@ function refreshTags(n: NodeDTO) {
 }
 
 /** Mirrors core.ClockSkewThresholdMS (internal/core/dto.go). */
-const CLOCK_SKEW_THRESHOLD_MS = 500;
+const CLOCK_SKEW_THRESHOLD_MS = 2000;
 
 /**
  * mkClockRow derives one Time-page row from a fixture node, mirroring
@@ -1383,6 +1383,7 @@ function mkClockRow(n: NodeDTO): NodeClockDTO {
     mac: n.mac,
     hostname: n.hostname,
     status: n.status,
+    reboot_requested: n.reboot_requested,
     reported,
     offset_ms: n.clock_offset_ms,
     tz: n.clock_tz,

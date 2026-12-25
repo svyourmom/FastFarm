@@ -288,15 +288,16 @@ Build status and queue badges (Image Management):
 
 ### 4.7 Time (`/time`)
 
-**Layout**: **Cluster Time Reference** UTC clock header above a two-column settings/upstream grid (**Upstream Time Sources** + **Boot-Time Settings (Stateless)**), followed by the full-width **Node Clocks** table. Polls `GET /api/v1/time` every 15 s (with a manual **Refresh** button).
+**Layout**: **Cluster Time Reference** UTC clock header above a two-column settings/upstream grid (**Upstream Time Sources** + **Boot-Time Settings (Stateless)**), a dynamic amber **How to resolve clock skew** card when needed, and the full-width **Node Clocks** table. Polls `GET /api/v1/time` every 15 s (with a manual **Refresh** button).
 
-- **Cluster Time Reference**: Displays the FastFarm host's live UTC clock (`server_time`), which serves as the baseline for server-computed per-node clock skew.
-- **Upstream Time Sources**: Shows each configured upstream NTP server's probe status (`synced` green with stratum / offset / RTT / last check, or `unreachable` red with error), or a **relay mode** notice when no upstream servers are configured.
+- **Cluster Time Reference**: Displays the FastFarm host's live UTC clock (`server_time`), which serves as the baseline for server-computed per-node clock skew. The sync threshold is **±2 seconds**.
+- **Upstream Time Sources**: Shows each configured upstream NTP server's probe status (`synced` green with stratum / offset / RTT / last check, or `unreachable` red with error). With no upstream servers, **relay mode** explains that nodes step their in-RAM clocks from the FastFarm host over HTTP using `server_time_ms` at boot; configured NTP peers are tried first with `ntpd -n -q -p`, with HTTP relay fallback when all fail.
 - **Boot-Time Settings (Stateless)** (`PATCH /api/v1/time`):
   - **Upstream NTP sources** (comma-separated hostnames/IPs; empty → relay mode).
   - **Default timezone** (IANA name applied ephemerally in RAM on boot; empty leaves node TZ untouched).
-  - **Write system time to hardware RTC (opt-in)** amber checkbox (`rtc_sync`, **off by default**): runs `hwclock --systohc --utc` at boot globally or per-node via `#rtc-sync`.
-- **Node Clocks Table**: Lists each node's `Node` (hostname + MAC), `Status`, `Skew` (`±ms`/`±s`), `Sync` (`synced` / `skewed` / `no data`), `Timezone`, `RTC` (`UTC` / `local` amber warning / `unknown`), and `Notes` (e.g. clock-drift or local-RTC discrepancy warnings).
+  - **Write system time to hardware RTC (opt-in)** amber checkbox (`rtc_sync`, **off by default**): runs `hwclock --systohc --utc` at boot globally or per-node via `#rtc-sync` to persist an already-synced clock; it does not sync a skewed clock by itself.
+- **Skew Resolution Card**: Appears above **Node Clocks** whenever a reported node is skewed or has clock issues. It gives numbered steps to verify the FastFarm host/NTP source, optionally handle hours-off local-time RTCs with `#rtc-sync`, and apply settings with **Reboot OS** (or **Sync All → Rebuild** for older custom images).
+- **Node Clocks Table**: Lists each node's `Node` (hostname + MAC), `Status`, `Skew` (`±ms`/`±s`), `Sync` (`synced` / `skewed` / `no data`), `Timezone`, `RTC` (`UTC` / `local` amber warning / `unknown`), `Notes`, and **Action**. Online skewed nodes offer **Reboot OS** with the standard **Reboot OS (in-band)?** confirmation; queued nodes show amber **Queued (≤30s)** plus **Cancel**, using the existing reboot/cancel APIs without new routes.
 
 ---
 

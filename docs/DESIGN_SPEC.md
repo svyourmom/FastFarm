@@ -458,6 +458,8 @@ services:
 
 - **Non-Destructive by Default**: FastFarm does not modify node BIOS/UEFI hardware clocks or timezone settings unless explicitly opted in on the **Time** page.
 - **Stateless OS Time Sync & Opt-In Hardware RTC Sync**: Operators can configure an upstream NTP source (or local relay) applied ephemerally in RAM, or explicitly opt in to syncing UTC time back to node BIOS/UEFI RTCs ahead of Kubernetes clustering.
+- **Relay and fallback contract**: `GET /api/v1/nodes/{mac}/time-config` includes `server_time_ms` from the FastFarm host clock. With an empty NTP list (relay mode), or when every configured NTP peer fails, the boot agent rounds that timestamp to the nearest second and steps the in-RAM clock with `date -u -s`; configured peers use `ntpd -n -q -p` (with BusyBox fallback). BusyBox whole-second telemetry is reported at the bucket midpoint, and the skew threshold is **±2000 ms**.
+- **Remediation UX**: `/time` renders a dynamic amber **How to resolve clock skew** card when any reported node is skewed or has clock issues. Online nodes have inline **Reboot OS** / **Queued (≤30s)** + **Cancel** actions using the existing node reboot endpoints and **Reboot OS (in-band)?** confirmation; no new HTTP routes are introduced. Hardware RTC sync only persists an already-synced OS clock and is optional via the global setting or `#rtc-sync`.
 
 ### 9.6 Companion Plugin System (Stateless External Executors)
 

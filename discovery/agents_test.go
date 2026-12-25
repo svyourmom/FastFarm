@@ -741,13 +741,13 @@ func TestReadyShAppliesTimeConfig(t *testing.T) {
 		t.Errorf("time-config path = %q, want %q", fetches[0].Path, want)
 	}
 
-	// The configured NTP source was stepped from (fake ntpd -n -q <server>).
+	// The configured NTP source was stepped from (fake ntpd -n -q -p <server>).
 	ntpdArgs, err := os.ReadFile(ntpdLog)
 	if err != nil {
 		t.Fatalf("fake ntpd was not invoked (time config not applied?): %v", err)
 	}
-	if !strings.Contains(string(ntpdArgs), "-n -q 10.0.0.9") {
-		t.Errorf("ntpd args = %q, want them to contain %q", ntpdArgs, "-n -q 10.0.0.9")
+	if !strings.Contains(string(ntpdArgs), "-n -q -p 10.0.0.9") {
+		t.Errorf("ntpd args = %q, want them to contain %q", ntpdArgs, "-n -q -p 10.0.0.9")
 	}
 
 	// The opt-in RTC sync ran with the documented flags and a loud warning.
@@ -772,6 +772,87 @@ func TestReadyShAppliesTimeConfig(t *testing.T) {
 	}
 	if rr.NodeTimeMS <= 0 {
 		t.Errorf("NodeTimeMS = %d, want > 0 (date is available on the test host)", rr.NodeTimeMS)
+	}
+}
+
+// TestReadyShClockSyncFallback covers relay mode, NTP failure fallback, and
+// the NTP success path. FF_DATE_BIN and FF_NTPD_BIN are recording fakes so the
+// tests never step the host clock.
+func TestReadyShClockSyncFallback(t *testing.T) {
+	const relayConfig = `{"ntp_servers":[],"default_tz":"UTC","rtc_sync":false,"server_time_ms":1798212457600}`
+	const ntpConfig = `{"ntp_servers":["10.0.0.9"],"default_tz":"UTC","rtc_sync":false,"server_time_ms":1798212457600}`
+	tests := []struct {
+		name       string
+		config     string
+		ntpExit    int
+		wantNTP    bool
+		wantDate   bool
+		wantNTPArg string
+	}{
+		{name: "relay mode steps rounded server time", config: relayConfig, wantDate: true},
+		{name: "NTP failure falls back to relay", config: ntpConfig, ntpExit: 1, wantNTP: true, wantDate: true, wantNTPArg: "-n -q -p 10.0.0.9"},
+		{name: "NTP success skips relay step", config: ntpConfig, wantNTP: true, wantNTPArg: "-n -q -p 10.0.0.9"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := newPostServer(t, http.StatusOK)
+			ps.setTimeConfig(tt.config)
+			tmp := t.TempDir()
+			ntpdLog := filepath.Join(tmp, "ntpd-args.txt")
+			dateLog := filepath.Join(tmp, "date-args.txt")
+			fakeNtpd := filepath.Join(tmp, "fake-ntpd")
+			fakeDate := filepath.Join(tmp, "fake-date")
+			writeFake := func(path, log string, exit int) {
+				t.Helper()
+				exitCode := "0"
+				if exit != 0 {
+					exitCode = "1"
+				}
+				script := "#!/bin/sh\nprintf \"%s\\n\" \"$*\" >> \"" + log + "\"\nexit " + exitCode + "\n"
+				if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+					t.Fatalf("write fake %s: %v", filepath.Base(path), err)
+				}
+			}
+			writeFake(fakeNtpd, ntpdLog, tt.ntpExit)
+			writeFake(fakeDate, dateLog, 0)
+
+			runScript(t, "fastfarm-ready.sh",
+				"FF_SERVER="+ps.srv.URL,
+				"FF_IP=10.0.0.8",
+				"FF_MAC=52:54:00:aa:bb:04",
+				"FF_IMAGE=default",
+				"FF_HEARTBEAT_SEC=0",
+				"FF_RUNS=1",
+				"FF_NTPD_BIN="+fakeNtpd,
+				"FF_DATE_BIN="+fakeDate,
+			)
+
+			readLog := func(path string) string {
+				t.Helper()
+				data, err := os.ReadFile(path)
+				if os.IsNotExist(err) {
+					return ""
+				}
+				if err != nil {
+					t.Fatalf("read fake log %s: %v", path, err)
+				}
+				return string(data)
+			}
+			ntpdArgs := readLog(ntpdLog)
+			dateArgs := readLog(dateLog)
+			if tt.wantNTP && !strings.Contains(ntpdArgs, tt.wantNTPArg) {
+				t.Errorf("ntpd args = %q, want them to contain %q", ntpdArgs, tt.wantNTPArg)
+			}
+			if !tt.wantNTP && ntpdArgs != "" {
+				t.Errorf("ntpd invoked in relay mode: %q", ntpdArgs)
+			}
+			if tt.wantDate && !strings.Contains(dateArgs, "-u -s @1798212458") {
+				t.Errorf("date args = %q, want rounded relay step -u -s @1798212458", dateArgs)
+			}
+			if !tt.wantDate && dateArgs != "" {
+				t.Errorf("date fallback invoked after successful NTP: %q", dateArgs)
+			}
+		})
 	}
 }
 

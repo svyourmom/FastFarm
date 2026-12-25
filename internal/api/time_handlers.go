@@ -139,17 +139,18 @@ func (s *Server) handleGetTime(w http.ResponseWriter, r *http.Request) {
 	}
 	for _, n := range nodes {
 		row := core.NodeClockDTO{
-			ID:         n.ID,
-			MAC:        n.MAC,
-			Hostname:   n.Hostname,
-			Status:     n.Status,
-			Reported:   n.ClockOffsetMS != nil,
-			OffsetMS:   n.ClockOffsetMS,
-			TZ:         n.ClockTZ,
-			RTCUtc:     n.RTCUtc,
-			Synced:     core.ClockSynced(n.ClockOffsetMS),
-			Issues:     core.ClockIssues(n.ClockOffsetMS, n.ClockTZ, n.RTCUtc, settings.DefaultTZ),
-			LastSeenAt: n.LastSeenAt,
+			ID:              n.ID,
+			MAC:             n.MAC,
+			Hostname:        n.Hostname,
+			Status:          n.Status,
+			RebootRequested: n.RebootRequested,
+			Reported:        n.ClockOffsetMS != nil,
+			OffsetMS:        n.ClockOffsetMS,
+			TZ:              n.ClockTZ,
+			RTCUtc:          n.RTCUtc,
+			Synced:          core.ClockSynced(n.ClockOffsetMS),
+			Issues:          core.ClockIssues(n.ClockOffsetMS, n.ClockTZ, n.RTCUtc, settings.DefaultTZ),
+			LastSeenAt:      n.LastSeenAt,
 		}
 		if row.Issues == nil {
 			row.Issues = []string{}
@@ -252,9 +253,10 @@ func (s *Server) handleNodeTimeConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cfg := core.TimeConfigDTO{
-		NtpServers: settings.NtpServers,
-		DefaultTZ:  settings.DefaultTZ,
-		RTCSync:    settings.RTCSync,
+		NtpServers:   settings.NtpServers,
+		DefaultTZ:    settings.DefaultTZ,
+		RTCSync:      settings.RTCSync,
+		ServerTimeMS: s.now().UnixMilli(),
 	}
 	if !cfg.RTCSync {
 		// Tag scope: a #rtc-sync manual tag opts this node in even while

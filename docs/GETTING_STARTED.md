@@ -130,6 +130,21 @@ You know with certainty that a node has booted into at least the default image w
 
 ---
 
+## 7. Time Sync & Fixing Clock Skew
+
+Open the **Time** page (`/time`) to inspect the FastFarm host UTC reference and each node's reported offset. A node is **synced** within **±2 seconds**; larger offsets and timezone/RTC discrepancies are shown as amber issues.
+
+- **Relay mode (empty upstream NTP list):** at boot, the node fetches `server_time_ms` from FastFarm and steps its in-RAM clock to the FastFarm host clock over HTTP. No UDP/123 NTP server is started by FastFarm. The FastFarm host itself must be accurate; check it with `timedatectl` or your host NTP service.
+- **Upstream NTP:** add servers such as `pool.ntp.org`, `time.cloudflare.com`, or a LAN router IP and click **Save settings**. At boot nodes try `ntpd -n -q -p <server>` (including the BusyBox fallback) and use the HTTP relay clock if every NTP peer fails.
+
+To fix skew:
+
+1. If all nodes are skewed in relay mode, correct the FastFarm host clock first, then save the time settings and reboot the nodes.
+2. If an offset is a multiple of one hour (for example `-5h` or `-6h` after a Windows local-time RTC), the BIOS/UEFI clock may be the cause. Optionally enable **Write system time to the hardware RTC (opt-in)** globally or tag one node `#rtc-sync` for one boot, then turn it back off. This only persists an already-synced OS clock; it does not fix skew without NTP or relay sync.
+3. Save the settings and click **Reboot OS** on an Online skewed node (or power-cycle an offline node). The amber **Queued (≤30s)** state can be cancelled before the heartbeat delivers it. If a custom image predates this update, click **Sync All → Rebuild** on the **Images** page first.
+
+---
+
 ## Next Steps
 
 Once your first node boots cleanly into the built-in default starter image and reports **Online**:

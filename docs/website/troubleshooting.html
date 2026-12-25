@@ -217,9 +217,16 @@
   <li>The imported file pinned the node to an image name that doesn't exist in FastFarm yet. Create, rename, or Git-sync an image with that exact name and FastFarm automatically binds the pin and queues its on-demand build (or click <strong>Clear</strong> in the node's Inventory drawer).</li>
 </ul>
 
+<h2 id="time--clock-skew">Time &amp; clock skew</h2>
+
 <h3>Amber clock-skew warning on Time or Clustering</h3>
 <ul>
-  <li>Open the <strong>Time</strong> page (<code>/time</code>) to inspect per-node offset and whether any node's hardware RTC is kept in <code>local</code> time instead of <code>UTC</code>. Configure upstream NTP sources (applied ephemerally at boot) and, if BIOS/UEFI clocks have drifted, opt into <strong>Write system time to hardware RTC</strong> (or tag specific nodes <span class="tag">#rtc-sync</span>) and reboot them.</li>
+  <li>Open the <strong>Time</strong> page (<code>/time</code>) and follow <strong>How to resolve clock skew</strong>. Offsets within <strong>±2 seconds</strong> are synced; inspect the per-node offset and any <code>local</code> versus <code>UTC</code> RTC warning.</li>
+  <li><strong>All nodes skewed in relay mode:</strong> an empty upstream NTP list uses HTTP relay sync at boot. Verify the FastFarm host clock with <code>timedatectl</code> or its host NTP service, save the settings, and reboot the nodes. FastFarm does not start a UDP/123 NTP server.</li>
+  <li><strong>Host clock drift:</strong> correct the FastFarm host with its NTP/time service first. For sub-second precision, add upstream NTP servers on <code>/time</code> and click <strong>Save settings</strong>.</li>
+  <li><strong>Hours-off BIOS/UEFI clock:</strong> a multiple-of-one-hour offset (for example -5h/-6h) can come from a Windows local-time RTC. Optionally enable <strong>Write system time to hardware RTC</strong> globally or tag one node <span class="tag">#rtc-sync</span> for one boot, then turn it off. This persists an already-synced clock; it does not fix skew without NTP or relay sync.</li>
+  <li><strong>Upstream NTP unreachable:</strong> check DNS, UDP/123 reachability, and the server names on <code>/time</code>. Nodes try <code>ntpd -n -q -p</code> (including BusyBox) and fall back to the FastFarm HTTP relay clock if every peer fails.</li>
+  <li><strong>Custom image not syncing:</strong> click <strong>Sync All → Rebuild</strong> on the <strong>Images</strong> page if the image predates this update. Save time settings, then click <strong>Reboot OS</strong> on an Online skewed node (or power-cycle an offline node). Cancel is available while the reboot is <strong>Queued (≤30s)</strong>.</li>
 </ul>
 
 <h3>Companion plugin actions are greyed out or return 400</h3>

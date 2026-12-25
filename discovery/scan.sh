@@ -35,25 +35,25 @@ read_first_line() {
     if [ -r "$1" ]; then
         IFS= read -r line <"$1" 2>/dev/null || line=""
     fi
-    printf '%s' "$line"
+    printf "%s" "$line"
 }
 
 # sanitize <string> — strip control characters (JSON strings may not contain
 # raw 0x00–0x1f; sysfs/proc values are otherwise plain ASCII).
 sanitize() {
-    printf '%s' "$1" | tr -d '\000-\037'
+    printf "%s" "$1" | tr -d "\000-\037"
 }
 
 # json_escape <string> — escape backslash and double-quote for JSON.
 # Input must be pre-sanitized (no raw control characters).
 json_escape() {
-    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g'
+    printf "%s" "$1" | sed -e "s/\\\\/\\\\\\\\/g" -e "s/\"/\\\\\"/g"
 }
 
 # is_num <string> — true when <string> is a non-negative decimal integer.
 is_num() {
     case "$1" in
-        '' | *[!0-9]*) return 1 ;;
+        "" | *[!0-9]*) return 1 ;;
         *) return 0 ;;
     esac
 }
@@ -61,21 +61,21 @@ is_num() {
 # normalize_mac <mac> — lowercase, colon-separated. Accepts aa:bb:...,
 # AA-BB-..., and bare aabbccddeeff. Unparseable input is returned lowercased.
 normalize_mac() {
-    m=$(printf '%s' "$1" | tr 'A-F' 'a-f' | tr -d ' ')
+    m=$(printf "%s" "$1" | tr "A-F" "a-f" | tr -d " ")
     case "$m" in
-        *-*) m=$(printf '%s' "$m" | tr '-' ':') ;;
+        *-*) m=$(printf "%s" "$m" | tr "-" ":") ;;
     esac
     case "$m" in
-        *:*) printf '%s' "$m" ;;
-        ????????????) printf '%s' "$m" | sed 's/../&:/g; s/:$//' ;;
-        *) printf '%s' "$m" ;;
+        *:*) printf "%s" "$m" ;;
+        ????????????) printf "%s" "$m" | sed "s/../&:/g; s/:$//" ;;
+        *) printf "%s" "$m" ;;
     esac
 }
 
 # cmdline_arg <key> — value of key=value in the kernel command line (last
 # occurrence wins). Used for BOOTIF=/FF_*= boot parameters.
 cmdline_arg() {
-    tr ' ' '\n' <"$PROC_ROOT/cmdline" 2>/dev/null |
+    tr " " "\n" <"$PROC_ROOT/cmdline" 2>/dev/null |
         grep "^$1=" | tail -n 1 | cut -d= -f2-
 }
 
@@ -84,27 +84,27 @@ cmdline_arg() {
 # now_ms — epoch milliseconds on stdout; "0" when the clock is unusable
 # (docs/DESIGN_SPEC.md §9.8). BusyBox date has no %N support (it prints
 # nothing for %3N), so try the millisecond format first and verify a 13-digit
-# result, then fall back to whole seconds padded with "000". The server
-# treats 0 as "not reported" and never computes a skew from it.
+# result, then fall back to the midpoint of the whole-second bucket ("500").
+# The server treats 0 as "not reported" and never computes a skew from it.
 now_ms() {
     t=$(date +%s%3N 2>/dev/null)
     case "$t" in
         [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
-            printf '%s' "$t"
+            printf "%s" "$t"
             return
             ;;
     esac
     s=$(date +%s 2>/dev/null)
     case "$s" in
         [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9])
-            printf '%s000' "$s"
+            printf "%s500" "$s"
             return
             ;;
     esac
-    printf '0'
+    printf "0"
 }
 
-# detect_tz — the node's IANA timezone on stdout ("" = unknown): the
+# detect_tz — the node IANA timezone on stdout ("" = unknown): the
 # Debian-style /etc/timezone first, else the zoneinfo suffix of the
 # /etc/localtime symlink. Read through FIXTURE_ROOT like /proc and /sys.
 detect_tz() {
@@ -118,7 +118,7 @@ detect_tz() {
             */zoneinfo/*) tz=${link##*/zoneinfo/} ;;
         esac
     fi
-    printf '%s' "$tz"
+    printf "%s" "$tz"
 }
 
 # rtc_utc_json — "true"/"false" when /etc/adjtime declares the hardware RTC
@@ -126,14 +126,14 @@ detect_tz() {
 # omitted) when the file is missing or declares neither.
 rtc_utc_json() {
     [ -r "$ETC_ROOT/adjtime" ] || {
-        printf ''
+        printf ""
         return
     }
-    mode=$(tail -n 1 "$ETC_ROOT/adjtime" 2>/dev/null | tr -d ' \t\r')
+    mode=$(tail -n 1 "$ETC_ROOT/adjtime" 2>/dev/null | tr -d " \t\r")
     case "$mode" in
-        UTC) printf 'true' ;;
-        LOCAL) printf 'false' ;;
-        *) printf '' ;;
+        UTC) printf "true" ;;
+        LOCAL) printf "false" ;;
+        *) printf "" ;;
     esac
 }
 
@@ -198,7 +198,7 @@ manufacturer=$(sanitize "$(read_first_line "$SYS_ROOT/class/dmi/id/sys_vendor")"
 product_name=$(sanitize "$(read_first_line "$SYS_ROOT/class/dmi/id/product_name")")
 hostname=$(sanitize "$(read_first_line "$PROC_ROOT/sys/kernel/hostname")")
 
-machine=$(uname -m 2>/dev/null || printf 'unknown')
+machine=$(uname -m 2>/dev/null || printf "unknown")
 case "$machine" in
     aarch64 | arm64) arch="arm64" ;;
     *) arch="$machine" ;;
@@ -207,28 +207,28 @@ esac
 # --------------------------------------------------------------------- CPU
 
 cpuinfo="$PROC_ROOT/cpuinfo"
-cpu_model=$(grep -m 1 -i '^model name' "$cpuinfo" 2>/dev/null |
-    cut -d: -f2- | sed 's/^ //')
+cpu_model=$(grep -m 1 -i "^model name" "$cpuinfo" 2>/dev/null |
+    cut -d: -f2- | sed "s/^ //")
 if [ -z "$cpu_model" ]; then
     # ARM layouts label the SoC line "Processor" (capital P — distinct from
     # the lowercase logical-CPU "processor" lines); never fail on absence.
-    cpu_model=$(grep -m 1 '^Processor' "$cpuinfo" 2>/dev/null |
-        cut -d: -f2- | sed 's/^ //')
+    cpu_model=$(grep -m 1 "^Processor" "$cpuinfo" 2>/dev/null |
+        cut -d: -f2- | sed "s/^ //")
 fi
 cpu_model=$(sanitize "$cpu_model")
 
-cpu_threads=$(grep -c '^processor' "$cpuinfo" 2>/dev/null)
+cpu_threads=$(grep -c "^processor" "$cpuinfo" 2>/dev/null)
 is_num "$cpu_threads" || cpu_threads=0
-cpu_cores=$(grep -m 1 -i '^cpu cores' "$cpuinfo" 2>/dev/null |
-    cut -d: -f2 | tr -d ' ')
+cpu_cores=$(grep -m 1 -i "^cpu cores" "$cpuinfo" 2>/dev/null |
+    cut -d: -f2 | tr -d " ")
 is_num "$cpu_cores" || cpu_cores="$cpu_threads" # no SMT info → 1:1 with threads
 [ "$cpu_cores" -ge 1 ] 2>/dev/null || cpu_cores="$cpu_threads"
 
 # ----------------------------------------------------------------- memory
 
 # MemTotal is reported in kB; the contract wants MiB (integer division).
-mem_kb=$(grep -m 1 '^MemTotal' "$PROC_ROOT/meminfo" 2>/dev/null |
-    awk '{print $2}')
+mem_kb=$(grep -m 1 "^MemTotal" "$PROC_ROOT/meminfo" 2>/dev/null |
+    awk "{print \$2}")
 is_num "$mem_kb" || mem_kb=0
 memory_mib=$((mem_kb / 1024))
 
@@ -298,7 +298,7 @@ for path in "$SYS_ROOT"/block/*; do
     esac
     model=$(sanitize "$(read_first_line "$path/device/model")")
     # NVMe model files are multi-line; keep the first line only.
-    model=$(printf '%s' "$model" | head -n 1)
+    model=$(printf "%s" "$model" | head -n 1)
 
     blk="{\"name\":\"$(json_escape "$name")\",\"size_bytes\":$size_bytes,\"transport\":\"$transport\""
     if [ -n "$model" ]; then
@@ -310,7 +310,7 @@ done
 
 # ------------------------------------------------------------------- output
 
-out='{'
+out="{"
 out="$out\"mac\":\"$(json_escape "$boot_mac")\""
 [ -n "$hostname" ] && out="$out,\"hostname\":\"$(json_escape "$hostname")\""
 [ -n "$system_uuid" ] && out="$out,\"system_uuid\":\"$(json_escape "$system_uuid")\""
@@ -334,4 +334,4 @@ rtc_json=$(rtc_utc_json)
 
 out="$out}"
 
-printf '%s\n' "$out"
+printf "%s\n" "$out"

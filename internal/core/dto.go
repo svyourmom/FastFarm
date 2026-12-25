@@ -610,9 +610,9 @@ type UpdateSettingsRequest struct {
 
 // ClockSkewThresholdMS is the |node−server| offset above which a node counts
 // as significantly skewed: it trips the Time page's skew warnings and the
-// K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2 — etcd quorum and TLS
-// certificate validation degrade well before a full second of drift).
-const ClockSkewThresholdMS int64 = 500
+// K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2). The ±2 s window avoids
+// false positives from one-second-resolution BusyBox clocks and HTTP jitter.
+const ClockSkewThresholdMS int64 = 2000
 
 // TimeSettingsDTO is the Time page's stateless NTP / RTC-sync configuration.
 type TimeSettingsDTO struct {
@@ -646,17 +646,18 @@ type UpstreamNTPDTO struct {
 
 // NodeClockDTO is one row of the Time page's per-node clock table.
 type NodeClockDTO struct {
-	ID         string     `json:"id"`
-	MAC        string     `json:"mac"`
-	Hostname   string     `json:"hostname,omitempty"`
-	Status     NodeStatus `json:"status"`
-	Reported   bool       `json:"reported"`            // node has sent clock telemetry at least once
-	OffsetMS   *int64     `json:"offset_ms,omitempty"` // node − server clock offset (ms)
-	TZ         string     `json:"tz,omitempty"`        // node's IANA timezone
-	RTCUtc     *bool      `json:"rtc_utc,omitempty"`   // hardware RTC kept in UTC
-	Synced     bool       `json:"synced"`              // reported && |offset| ≤ ClockSkewThresholdMS
-	Issues     []string   `json:"issues"`              // skew / timezone / RTC discrepancy notes
-	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
+	ID              string     `json:"id"`
+	MAC             string     `json:"mac"`
+	Hostname        string     `json:"hostname,omitempty"`
+	Status          NodeStatus `json:"status"`
+	RebootRequested bool       `json:"reboot_requested,omitempty"`
+	Reported        bool       `json:"reported"`            // node has sent clock telemetry at least once
+	OffsetMS        *int64     `json:"offset_ms,omitempty"` // node − server clock offset (ms)
+	TZ              string     `json:"tz,omitempty"`        // node's IANA timezone
+	RTCUtc          *bool      `json:"rtc_utc,omitempty"`   // hardware RTC kept in UTC
+	Synced          bool       `json:"synced"`              // reported && |offset| ≤ ClockSkewThresholdMS
+	Issues          []string   `json:"issues"`              // skew / timezone / RTC discrepancy notes
+	LastSeenAt      *time.Time `json:"last_seen_at,omitempty"`
 }
 
 // TimeDTO is the GET /api/v1/time payload: FastFarm's UTC reference clock,
@@ -675,9 +676,10 @@ type TimeDTO struct {
 // on this node's boot. RTC sync is resolved per node — the global setting
 // OR a #rtc-sync tag on the node (tag scope, docs/DESIGN_SPEC.md §9.8).
 type TimeConfigDTO struct {
-	NtpServers []string `json:"ntp_servers"`
-	DefaultTZ  string   `json:"default_tz"`
-	RTCSync    bool     `json:"rtc_sync"`
+	NtpServers   []string `json:"ntp_servers"`
+	DefaultTZ    string   `json:"default_tz"`
+	RTCSync      bool     `json:"rtc_sync"`
+	ServerTimeMS int64    `json:"server_time_ms,omitempty"`
 }
 
 // --- Logs ----------------------------------------------------------------------------------
