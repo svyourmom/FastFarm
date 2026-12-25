@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -519,79 +520,97 @@ func TestClusterLiveness(t *testing.T) {
 		}
 	})
 
-	t.Run("control-plane online with no workers is ready", func(t *testing.T) {
-		s := newTestStore(t)
-		ctx := context.Background()
-		c := mustCreateCluster(t, s, "lab-cp-only")
-		mustUpsert(t, s, "aa:bb:cc:dd:ee:01")
-		mustAssign(t, s, c, "aa:bb:cc:dd:ee:01", core.RoleControlPlane)
-		if _, err := s.MarkHeartbeat(ctx, "aa:bb:cc:dd:ee:01", "10.0.0.1"); err != nil {
-			t.Fatalf("MarkHeartbeat: %v", err)
-		}
-		l, err := s.ClusterLiveness(ctx, c.ID)
-		if err != nil {
-			t.Fatalf("ClusterLiveness: %v", err)
-		}
-		if l.NodeCount != 1 || !l.CPOnline || l.WorkerReady != 0 || l.Status != core.ClusterReady {
-			t.Errorf("liveness = %+v, want 1 member / CP online / ready", l)
-		}
-	})
-
-	t.Run("worker offline makes the cluster forming", func(t *testing.T) {
-		s := newTestStore(t)
-		ctx := context.Background()
-		c := mustCreateCluster(t, s, "lab-workers")
-		mustUpsert(t, s, "aa:bb:cc:dd:ee:01")
-		mustUpsert(t, s, "aa:bb:cc:dd:ee:02")
-		mustUpsert(t, s, "aa:bb:cc:dd:ee:03")
-		mustAssign(t, s, c, "aa:bb:cc:dd:ee:01", core.RoleControlPlane)
-		mustAssign(t, s, c, "aa:bb:cc:dd:ee:02", core.RoleWorker)
-		mustAssign(t, s, c, "aa:bb:cc:dd:ee:03", core.RoleWorker)
-		for _, mac := range []string{"aa:bb:cc:dd:ee:01", "aa:bb:cc:dd:ee:02"} {
-			if _, err := s.MarkHeartbeat(ctx, mac, "10.0.0.9"); err != nil {
-				t.Fatalf("MarkHeartbeat(%s): %v", mac, err)
+	type workerState struct {
+		online bool
+		ready  bool
+	}
+	tests := []struct {
+		name            string
+		cpOnline        bool
+		cpReady         bool
+		withKubeconfig  bool
+		workers         []workerState
+		wantStatus      core.ClusterStatus
+		wantCPOnline    bool
+		wantWorkerReady int
+	}{
+		{
+			name: "CP OS online without k8s readiness", cpOnline: true,
+			wantStatus: core.ClusterProvisioning,
+		},
+		{
+			name: "CP k8s ready without kubeconfig", cpOnline: true, cpReady: true,
+			wantStatus: core.ClusterProvisioning,
+		},
+		{
+			name: "CP not ready with kubeconfig", cpOnline: true, withKubeconfig: true,
+			wantStatus: core.ClusterProvisioning,
+		},
+		{
+			name: "CP ready with no workers", cpOnline: true, cpReady: true, withKubeconfig: true,
+			wantStatus: core.ClusterReady, wantCPOnline: true,
+		},
+		{
+			name: "CP ready but worker is joining", cpOnline: true, cpReady: true, withKubeconfig: true,
+			workers:    []workerState{{online: true, ready: false}},
+			wantStatus: core.ClusterForming, wantCPOnline: true,
+		},
+		{
+			name: "CP and all workers ready", cpOnline: true, cpReady: true, withKubeconfig: true,
+			workers:    []workerState{{online: true, ready: true}, {online: true, ready: true}},
+			wantStatus: core.ClusterReady, wantCPOnline: true, wantWorkerReady: 2,
+		},
+		{
+			name: "CP offline remains provisioning with ready worker", cpOnline: false,
+			workers:    []workerState{{online: true, ready: true}},
+			wantStatus: core.ClusterProvisioning, wantWorkerReady: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newTestStore(t)
+			ctx := context.Background()
+			c := mustCreateCluster(t, s, "lab-liveness")
+			const cpMAC = "aa:bb:cc:dd:ee:01"
+			mustUpsert(t, s, cpMAC)
+			mustAssign(t, s, c, cpMAC, core.RoleControlPlane)
+			if tt.cpOnline {
+				if _, err := s.MarkHeartbeat(ctx, cpMAC, "10.0.0.1"); err != nil {
+					t.Fatalf("MarkHeartbeat(CP): %v", err)
+				}
+				if err := s.MarkK8sState(ctx, cpMAC, "cp-node", tt.cpReady); err != nil {
+					t.Fatalf("MarkK8sState(CP): %v", err)
+				}
 			}
-		}
-		l, err := s.ClusterLiveness(ctx, c.ID)
-		if err != nil {
-			t.Fatalf("ClusterLiveness: %v", err)
-		}
-		if l.NodeCount != 3 || !l.CPOnline || l.WorkerReady != 1 || l.Status != core.ClusterForming {
-			t.Errorf("liveness = %+v, want 3 members / 1 worker ready / forming", l)
-		}
-
-		// All workers online → ready.
-		if _, err := s.MarkHeartbeat(ctx, "aa:bb:cc:dd:ee:03", "10.0.0.10"); err != nil {
-			t.Fatalf("MarkHeartbeat: %v", err)
-		}
-		l, err = s.ClusterLiveness(ctx, c.ID)
-		if err != nil {
-			t.Fatalf("ClusterLiveness: %v", err)
-		}
-		if l.Status != core.ClusterReady || l.WorkerReady != 2 {
-			t.Errorf("liveness = %+v, want ready / 2 workers ready", l)
-		}
-	})
-
-	t.Run("control-plane offline is provisioning even with online workers", func(t *testing.T) {
-		s := newTestStore(t)
-		ctx := context.Background()
-		c := mustCreateCluster(t, s, "lab-cp-down")
-		mustUpsert(t, s, "aa:bb:cc:dd:ee:01")
-		mustUpsert(t, s, "aa:bb:cc:dd:ee:02")
-		mustAssign(t, s, c, "aa:bb:cc:dd:ee:01", core.RoleControlPlane)
-		mustAssign(t, s, c, "aa:bb:cc:dd:ee:02", core.RoleWorker)
-		if _, err := s.MarkHeartbeat(ctx, "aa:bb:cc:dd:ee:02", "10.0.0.9"); err != nil {
-			t.Fatalf("MarkHeartbeat: %v", err)
-		}
-		l, err := s.ClusterLiveness(ctx, c.ID)
-		if err != nil {
-			t.Fatalf("ClusterLiveness: %v", err)
-		}
-		if l.NodeCount != 2 || l.CPOnline || l.WorkerReady != 1 || l.Status != core.ClusterProvisioning {
-			t.Errorf("liveness = %+v, want 2 members / CP offline / provisioning", l)
-		}
-	})
+			if tt.withKubeconfig {
+				if err := s.SaveClusterKubeconfig(ctx, c.ID, []byte("apiVersion: v1\n")); err != nil {
+					t.Fatalf("SaveClusterKubeconfig: %v", err)
+				}
+			}
+			for i, worker := range tt.workers {
+				mac := fmt.Sprintf("aa:bb:cc:dd:ee:%02x", i+2)
+				mustUpsert(t, s, mac)
+				mustAssign(t, s, c, mac, core.RoleWorker)
+				if worker.online {
+					if _, err := s.MarkHeartbeat(ctx, mac, "10.0.0.9"); err != nil {
+						t.Fatalf("MarkHeartbeat(worker): %v", err)
+					}
+					if err := s.MarkK8sState(ctx, mac, fmt.Sprintf("worker-%d", i), worker.ready); err != nil {
+						t.Fatalf("MarkK8sState(worker): %v", err)
+					}
+				}
+			}
+			l, err := s.ClusterLiveness(ctx, c.ID)
+			if err != nil {
+				t.Fatalf("ClusterLiveness: %v", err)
+			}
+			if l.NodeCount != 1+len(tt.workers) || l.CPOnline != tt.wantCPOnline ||
+				l.WorkerReady != tt.wantWorkerReady || l.Status != tt.wantStatus {
+				t.Errorf("liveness = %+v, want nodes=%d cpOnline=%v workerReady=%d status=%s",
+					l, 1+len(tt.workers), tt.wantCPOnline, tt.wantWorkerReady, tt.wantStatus)
+			}
+		})
+	}
 }
 
 func TestClusterKubeconfig(t *testing.T) {
@@ -747,6 +766,14 @@ func TestAllClusterLiveness(t *testing.T) {
 		if _, err := s.MarkHeartbeat(ctx, mac, "10.0.0.9"); err != nil {
 			t.Fatalf("MarkHeartbeat(%s): %v", mac, err)
 		}
+		if err := s.MarkK8sState(ctx, mac, "node-"+mac, true); err != nil {
+			t.Fatalf("MarkK8sState(%s): %v", mac, err)
+		}
+	}
+	for _, c := range []*core.Cluster{ready, forming} {
+		if err := s.SaveClusterKubeconfig(ctx, c.ID, []byte("apiVersion: v1\n")); err != nil {
+			t.Fatalf("SaveClusterKubeconfig(%s): %v", c.ID, err)
+		}
 	}
 	// One worker of the forming cluster drops offline.
 	offline := core.StatusOffline
@@ -760,6 +787,12 @@ func TestAllClusterLiveness(t *testing.T) {
 	}
 	if len(all) != 3 {
 		t.Fatalf("AllClusterLiveness = %d entries, want 3 (every cluster present)", len(all))
+	}
+	if got := all[ready.ID]; !got.CPOnline || got.WorkerReady != 1 || got.Status != core.ClusterReady {
+		t.Errorf("AllClusterLiveness[ready] = %+v, want CP and worker k8s ready", got)
+	}
+	if got := all[forming.ID]; got.CPOnline == false || got.WorkerReady != 0 || got.Status != core.ClusterForming {
+		t.Errorf("AllClusterLiveness[forming] = %+v, want CP ready and no ready workers", got)
 	}
 
 	// The batched map must agree with the per-cluster queries exactly.

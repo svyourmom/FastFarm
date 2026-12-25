@@ -64,8 +64,10 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// A manual reboot into Discovery has already made any queued in-band request
-	// stale. Clear it before the rest of the check-in flow changes status.
+	// and Kubernetes telemetry from the previous boot stale. Clear both before
+	// the rest of the check-in flow changes status.
 	s.clearStaleRebootRequest(ctx, node)
+	s.clearStaleK8sState(ctx, node)
 	if node.Status == core.StatusDisabled {
 		writeError(w, http.StatusConflict, "node %s is disabled", node.MAC)
 		return
@@ -201,6 +203,21 @@ func (s *Server) clearStaleRebootRequest(ctx context.Context, node *core.Node) {
 		return
 	}
 	*node = *updated
+}
+
+// clearStaleK8sState removes telemetry from the previous online boot when a
+// node returns through PXE or Discovery. It is deliberately independent of the
+// reboot-request flag: a manual reboot need not have left a queued request.
+func (s *Server) clearStaleK8sState(ctx context.Context, node *core.Node) {
+	if node == nil || (node.K8sNode == "" && !node.K8sReady) {
+		return
+	}
+	if err := s.st.MarkK8sState(ctx, node.MAC, "", false); err != nil {
+		log.Printf("boot: clear stale k8s state for %s: %v", node.MAC, err)
+		return
+	}
+	node.K8sNode = ""
+	node.K8sReady = false
 }
 
 // handleReady answers POST /api/v1/nodes/{mac}/ready (boot-completion
@@ -380,6 +397,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		s.clearStaleRebootRequest(ctx, node)
+		s.clearStaleK8sState(ctx, node)
 		log.Printf("boot: GET /boot/%s -> discovery (pre-seeded MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
@@ -467,8 +485,9 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if node.RebootRequested && (kind == pxe.ScriptDiscovery || kind == pxe.ScriptImage || kind == pxe.ScriptExit) {
+	if kind == pxe.ScriptDiscovery || kind == pxe.ScriptImage || kind == pxe.ScriptExit || kind == pxe.ScriptBuildWait {
 		s.clearStaleRebootRequest(ctx, node)
+		s.clearStaleK8sState(ctx, node)
 	}
 
 	eventImage := selectedImageName(sel, selected)

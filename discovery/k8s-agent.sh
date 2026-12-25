@@ -53,6 +53,7 @@
 #   FF_K8S_CP_WAIT_SEC     worker: max seconds to wait for cp_endpoint (default 600)
 #   FF_KUBECONFIG_FILE     kubeconfig path k3s server writes (default /etc/rancher/k3s/k3s.yaml)
 #   FF_K3S_BIN             k3s binary (default: k3s on PATH; the image installs /usr/local/bin/k3s)
+#   FF_K8S_STATE_FILE      key=value handoff for fastfarm-ready (default /run/fastfarm/k8s-state)
 #   FF_K3S_DEFAULT_RUNTIME optional containerd default runtime (for example nvidia)
 #   FF_NODE_NAME           k3s node name + hostname (default: ff-<last 6 MAC hex chars>)
 #   FF_K3S_LOG_DIR         directory for the k3s server/agent log files (default /var/log)
@@ -63,6 +64,23 @@
 #                          hook; default 0 = run forever)
 
 set -u
+
+# Keep caller-prepended PATH entries ahead of the image defaults. The k3s
+# recipes install the binary under /usr/local, which is not present in every
+# init PATH.
+append_path() {
+    case ":${PATH:-}:" in
+        *":$1:"*) return 0 ;;
+    esac
+    if [ -n "${PATH:-}" ]; then
+        PATH="$PATH:$1"
+    else
+        PATH="$1"
+    fi
+}
+append_path /usr/local/sbin
+append_path /usr/local/bin
+export PATH
 
 cmdline_arg() {
     tr " " "\n" < /proc/cmdline 2>/dev/null |
@@ -144,8 +162,19 @@ poll_max=$(num_or 30 "${FF_K8S_POLL_MAX_SEC:-$(cmdline_arg FF_K8S_POLL_MAX_SEC)}
 cp_wait=$(num_or 600 "${FF_K8S_CP_WAIT_SEC:-$(cmdline_arg FF_K8S_CP_WAIT_SEC)}")
 kubeconfig_file="${FF_KUBECONFIG_FILE:-$(cmdline_arg FF_KUBECONFIG_FILE)}"
 [ -n "$kubeconfig_file" ] || kubeconfig_file=/etc/rancher/k3s/k3s.yaml
+k8s_state_file="${FF_K8S_STATE_FILE:-$(cmdline_arg FF_K8S_STATE_FILE)}"
+[ -n "$k8s_state_file" ] || k8s_state_file=/run/fastfarm/k8s-state
+export FF_K8S_STATE_FILE="$k8s_state_file"
 k3s_bin="${FF_K3S_BIN:-$(cmdline_arg FF_K3S_BIN)}"
-[ -n "$k3s_bin" ] || k3s_bin=k3s
+if [ -z "$k3s_bin" ]; then
+    if command -v k3s >/dev/null 2>&1; then
+        k3s_bin=$(command -v k3s)
+    elif [ -x /usr/local/bin/k3s ]; then
+        k3s_bin=/usr/local/bin/k3s
+    else
+        k3s_bin=k3s
+    fi
+fi
 default_runtime="${FF_K3S_DEFAULT_RUNTIME:-$(cmdline_arg FF_K3S_DEFAULT_RUNTIME)}"
 addon_sync_sec=$(num_or 30 "${FF_K8S_ADDON_SYNC_SEC:-$(cmdline_arg FF_K8S_ADDON_SYNC_SEC)}")
 addon_runs=$(num_or 0 "${FF_K8S_ADDON_RUNS:-$(cmdline_arg FF_K8S_ADDON_RUNS)}")
@@ -248,7 +277,40 @@ mac_suffix=$(printf "%s" "$mac" | tr -d ":" | tail -c 6)
 node_name="${FF_NODE_NAME:-$(cmdline_arg FF_NODE_NAME)}"
 [ -n "$node_name" ] || node_name="ff-$mac_suffix"
 log_dir="${FF_K3S_LOG_DIR:-/var/log}"
+
+# The heartbeat agent starts before the assignment is known. Publish the
+# resolved Kubernetes identity as soon as it is available, using a same-directory
+# temporary file so readers never observe a partial state file. State handoff is
+# best effort: a read-only or non-root test environment must not stop the agent.
+write_k8s_state() {
+    state_dir=$(dirname "$k8s_state_file" 2>/dev/null)
+    [ -n "$state_dir" ] || return 0
+    mkdir -p "$state_dir" 2>/dev/null || return 0
+    state_tmp="$k8s_state_file.tmp.$$"
+    if ! printf "K8S_NODE=%s\nK8S_ROLE=%s\nK8S_BIN=%s\nK8S_KUBECONFIG=%s\n" \
+            "$node_name" "$role" "$k3s_bin" "$kubeconfig_file" >"$state_tmp" 2>/dev/null; then
+        rm -f "$state_tmp" 2>/dev/null || true
+        return 0
+    fi
+    if ! mv -f "$state_tmp" "$k8s_state_file" 2>/dev/null; then
+        rm -f "$state_tmp" 2>/dev/null || true
+    fi
+}
+
+ensure_k3s_bin() {
+    if command -v "$k3s_bin" >/dev/null 2>&1 || [ -x "$k3s_bin" ]; then
+        return 0
+    fi
+    message="k8s-agent: ERROR: k3s binary $k3s_bin is not on PATH or executable"
+    echo "$message" >&2
+    mkdir -p "$log_dir" 2>/dev/null || true
+    echo "$message" >>"$log_dir/k3s-$role.log" 2>/dev/null || true
+    exit 1
+}
+
+write_k8s_state
 if [ "$dry_run" != "1" ]; then
+    ensure_k3s_bin
     hostname "$node_name" 2>/dev/null || true
 fi
 
@@ -493,8 +555,13 @@ control-plane)
         set -- "$@" --tls-san "$ip_addr" --node-ip "$ip_addr"
     fi
     "$k3s_bin" "$@" >>"$log_dir/k3s-server.log" 2>&1 &
+    k3s_pid=$!
     waited=0
     while [ ! -s "$kubeconfig_file" ]; do
+        if ! kill -0 "$k3s_pid" 2>/dev/null; then
+            echo "k8s-agent: ERROR: k3s server exited before creating $kubeconfig_file (log: $log_dir/k3s-server.log)" >&2
+            exit 1
+        fi
         if [ "$waited" -ge 300 ]; then
             echo "k8s-agent: ERROR: $kubeconfig_file did not appear within 300s — is k3s server running? (log: $log_dir/k3s-server.log)" >&2
             exit 1

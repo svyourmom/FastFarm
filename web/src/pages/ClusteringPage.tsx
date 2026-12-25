@@ -438,9 +438,10 @@ function ClusterDetail({
 
   const memberList = members.data?.nodes ?? [];
   const hasCp = memberList.some((m) => m.role === 'control-plane');
+  const cpOSOnline = memberList.some((m) => m.role === 'control-plane' && m.node?.status === 'online');
   const workerTotal = members.data
     ? memberList.filter((m) => m.role === 'worker').length
-    : Math.max(cluster.node_count - (cluster.cp_online ? 1 : 0), 0);
+    : null;
 
   // Enabled #k8s images for the per-node override. Pending/building recipes
   // build on demand; ready recipes retain precedence for GPU auto-highlight.
@@ -673,14 +674,14 @@ function ClusterDetail({
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
           <div className="text-[10px] font-medium tracking-wide text-slate-500 uppercase">Control-plane</div>
           <div className={`mt-1 text-sm font-semibold ${cluster.cp_online ? 'text-green-400' : 'text-amber-400'}`}>
-            {cluster.cp_online ? 'online' : 'not online yet'}
+            {cluster.cp_online ? 'k3s ready' : cpOSOnline ? 'waiting for k3s' : 'not online yet'}
           </div>
         </div>
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
           <div className="text-[10px] font-medium tracking-wide text-slate-500 uppercase">Workers joined</div>
           <div className="mt-1 text-sm font-semibold text-slate-200">
             {cluster.worker_ready}
-            <span className="text-slate-500"> / {workerTotal}</span>
+            <span className="text-slate-500"> / {workerTotal ?? '—'}</span>
           </div>
         </div>
         <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
@@ -827,7 +828,29 @@ function ClusterDetail({
                 <td className="py-2 pr-3 font-mono text-slate-400">
                   {m.image_name ?? m.node?.pinned_image_name ?? cluster.image_name ?? '—'}
                 </td>
-                <td className="py-2 pr-3 font-mono text-slate-400">{m.node?.k8s_node ?? '—'}</td>
+                <td className="py-2 pr-3 font-mono text-slate-400">
+                  {m.node?.k8s_node ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>{m.node.k8s_node}</span>
+                      <span
+                        className={`rounded-full border px-1.5 py-0.5 font-sans text-[10px] ${
+                          m.node.k8s_ready
+                            ? 'border-green-500/40 bg-green-500/10 text-green-300'
+                            : 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+                        }`}
+                      >
+                        {m.node.k8s_ready ? 'ready' : 'joining'}
+                      </span>
+                    </span>
+                  ) : m.node?.status === 'online' ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span>—</span>
+                      <span className="font-sans text-[10px] text-slate-500">waiting for k3s</span>
+                    </span>
+                  ) : (
+                    <span>—</span>
+                  )}
+                </td>
                 <td className="py-2 text-right">
                   <button
                     type="button"
@@ -944,7 +967,7 @@ export function ClusteringPage() {
                   {c.node_count} node{c.node_count === 1 ? '' : 's'}
                 </span>
                 <span className={c.cp_online ? 'text-green-400' : 'text-amber-400'}>
-                  CP {c.cp_online ? 'online' : 'down'}
+                  CP {c.cp_online ? 'k3s ready' : 'waiting'}
                 </span>
                 <span>{c.worker_ready} workers ready</span>
                 {c.has_kubeconfig && <span className="text-cyan-400">kubeconfig ✓</span>}

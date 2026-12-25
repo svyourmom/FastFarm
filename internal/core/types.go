@@ -469,8 +469,9 @@ type Node struct {
 	ClusterImageID string `json:"cluster_image_id,omitempty"`
 
 	// K8s state reported by cluster nodes' ready heartbeats
-	// (ReadyRequest.k8s_node/.k8s_ready). K8sReady is true once the node has
-	// joined the cluster; both stay empty on non-k8s images.
+	// (ReadyRequest.k8s_node/.k8s_ready). K8sReady is the latest live probe
+	// result, not merely an OS heartbeat; both stay empty on non-k8s images.
+	// Offline and reboot transitions clear this state.
 	K8sNode  string `json:"k8s_node,omitempty"`
 	K8sReady bool   `json:"k8s_ready,omitempty"`
 

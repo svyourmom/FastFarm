@@ -35,6 +35,20 @@ func markOnline(t *testing.T, st core.Store, mac, ip string) {
 	}
 }
 
+func markK8sReady(t *testing.T, st core.Store, mac, nodeName string) {
+	t.Helper()
+	if err := st.MarkK8sState(context.Background(), mac, nodeName, true); err != nil {
+		t.Fatalf("mark k8s ready %s: %v", mac, err)
+	}
+}
+
+func saveClusterKubeconfig(t *testing.T, st core.Store, clusterID string) {
+	t.Helper()
+	if err := st.SaveClusterKubeconfig(context.Background(), clusterID, []byte("apiVersion: v1\n")); err != nil {
+		t.Fatalf("save kubeconfig for %s: %v", clusterID, err)
+	}
+}
+
 // setupCluster creates a #k8s image + cluster and returns their ids.
 func setupCluster(t *testing.T, st core.Store, name string) (imageID, clusterID string) {
 	t.Helper()
@@ -472,40 +486,134 @@ func TestReadyReportsK8sState(t *testing.T) {
 	}
 }
 
+func TestRebootCleanupClearsK8sState(t *testing.T) {
+	t.Run("checkin into Discovery", func(t *testing.T) {
+		st := openTestStore(t)
+		srv := newTestServer(t, st, newTestBus(t))
+		ts := newTestAPIServer(t, srv)
+		const mac = "aa:bb:cc:00:05:01"
+		seedNode(t, st, mac)
+		markOnline(t, st, mac, "10.0.0.80")
+		markK8sReady(t, st, mac, "old-worker")
+
+		if w := request(t, ts, http.MethodPost, "/api/v1/checkin", gpuReport(mac)); w.Code != http.StatusOK {
+			t.Fatalf("checkin: %d %s", w.Code, w.Body.String())
+		}
+		n, err := st.GetNodeByMAC(context.Background(), mac)
+		if err != nil {
+			t.Fatalf("GetNodeByMAC: %v", err)
+		}
+		if n.K8sNode != "" || n.K8sReady {
+			t.Errorf("checkin left stale k8s state: %+v", n)
+		}
+	})
+
+	t.Run("known node PXE into Discovery without reboot flag", func(t *testing.T) {
+		st := openTestStore(t)
+		srv := newTestServer(t, st, newTestBus(t))
+		ts := newTestAPIServer(t, srv)
+		stageDiscoveryBundle(t, srv, core.ArchX86_64)
+		const mac = "aa:bb:cc:00:05:02"
+		seedNode(t, st, mac)
+		markOnline(t, st, mac, "10.0.0.81")
+		markK8sReady(t, st, mac, "old-worker")
+
+		if w := request(t, ts, http.MethodGet, "/boot/"+mac+".ipxe", nil); w.Code != http.StatusOK {
+			t.Fatalf("GET iPXE: %d %s", w.Code, w.Body.String())
+		}
+		n, err := st.GetNodeByMAC(context.Background(), mac)
+		if err != nil {
+			t.Fatalf("GetNodeByMAC: %v", err)
+		}
+		if n.K8sNode != "" || n.K8sReady {
+			t.Errorf("PXE Discovery left stale k8s state: %+v", n)
+		}
+	})
+
+	t.Run("known node PXE build wait", func(t *testing.T) {
+		st := openTestStore(t)
+		builder := newOndemandTestBuilder()
+		desired := createImage(t, st, core.Image{
+			Name: "pending-k8s", Arch: core.ArchX86_64, BuildStatus: core.BuildPending,
+			Enabled: true, Source: core.SourceUI, OCIRef: "example.invalid/pending-k8s:latest",
+		})
+		builder.hold(desired.ID)
+		defer builder.releaseBuild(desired.ID)
+		srv := newTestServer(t, st, newTestBus(t), WithBuilder(builder), WithHostArch(core.ArchX86_64))
+		ts := newTestAPIServer(t, srv)
+		const mac = "aa:bb:cc:00:05:03"
+		node := seedNode(t, st, mac)
+		markOnline(t, st, mac, "10.0.0.82")
+		markK8sReady(t, st, mac, "old-worker")
+		if _, err := st.UpdateNode(context.Background(), node.ID, core.NodePatch{PinnedImageID: &desired.ID}); err != nil {
+			t.Fatalf("pin pending image: %v", err)
+		}
+
+		w := request(t, ts, http.MethodGet, "/boot/"+mac+".ipxe", nil)
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET build-wait iPXE: %d %s", w.Code, w.Body.String())
+		}
+		if !strings.Contains(w.Body.String(), desired.Name) {
+			t.Fatalf("expected build-wait script for %s: %s", desired.Name, w.Body.String())
+		}
+		n, err := st.GetNodeByMAC(context.Background(), mac)
+		if err != nil {
+			t.Fatalf("GetNodeByMAC: %v", err)
+		}
+		if n.K8sNode != "" || n.K8sReady {
+			t.Errorf("PXE build wait left stale k8s state: %+v", n)
+		}
+	})
+}
+
 func TestClusterStatusComputed(t *testing.T) {
-	// D6: provisioning (no members or CP offline) → ready (CP online and all
-	// workers online, vacuously true with none) → forming otherwise. Each
+	// D6 uses live k8s telemetry and kubeconfig, not just OS heartbeats. Each
 	// case gets a fresh store so liveness never leaks between subtests.
+	setupCP := func(t *testing.T, st core.Store, id string) {
+		seedNode(t, st, "aa:bb:cc:00:00:01")
+		assignNode(t, st, id, "aa:bb:cc:00:00:01", core.RoleControlPlane)
+		markOnline(t, st, "aa:bb:cc:00:00:01", "10.0.0.5")
+	}
+	setupWorker := func(t *testing.T, st core.Store, id string) {
+		seedNode(t, st, "aa:bb:cc:00:00:02")
+		assignNode(t, st, id, "aa:bb:cc:00:00:02", core.RoleWorker)
+		markOnline(t, st, "aa:bb:cc:00:00:02", "10.0.0.6")
+	}
 	cases := []struct {
-		name  string
-		setup func(t *testing.T, st core.Store, clusterID string)
-		want  core.ClusterStatus
+		name            string
+		setup           func(t *testing.T, st core.Store, clusterID string)
+		want            core.ClusterStatus
+		wantCPOnline    bool
+		wantWorkerReady int
 	}{
-		{"empty cluster", func(*testing.T, core.Store, string) {}, core.ClusterProvisioning},
-		{"cp offline", func(t *testing.T, st core.Store, id string) {
+		{name: "empty cluster", setup: func(*testing.T, core.Store, string) {}, want: core.ClusterProvisioning},
+		{name: "cp offline", setup: func(t *testing.T, st core.Store, id string) {
 			seedNode(t, st, "aa:bb:cc:00:00:01")
 			assignNode(t, st, id, "aa:bb:cc:00:00:01", core.RoleControlPlane)
-		}, core.ClusterProvisioning},
-		{"cp online, no workers", func(t *testing.T, st core.Store, id string) {
-			seedNode(t, st, "aa:bb:cc:00:00:01")
-			assignNode(t, st, id, "aa:bb:cc:00:00:01", core.RoleControlPlane)
-			markOnline(t, st, "aa:bb:cc:00:00:01", "10.0.0.5")
-		}, core.ClusterReady},
-		{"worker offline", func(t *testing.T, st core.Store, id string) {
-			seedNode(t, st, "aa:bb:cc:00:00:01")
-			seedNode(t, st, "aa:bb:cc:00:00:02")
-			assignNode(t, st, id, "aa:bb:cc:00:00:01", core.RoleControlPlane)
-			assignNode(t, st, id, "aa:bb:cc:00:00:02", core.RoleWorker)
-			markOnline(t, st, "aa:bb:cc:00:00:01", "10.0.0.5")
-		}, core.ClusterForming},
-		{"all online", func(t *testing.T, st core.Store, id string) {
-			seedNode(t, st, "aa:bb:cc:00:00:01")
-			seedNode(t, st, "aa:bb:cc:00:00:02")
-			assignNode(t, st, id, "aa:bb:cc:00:00:01", core.RoleControlPlane)
-			assignNode(t, st, id, "aa:bb:cc:00:00:02", core.RoleWorker)
-			markOnline(t, st, "aa:bb:cc:00:00:01", "10.0.0.5")
-			markOnline(t, st, "aa:bb:cc:00:00:02", "10.0.0.6")
-		}, core.ClusterReady},
+		}, want: core.ClusterProvisioning},
+		{name: "cp OS online without k8s state", setup: setupCP, want: core.ClusterProvisioning},
+		{name: "cp k8s ready without kubeconfig", setup: func(t *testing.T, st core.Store, id string) {
+			setupCP(t, st, id)
+			markK8sReady(t, st, "aa:bb:cc:00:00:01", "cp-1")
+		}, want: core.ClusterProvisioning},
+		{name: "cp ready with no workers", setup: func(t *testing.T, st core.Store, id string) {
+			setupCP(t, st, id)
+			markK8sReady(t, st, "aa:bb:cc:00:00:01", "cp-1")
+			saveClusterKubeconfig(t, st, id)
+		}, want: core.ClusterReady, wantCPOnline: true},
+		{name: "worker OS online but joining", setup: func(t *testing.T, st core.Store, id string) {
+			setupCP(t, st, id)
+			setupWorker(t, st, id)
+			markK8sReady(t, st, "aa:bb:cc:00:00:01", "cp-1")
+			saveClusterKubeconfig(t, st, id)
+		}, want: core.ClusterForming, wantCPOnline: true},
+		{name: "all members k8s ready", setup: func(t *testing.T, st core.Store, id string) {
+			setupCP(t, st, id)
+			setupWorker(t, st, id)
+			markK8sReady(t, st, "aa:bb:cc:00:00:01", "cp-1")
+			markK8sReady(t, st, "aa:bb:cc:00:00:02", "worker-1")
+			saveClusterKubeconfig(t, st, id)
+		}, want: core.ClusterReady, wantCPOnline: true, wantWorkerReady: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -519,9 +627,9 @@ func TestClusterStatusComputed(t *testing.T) {
 				t.Fatalf("get cluster: %d %s", w.Code, w.Body.String())
 			}
 			dto := decode[core.ClusterDTO](t, w)
-			if dto.Status != tc.want {
-				t.Errorf("status = %q, want %q (node_count=%d cp_online=%v worker_ready=%d)",
-					dto.Status, tc.want, dto.NodeCount, dto.CPOnline, dto.WorkerReady)
+			if dto.Status != tc.want || dto.CPOnline != tc.wantCPOnline || dto.WorkerReady != tc.wantWorkerReady {
+				t.Errorf("liveness = %+v, want status=%q cp_online=%v worker_ready=%d",
+					dto, tc.want, tc.wantCPOnline, tc.wantWorkerReady)
 			}
 		})
 	}

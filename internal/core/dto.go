@@ -47,9 +47,9 @@ type ReadyRequest struct {
 	UptimeSec int64  `json:"uptime_sec,omitempty"`
 
 	// Kubernetes state reported by cluster nodes (k8s image agents only;
-	// additive + omitempty so pre-clustering agents are unaffected —
-	// docs/PLANS/kubernetes-clustering.md). K8sNode is the k3s node name;
-	// K8sReady is true once the node has joined the cluster.
+	// additive + omitempty so legacy agents are unaffected). K8sNode is the
+	// k3s node name and K8sReady is the latest live readiness probe result;
+	// false is reported while a named node is still joining or has crashed.
 	K8sNode  string `json:"k8s_node,omitempty"`
 	K8sReady bool   `json:"k8s_ready,omitempty"`
 
@@ -100,9 +100,9 @@ type NodeDTO struct {
 	ClusterID   string      `json:"cluster_id,omitempty"`
 	ClusterRole ClusterRole `json:"cluster_role,omitempty"`
 
-	// K8s state reported by the node's ready heartbeat (k8s images only):
-	// K8sNode is the k3s node name, K8sReady true once the node has joined
-	// the cluster. Distinguishes "OS up" from "joined cluster" in the UI.
+	// K8s state reported by the node's live ready heartbeat (k8s images only):
+	// K8sNode is the k3s node name and K8sReady is the latest probe result.
+	// Distinguishes "OS up" from "k3s ready" in the UI.
 	K8sNode  string `json:"k8s_node,omitempty"`
 	K8sReady bool   `json:"k8s_ready,omitempty"`
 

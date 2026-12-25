@@ -2,6 +2,7 @@ package discovery_test
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/svyourmom/fastfarm/internal/core"
 )
@@ -959,6 +961,34 @@ func runScriptExpectStatus(t *testing.T, script string, wantExit int, env ...str
 	return out
 }
 
+func runScriptExpectStatusTimeout(t *testing.T, timeout time.Duration, script string, wantExit int, env ...string) ([]byte, time.Duration) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", script)
+	cmd.Env = append(os.Environ(), env...)
+	start := time.Now()
+	out, err := cmd.CombinedOutput()
+	elapsed := time.Since(start)
+	if ctx.Err() == context.DeadlineExceeded {
+		t.Fatalf("%s exceeded %s\noutput: %s", script, timeout, out)
+	}
+	if err == nil {
+		if wantExit == 0 {
+			return out, elapsed
+		}
+		t.Fatalf("%s exited 0, want %d\noutput: %s", script, wantExit, out)
+	}
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("%s: %v\noutput: %s", script, err, out)
+	}
+	if got := exitErr.ExitCode(); got != wantExit {
+		t.Fatalf("%s exit = %d, want %d\noutput: %s", script, got, wantExit, out)
+	}
+	return out, elapsed
+}
+
 func TestK8sAgentPollsUntilAssignedThenCP(t *testing.T) {
 	// Two 404s (node not assigned yet), then the control-plane assignment:
 	// the agent must retry with backoff, then take the CP path (dry-run:
@@ -1104,6 +1134,9 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 		"FF_K8S_POLL_BASE_SEC=0",
 		"FF_K8S_POLL_MAX_SEC=0",
 		"FF_K3S_BIN="+fakeK3s,
+		// Keep the heartbeat's live probe from invoking the fake binary and
+		// overwriting the server-launch argument log under test.
+		"FF_K8S_READY_CMD=exit 0",
 		"FF_K3S_DEFAULT_RUNTIME=nvidia",
 		"FF_K3S_LOG_DIR="+tmp,
 		"FF_KUBECONFIG_FILE="+kcFile,
@@ -1285,5 +1318,248 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 		if !strings.Contains(s, want) {
 			t.Errorf("output missing %q:\n%s", want, s)
 		}
+	}
+}
+
+func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
+	t.Run("missing binary fails before kubeconfig wait", func(t *testing.T) {
+		cs := newClusterTestServer(t,
+			[]int{http.StatusOK},
+			`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+		)
+		tmp := t.TempDir()
+		bin := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		oldK3SBin, hadK3SBin := os.LookupEnv("FF_K3S_BIN")
+		if err := os.Unsetenv("FF_K3S_BIN"); err != nil {
+			t.Fatalf("unset FF_K3S_BIN: %v", err)
+		}
+		t.Cleanup(func() {
+			if hadK3SBin {
+				_ = os.Setenv("FF_K3S_BIN", oldK3SBin)
+			} else {
+				_ = os.Unsetenv("FF_K3S_BIN")
+			}
+		})
+		pathValue := bin + ":/usr/bin:/bin"
+		pathCmd := exec.Command("sh", "-c", "command -v k3s")
+		pathCmd.Env = []string{"PATH=" + pathValue}
+		if output, err := pathCmd.CombinedOutput(); err == nil {
+			t.Skipf("test requires k3s to be absent from PATH, found: %s", output)
+		}
+		if _, err := os.Stat("/usr/local/bin/k3s"); err == nil {
+			t.Skip("test requires /usr/local/bin/k3s to be absent")
+		}
+		out, elapsed := runScriptExpectStatusTimeout(t, 5*time.Second, "k8s-agent.sh", 1,
+			"FF_SERVER="+cs.srv.URL,
+			"FF_MAC=52:54:00:aa:bb:30",
+			"FF_IMAGE=k8s",
+			"FF_IP=10.0.0.70",
+			"FF_K8S_DRY_RUN=0",
+			"FF_HEARTBEAT_SEC=0",
+			"FF_RUNS=1",
+			"FF_K8S_POLL_BASE_SEC=0",
+			"FF_K8S_POLL_MAX_SEC=0",
+			"FF_K3S_LOG_DIR="+tmp,
+			"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
+			"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+			"PATH="+pathValue,
+		)
+		if elapsed >= 5*time.Second {
+			t.Fatalf("missing k3s took %s, want fail-fast", elapsed)
+		}
+		if !strings.Contains(string(out), "k3s binary") || !strings.Contains(string(out), "not on PATH or executable") {
+			t.Errorf("missing-binary error is not loud enough: %s", out)
+		}
+		logData, err := os.ReadFile(filepath.Join(tmp, "k3s-control-plane.log"))
+		if err != nil {
+			t.Fatalf("missing k3s was not written to role log: %v", err)
+		}
+		if !strings.Contains(string(logData), "not on PATH or executable") {
+			t.Errorf("role log = %q, want missing-binary error", logData)
+		}
+	})
+
+	t.Run("early control plane exit skips kubeconfig wait", func(t *testing.T) {
+		cs := newClusterTestServer(t,
+			[]int{http.StatusOK},
+			`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+		)
+		tmp := t.TempDir()
+		fakeK3s := filepath.Join(tmp, "fake-k3s")
+		writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\nexit 1\n")
+		out, elapsed := runScriptExpectStatusTimeout(t, 5*time.Second, "k8s-agent.sh", 1,
+			"FF_SERVER="+cs.srv.URL,
+			"FF_MAC=52:54:00:aa:bb:31",
+			"FF_IMAGE=k8s",
+			"FF_IP=10.0.0.71",
+			"FF_K8S_DRY_RUN=0",
+			"FF_HEARTBEAT_SEC=0",
+			"FF_RUNS=1",
+			"FF_K8S_POLL_BASE_SEC=0",
+			"FF_K8S_POLL_MAX_SEC=0",
+			"FF_K3S_BIN="+fakeK3s,
+			"FF_K3S_LOG_DIR="+tmp,
+			"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
+			"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+		)
+		if elapsed >= 5*time.Second {
+			t.Fatalf("early k3s exit took %s, want immediate failure", elapsed)
+		}
+		if !strings.Contains(string(out), "k3s server exited before creating") {
+			t.Errorf("output missing early-exit error: %s", out)
+		}
+	})
+
+	t.Run("PATH appends local directories without shadowing caller binaries", func(t *testing.T) {
+		cs := newClusterTestServer(t,
+			[]int{http.StatusOK},
+			`{"id":"c1","name":"prod","role":"worker","token":"secret-token-123","cp_endpoint":"https://10.0.0.60:6443"}`,
+		)
+		tmp := t.TempDir()
+		bin := filepath.Join(tmp, "bin")
+		if err := os.MkdirAll(bin, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		pathLog := filepath.Join(tmp, "path.txt")
+		fakeK3s := filepath.Join(bin, "k3s")
+		writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\nprintf \"%s\\n\" \"$PATH\" > \""+pathLog+"\"\n")
+		runScript(t, "k8s-agent.sh",
+			"FF_SERVER="+cs.srv.URL,
+			"FF_MAC=52:54:00:aa:bb:32",
+			"FF_IMAGE=k8s",
+			"FF_IP=10.0.0.72",
+			"FF_K8S_DRY_RUN=0",
+			"FF_HEARTBEAT_SEC=0",
+			"FF_RUNS=1",
+			"FF_K8S_POLL_BASE_SEC=0",
+			"FF_K8S_POLL_MAX_SEC=0",
+			"FF_K3S_BIN=",
+			"FF_K3S_LOG_DIR="+tmp,
+			"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
+			"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+			"PATH="+bin+":/usr/bin:/bin",
+		)
+		stateData, err := os.ReadFile(filepath.Join(tmp, "k8s-state"))
+		if err != nil {
+			t.Fatalf("read automatically resolved k8s state: %v", err)
+		}
+		if !strings.Contains(string(stateData), "K8S_BIN="+fakeK3s+"\n") {
+			t.Errorf("k3s was not resolved from caller PATH: %s", stateData)
+		}
+		var pathValue string
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			data, err := os.ReadFile(pathLog)
+			if err == nil && len(data) > 0 {
+				pathValue = strings.TrimSpace(string(data))
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("fake k3s did not record PATH: %v", err)
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		if !strings.HasPrefix(pathValue, bin+":") {
+			t.Errorf("caller PATH was shadowed: %q", pathValue)
+		}
+		if !strings.HasSuffix(pathValue, ":/usr/local/sbin:/usr/local/bin") {
+			t.Errorf("local directories were not appended: %q", pathValue)
+		}
+	})
+}
+
+func TestK8sAgentStateAndReadyReportsK8sFields(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+	)
+	tmp := t.TempDir()
+	stateFile := filepath.Join(tmp, "k8s-state")
+	kubeconfigFile := filepath.Join(tmp, "k3s.yaml")
+	runScript(t, "k8s-agent.sh", append(k8sAgentTestEnv(cs.srv.URL, "52:54:00:aa:bb:33"),
+		"FF_K8S_STATE_FILE="+stateFile,
+		"FF_NODE_NAME=cp-test-node",
+		"FF_K3S_BIN=/fake/k3s",
+		"FF_KUBECONFIG_FILE="+kubeconfigFile,
+	)...)
+	stateData, err := os.ReadFile(stateFile)
+	if err != nil {
+		t.Fatalf("read k8s state handoff: %v", err)
+	}
+	wantState := "K8S_NODE=cp-test-node\n" +
+		"K8S_ROLE=control-plane\n" +
+		"K8S_BIN=/fake/k3s\n" +
+		"K8S_KUBECONFIG=" + kubeconfigFile + "\n"
+	if string(stateData) != wantState {
+		t.Errorf("state handoff = %q, want %q", stateData, wantState)
+	}
+
+	tests := []struct {
+		name       string
+		stateFile  string
+		readyCmd   string
+		wantFields bool
+		wantReady  bool
+	}{
+		{name: "ready true", stateFile: stateFile, readyCmd: "exit 0", wantFields: true, wantReady: true},
+		{name: "ready false", stateFile: stateFile, readyCmd: "exit 1", wantFields: true, wantReady: false},
+		{name: "state absent", stateFile: filepath.Join(tmp, "absent-state"), readyCmd: "exit 0", wantFields: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ps := newPostServer(t, http.StatusOK)
+			runScript(t, "fastfarm-ready.sh",
+				"FF_SERVER="+ps.srv.URL,
+				"FF_IP=10.0.0.73",
+				"FF_MAC=52:54:00:aa:bb:34",
+				"FF_IMAGE=k8s",
+				"FF_HEARTBEAT_SEC=0",
+				"FF_RUNS=1",
+				"FF_SSH_PUBKEY=",
+				"FF_SSH_DIR="+filepath.Join(tmp, "ssh"),
+				"FF_CONSOLE_TTY=",
+				"FF_K8S_STATE_FILE="+tt.stateFile,
+				"FF_K8S_READY_CMD="+tt.readyCmd,
+			)
+			if ps.count() != 1 {
+				t.Fatalf("ready posts = %d, want 1", ps.count())
+			}
+			var payload map[string]json.RawMessage
+			if err := json.Unmarshal(ps.posts[0].Body, &payload); err != nil {
+				t.Fatalf("ready body is not JSON: %v\n%s", err, ps.posts[0].Body)
+			}
+			nodeJSON, hasNode := payload["k8s_node"]
+			readyJSON, hasReady := payload["k8s_ready"]
+			if !tt.wantFields {
+				if hasNode || hasReady {
+					t.Errorf("k8s fields must be omitted without state: %s", ps.posts[0].Body)
+				}
+				return
+			}
+			if !hasNode || !hasReady {
+				t.Fatalf("k8s fields missing from ready body: %s", ps.posts[0].Body)
+			}
+			var node string
+			if err := json.Unmarshal(nodeJSON, &node); err != nil || node != "cp-test-node" {
+				t.Errorf("k8s_node = %q, err = %v", node, err)
+			}
+			var ready bool
+			if err := json.Unmarshal(readyJSON, &ready); err != nil || ready != tt.wantReady {
+				t.Errorf("k8s_ready = %v, err = %v, want %v", ready, err, tt.wantReady)
+			}
+		})
+	}
+}
+
+func TestK8sAgentNoSingleQuotes(t *testing.T) {
+	data, err := os.ReadFile("k8s-agent.sh")
+	if err != nil {
+		t.Fatalf("read k8s-agent.sh: %v", err)
+	}
+	if bytes.Contains(data, []byte("'")) {
+		t.Error("discovery/k8s-agent.sh contains a single quote; Containerfile embedding requires zero")
 	}
 }

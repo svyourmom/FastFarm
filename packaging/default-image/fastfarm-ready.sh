@@ -40,6 +40,8 @@
 #   FF_HWCLOCK_BIN     RTC writer used by the opt-in sync (default hwclock;
 #                      tests point it at a fake)
 #   FF_REBOOT_CMD      test hook command run instead of a real reboot
+#   FF_K8S_STATE_FILE  key=value k8s identity handoff (default /run/fastfarm/k8s-state)
+#   FF_K8S_READY_CMD   optional live readiness probe command (test hook)
 #   FF_CONSOLE_TTY     physical console TTY for the one-time Online/reboot
 #                      banner (default /dev/tty0; empty disables)
 
@@ -112,6 +114,8 @@ case "$runs" in "" | *[!0-9]*) runs=0 ;; esac
 ntp_bin="${FF_NTPD_BIN:-ntpd}"
 hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
 console_tty="${FF_CONSOLE_TTY-/dev/tty0}"
+k8s_state_file="${FF_K8S_STATE_FILE:-/run/fastfarm/k8s-state}"
+k8s_ready_cmd="${FF_K8S_READY_CMD:-}"
 
 # ------------------------------------------------------- wait for IPv4
 
@@ -311,6 +315,75 @@ trigger_reboot() {
     fi
 }
 
+# k8s-agent publishes a small key=value file before it launches k3s. Parse it
+# without sourcing it: the file is data, not shell code, and a malformed line
+# must never execute anything.
+read_k8s_state() {
+    k8s_node=""
+    k8s_role=""
+    k8s_bin=""
+    k8s_kubeconfig=""
+    [ -r "$k8s_state_file" ] || return 1
+    while IFS="=" read -r k v; do
+        case "$k" in
+            K8S_NODE) k8s_node=$v ;;
+            K8S_ROLE) k8s_role=$v ;;
+            K8S_BIN) k8s_bin=$v ;;
+            K8S_KUBECONFIG) k8s_kubeconfig=$v ;;
+        esac
+    done <"$k8s_state_file"
+    [ -n "$k8s_node" ]
+}
+
+# check_k8s_ready prints true or false for the current heartbeat. The test hook
+# is deliberately a command string so tests can exercise both probe outcomes.
+check_k8s_ready() {
+    if [ -n "$k8s_ready_cmd" ]; then
+        if sh -c "$k8s_ready_cmd" >/dev/null 2>&1; then
+            printf "true"
+        else
+            printf "false"
+        fi
+        return 0
+    fi
+    if [ "$k8s_role" = "control-plane" ]; then
+        [ -s "$k8s_kubeconfig" ] || {
+            printf "false"
+            return 0
+        }
+        # k3s normally provides the kubectl subcommand. Also accept a
+        # standalone kubectl for custom images and lightweight test harnesses.
+        if command -v "$k8s_bin" >/dev/null 2>&1 || [ -x "$k8s_bin" ]; then
+            set -- "$k8s_bin" kubectl --kubeconfig "$k8s_kubeconfig"
+        elif command -v kubectl >/dev/null 2>&1; then
+            set -- kubectl --kubeconfig "$k8s_kubeconfig"
+        else
+            printf "false"
+            return 0
+        fi
+        ready=""
+        if command -v timeout >/dev/null 2>&1; then
+            ready=$(timeout 5 "$@" get node "$k8s_node" \
+                -o "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}" 2>/dev/null) || ready=""
+        else
+            ready=$("$@" get node "$k8s_node" \
+                -o "jsonpath={.status.conditions[?(@.type==\"Ready\")].status}" 2>/dev/null) || ready=""
+        fi
+        if [ "$ready" = "True" ]; then
+            printf "true"
+        else
+            printf "false"
+        fi
+        return 0
+    fi
+    health=$(wget -q -T 3 -O - "http://127.0.0.1:10248/healthz" 2>/dev/null) || health=""
+    if [ "$health" = "ok" ]; then
+        printf "true"
+    else
+        printf "false"
+    fi
+}
+
 post_ready() {
     [ -n "$base" ] || return 1
     body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec),\"node_time_ms\":$(now_ms)"
@@ -318,6 +391,10 @@ post_ready() {
     [ -n "$tz" ] && body="$body,\"clock_tz\":\"$tz\""
     rtc=$(rtc_utc_json)
     [ -n "$rtc" ] && body="$body,\"rtc_utc\":$rtc"
+    if read_k8s_state; then
+        k8s_ready_json=$(check_k8s_ready)
+        body="$body,\"k8s_node\":\"$(json_escape "$k8s_node")\",\"k8s_ready\":$k8s_ready_json"
+    fi
     body="$body}"
     resp=$(wget -q -T 10 -O - \
         --header "Content-Type: application/json" \

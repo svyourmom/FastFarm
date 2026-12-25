@@ -378,32 +378,39 @@ func (s *Store) ClusterMembers(ctx context.Context, clusterID string) ([]core.Cl
 // ClusterLiveness (single cluster) and AllClusterLiveness (batched list
 // view) share it so the status rules live in exactly one place.
 type livenessAgg struct {
-	l             core.ClusterLiveness
-	workers       int
-	workersOnline int
+	l            core.ClusterLiveness
+	workers      int
+	workersReady int
+	cpK8sReady   bool
 }
 
-// add folds one member row (cluster role + node status) into the summary.
-func (a *livenessAgg) add(role, status string) {
-	a.l.NodeCount++
+// add folds one member row (cluster role, OS status, and live k8s readiness)
+// into the summary. OS online alone is not Kubernetes readiness.
+func (a *livenessAgg) add(role, status string, k8sReady bool) {
 	online := core.NodeStatus(status) == core.StatusOnline
-	if core.ClusterRole(role) == core.RoleControlPlane {
-		a.l.CPOnline = online
-	} else {
+	switch core.ClusterRole(role) {
+	case core.RoleControlPlane:
+		a.l.NodeCount++
+		a.cpK8sReady = online && k8sReady
+	case core.RoleWorker:
+		a.l.NodeCount++
 		a.workers++
-		if online {
-			a.workersOnline++
+		if online && k8sReady {
+			a.workersReady++
 		}
 	}
 }
 
-// finalize applies the D6 status rules and returns the summary.
-func (a *livenessAgg) finalize() core.ClusterLiveness {
-	a.l.WorkerReady = a.workersOnline
+// finalize applies the D6 status rules and returns the summary. A control
+// plane counts as online only when its OS heartbeat, live k8s probe, and the
+// cluster kubeconfig all agree.
+func (a *livenessAgg) finalize(hasKubeconfig bool) core.ClusterLiveness {
+	a.l.CPOnline = a.cpK8sReady && hasKubeconfig
+	a.l.WorkerReady = a.workersReady
 	switch {
 	case a.l.NodeCount == 0 || !a.l.CPOnline:
 		a.l.Status = core.ClusterProvisioning
-	case a.workers == a.workersOnline:
+	case a.workers == a.workersReady:
 		a.l.Status = core.ClusterReady
 	default:
 		a.l.Status = core.ClusterForming
@@ -412,30 +419,37 @@ func (a *livenessAgg) finalize() core.ClusterLiveness {
 }
 
 // ClusterLiveness computes the live liveness summary for the cluster (D6):
-// member count, whether the control-plane is online, the count of online
-// workers, and the computed status — provisioning when the cluster has no
-// members or its control-plane is not online; ready when the control-plane
-// is online and every worker is online (vacuously true with no workers);
-// forming otherwise.
+// member count, whether the control-plane has a live k8s-ready heartbeat and
+// kubeconfig, the count of k8s-ready workers, and the computed status.
 func (s *Store) ClusterLiveness(ctx context.Context, clusterID string) (core.ClusterLiveness, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT cluster_role, status FROM nodes WHERE cluster_id = ?`, clusterID)
+		`SELECT n.cluster_role, n.status, n.k8s_ready,
+		        (c.kubeconfig IS NOT NULL AND length(c.kubeconfig) > 0)
+		   FROM clusters c
+		   LEFT JOIN nodes n ON n.cluster_id = c.id
+		  WHERE c.id = ?`, clusterID)
 	if err != nil {
 		return core.ClusterLiveness{}, fmt.Errorf("store: cluster liveness %s: %w", clusterID, err)
 	}
 	defer rows.Close()
 	var agg livenessAgg
+	hasKubeconfig := false
 	for rows.Next() {
-		var role, status string
-		if err := rows.Scan(&role, &status); err != nil {
+		var role, status sql.NullString
+		var k8sReady sql.NullInt64
+		var hasKubeconfigRow int64
+		if err := rows.Scan(&role, &status, &k8sReady, &hasKubeconfigRow); err != nil {
 			return core.ClusterLiveness{}, err
 		}
-		agg.add(role, status)
+		hasKubeconfig = hasKubeconfigRow != 0
+		if role.Valid && status.Valid { // memberless clusters join with NULL member fields
+			agg.add(role.String, status.String, k8sReady.Valid && k8sReady.Int64 != 0)
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return core.ClusterLiveness{}, err
 	}
-	return agg.finalize(), nil
+	return agg.finalize(hasKubeconfig), nil
 }
 
 // AllClusterLiveness computes the liveness summary for every cluster in one
@@ -444,7 +458,8 @@ func (s *Store) ClusterLiveness(ctx context.Context, clusterID string) (core.Clu
 // zero-member summary (provisioning).
 func (s *Store) AllClusterLiveness(ctx context.Context) (map[string]core.ClusterLiveness, error) {
 	rows, err := s.db.QueryContext(ctx,
-		`SELECT c.id, n.cluster_role, n.status
+		`SELECT c.id, n.cluster_role, n.status, n.k8s_ready,
+		        (c.kubeconfig IS NOT NULL AND length(c.kubeconfig) > 0)
 		   FROM clusters c
 		   LEFT JOIN nodes n ON n.cluster_id = c.id
 		  ORDER BY c.id`)
@@ -453,10 +468,13 @@ func (s *Store) AllClusterLiveness(ctx context.Context) (map[string]core.Cluster
 	}
 	defer rows.Close()
 	aggs := make(map[string]*livenessAgg)
+	kubeconfig := make(map[string]bool)
 	for rows.Next() {
 		var id string
 		var role, status sql.NullString
-		if err := rows.Scan(&id, &role, &status); err != nil {
+		var k8sReady sql.NullInt64
+		var hasKubeconfig int64
+		if err := rows.Scan(&id, &role, &status, &k8sReady, &hasKubeconfig); err != nil {
 			return nil, err
 		}
 		agg := aggs[id]
@@ -464,8 +482,9 @@ func (s *Store) AllClusterLiveness(ctx context.Context) (map[string]core.Cluster
 			agg = &livenessAgg{}
 			aggs[id] = agg
 		}
-		if role.Valid { // memberless clusters join with NULL role/status
-			agg.add(role.String, status.String)
+		kubeconfig[id] = hasKubeconfig != 0
+		if role.Valid && status.Valid { // memberless clusters join with NULL member fields
+			agg.add(role.String, status.String, k8sReady.Valid && k8sReady.Int64 != 0)
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -473,7 +492,7 @@ func (s *Store) AllClusterLiveness(ctx context.Context) (map[string]core.Cluster
 	}
 	out := make(map[string]core.ClusterLiveness, len(aggs))
 	for id, agg := range aggs {
-		out[id] = agg.finalize()
+		out[id] = agg.finalize(kubeconfig[id])
 	}
 	return out, nil
 }

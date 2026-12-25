@@ -365,6 +365,9 @@ func TestUpdateNodeRebootRequested(t *testing.T) {
 	ctx := context.Background()
 	n := mustUpsert(t, s, "aa:bb:cc:dd:ee:26")
 	mustSetStatus(t, s, n.ID, core.StatusOnline)
+	if err := s.MarkK8sState(ctx, n.MAC, "node-26", true); err != nil {
+		t.Fatalf("MarkK8sState: %v", err)
+	}
 
 	requested := true
 	updated, err := s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &requested})
@@ -374,6 +377,9 @@ func TestUpdateNodeRebootRequested(t *testing.T) {
 	if !updated.RebootRequested {
 		t.Error("UpdateNode did not set reboot_requested")
 	}
+	if updated.K8sNode != "node-26" || !updated.K8sReady {
+		t.Error("reboot-only patch cleared online k8s state")
+	}
 
 	cleared := false
 	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &cleared})
@@ -382,6 +388,15 @@ func TestUpdateNodeRebootRequested(t *testing.T) {
 	}
 	if updated.RebootRequested {
 		t.Error("UpdateNode did not clear reboot_requested")
+	}
+
+	hostname := "node-26-renamed"
+	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{Hostname: &hostname})
+	if err != nil {
+		t.Fatalf("UpdateNode(unrelated patch): %v", err)
+	}
+	if updated.K8sNode != "node-26" || !updated.K8sReady {
+		t.Error("unrelated online patch cleared k8s state")
 	}
 
 	if _, err := s.UpdateNode(ctx, n.ID, core.NodePatch{RebootRequested: &requested}); err != nil {
@@ -395,14 +410,24 @@ func TestUpdateNodeRebootRequested(t *testing.T) {
 	if updated.RebootRequested {
 		t.Error("non-online status transition did not clear stale reboot request")
 	}
+	if updated.K8sNode != "" || updated.K8sReady {
+		t.Error("non-online status transition left stale k8s state")
+	}
 
-	// An explicit flag patch takes precedence over the implicit status clear.
+	// An explicit flag patch takes precedence over the implicit status clear,
+	// but never preserves stale Kubernetes telemetry.
+	if err := s.MarkK8sState(ctx, n.MAC, "node-26", true); err != nil {
+		t.Fatalf("MarkK8sState before explicit patch: %v", err)
+	}
 	updated, err = s.UpdateNode(ctx, n.ID, core.NodePatch{Status: &offline, RebootRequested: &requested})
 	if err != nil {
 		t.Fatalf("UpdateNode(explicit reboot request with offline status): %v", err)
 	}
 	if !updated.RebootRequested {
 		t.Error("explicit RebootRequested patch was overridden by status clearing")
+	}
+	if updated.K8sNode != "" || updated.K8sReady {
+		t.Error("explicit reboot patch preserved stale k8s state on offline node")
 	}
 }
 
@@ -634,6 +659,11 @@ func TestMarkOfflineBeforeClearsRebootRequested(t *testing.T) {
 	mustSetStatus(t, s, freshNode.ID, core.StatusOnline)
 	setLastSeen(t, s, oldNode.ID, time.Now().Add(-time.Hour))
 	setLastSeen(t, s, freshNode.ID, time.Now().Add(time.Hour))
+	for _, n := range []*core.Node{oldNode, freshNode} {
+		if err := s.MarkK8sState(ctx, n.MAC, "node-"+n.MAC, true); err != nil {
+			t.Fatalf("MarkK8sState(%s): %v", n.MAC, err)
+		}
+	}
 
 	requested := true
 	for _, id := range []string{oldNode.ID, freshNode.ID} {
@@ -655,12 +685,18 @@ func TestMarkOfflineBeforeClearsRebootRequested(t *testing.T) {
 	if oldNode.RebootRequested {
 		t.Error("offline sweep left stale reboot_requested set")
 	}
+	if oldNode.K8sNode != "" || oldNode.K8sReady {
+		t.Error("offline sweep left stale k8s state on affected node")
+	}
 	freshNode, err = s.GetNodeByID(ctx, freshNode.ID)
 	if err != nil {
 		t.Fatalf("GetNodeByID(fresh): %v", err)
 	}
 	if !freshNode.RebootRequested {
 		t.Error("offline sweep cleared reboot_requested on an untouched online node")
+	}
+	if freshNode.K8sNode == "" || !freshNode.K8sReady {
+		t.Error("offline sweep cleared k8s state on an untouched online node")
 	}
 }
 

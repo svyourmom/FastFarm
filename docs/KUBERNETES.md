@@ -9,9 +9,9 @@ This guide covers the operator workflow: create a cluster → tag/pin nodes → 
 ## 1. What Slice A Delivers
 
 - **Single-control-plane k3s clusters**: you can define one or more clusters; each cluster has **one control-plane** + **N workers** (and each node belongs to at most one cluster), formed by PXE-booting bare-metal nodes into a **custom** `k8s` netboot image.
-- **Server-computed cluster status** (D6): `provisioning` → `forming` → `ready`, derived from member liveness — never stored, never user-set.
+- **Server-computed cluster status** (D6): `provisioning` → `forming` → `ready`, derived from live OS heartbeats, per-node Kubernetes readiness, and kubeconfig availability — never stored, never user-set. An OS-online member is not necessarily Kubernetes-ready.
 - **Post-boot cluster config** (D2): assigned nodes fetch `GET /api/v1/nodes/{mac}/cluster-config` after boot; the response carries the role, the full join token, and (once the control-plane heartbeats) the CP endpoint.
-- **CP-uploaded kubeconfig** (D7): the control-plane posts `/etc/rancher/k3s/k3s.yaml` back to FastFarm; the UI serves it for download.
+- **CP-uploaded kubeconfig** (D7): the control-plane posts `/etc/rancher/k3s/k3s.yaml` back to FastFarm; the UI serves it for download. Each heartbeat also reports the live `k8s_node` and `k8s_ready` values when Kubernetes state is present.
 - **Plaintext join token with rotation** (D3): the token lives in SQLite (accepted for MVP, same trust model as `ssh_pubkey`); it is only ever served to assigned-node MACs, and the UI shows only a 4-char prefix. Rotation regenerates it.
 - **Clock-skew & arch guards**: assigning a node verifies its architecture matches the cluster image (`400` on mismatch) and checks its reported clock skew (surfacing a warning toast and amber alert icon on the Clustering page if skew exceeds the threshold, since etcd and TLS degrade with drifted clocks).
 
@@ -23,13 +23,15 @@ This guide covers the operator workflow: create a cluster → tag/pin nodes → 
 
 1. The node PXE-boots; tag-weighted selection picks an image — a cluster member is **pinned to the cluster's image** at assignment time, so it deterministically boots the `k8s` recipe.
 2. The `k8s` image's `/sbin/init` runs `k8s-agent` (baked from `discovery/k8s-agent.sh`), which:
+   - appends missing `/usr/local/sbin` and `/usr/local/bin` entries to `PATH`, then resolves `k3s` with `command -v` or falls back to `/usr/local/bin/k3s`; unless dry-run is enabled, a missing binary fails immediately instead of producing a background `not found` error;
    - starts the standard `fastfarm-ready` heartbeat agent **underneath**, so the node flips **Online** in Node Status even before a cluster assignment lands;
    - polls `GET /api/v1/nodes/{mac}/cluster-config` with capped exponential backoff (404 = "not assigned yet" → keep retrying).
 3. On a 200 response the agent dispatches on role:
-   - **control-plane**: launches `k3s server`, waits for the kubeconfig k3s writes, then POSTs it to `POST /api/v1/clusters/{id}/kubeconfig?mac={mac}`.
+   - **control-plane**: atomically hands off the node name, role, k3s binary, and kubeconfig path through `/run/fastfarm/k8s-state`, launches `k3s server`, waits for the kubeconfig k3s writes, then POSTs it to `POST /api/v1/clusters/{id}/kubeconfig?mac={mac}`. An early `k3s server` exit aborts the wait immediately.
    - **worker**: re-polls until `cp_endpoint` is published (the CP may still be booting — this is the CP-late race, handled natively), then launches `k3s agent --server $cp_endpoint --token $token`. k3s retries from there on.
    - After uploading the kubeconfig the CP agent keeps running: it reconciles the GPU add-on manifests and reports operator status (§6, Track C).
-4. FastFarm computes cluster status from member heartbeats: no members or CP not online → `provisioning`; CP online and every worker online → `ready`; otherwise → `forming`.
+4. On every 30-second heartbeat, `fastfarm-ready` safely reads that state file and reports `k8s_node` plus a live `k8s_ready` probe: the control plane checks its own node's `Ready` condition through `k3s kubectl` (or standalone `kubectl`), and a worker checks `127.0.0.1:10248/healthz`. Without a Kubernetes state file, both fields are omitted.
+5. FastFarm computes cluster status from those heartbeats: no members, or a control plane that is not OS-online + `k8s_ready` + has a non-empty kubeconfig → `provisioning`; a ready control plane and every worker OS-online + `k8s_ready` → `ready`; otherwise → `forming`.
 
 There are **no cluster events in the Live Feed** (`core.EventType` is frozen); node online/offline transitions remain the feed's source of liveness.
 
@@ -54,7 +56,7 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
    - hit **Add all #k8s nodes** to bulk-assign every unassigned `#k8s`-tagged node (the first becomes control-plane when the cluster has none yet).
    Assignment **pins** each node to the cluster's image automatically.
 3. **PXE-boot the members.** Order does not matter: if the cluster or worker image is still building, iPXE shows a build-wait screen and retries every 30 s automatically; workers that boot before the CP re-poll their config until the CP endpoint appears (§7).
-4. **Watch it form** — the cluster card moves `provisioning` → `forming` → `ready`; the detail panel shows CP-online, workers-joined counts, and the members table (MAC, role, node status, k3s node name).
+4. **Watch it form** — the cluster card moves `provisioning` → `forming` → `ready`; the detail panel shows CP Kubernetes-ready, workers-joined counts, and the members table (MAC, role, node status, live k3s node name + readiness badge). An OS-online CP still waiting for k3s or kubeconfig remains `provisioning`.
 5. **Use the cluster** — once the CP uploads its kubeconfig (detail panel button enables), download it and point kubectl at the cluster:
 
    ```console
@@ -184,13 +186,13 @@ A per-row `chart_version` override (`PUT /api/v1/clusters/{id}/addons/{addon_id}
 | Symptom | Cause & fix |
 | :--- | :--- |
 | Worker boots, console shows config re-polling | Normal CP-late race: the worker waits (bounded by `FF_K8S_CP_WAIT_SEC`, default 600 s) for `cp_endpoint`. When the budget expires the agent exits loudly — the heartbeat agent keeps the node **Online**, so re-boot (or re-assign + reboot) the node once the CP is up. No bootloop, no manual intervention needed in the common case. |
-| Cluster stuck `provisioning` | No members assigned, the CP is not online yet, **or the cluster points at a non-k8s image** (like `default`). Check that the cluster image includes `k3s` + `k8s-agent`, and check Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one. |
+| Cluster stuck `provisioning` | No members assigned, the CP is not OS-online + `k8s_ready`, its kubeconfig is empty/missing, **or the cluster points at a non-k8s image** (like `default`). Check that the cluster image includes `k3s` + `k8s-agent`, and inspect the member's k3s node name/readiness badge and Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one. |
 | Amber clock-skew alert on a member | The node's reported clock differs significantly from the cluster clock. Open **Time** (`/time`) to inspect skew and enable RTC sync if needed so etcd/TLS do not fail. |
 | Cluster degrades after a node dies | The 90 s offline sweeper flips the node `offline`; status drops `ready` → `forming` (or `provisioning` if the CP was the dead node). Recovers on reboot. |
 | Worker joins with "token rejected" | The join token was rotated after the worker last fetched its config. Re-provision the worker (§5). |
 | `409 cluster already has a control-plane` | Single-CP rule (D4). Remove the existing CP from the cluster first, or pick another cluster. |
 | Node boots a non-k8s image | Its pin was changed or deleted with the cluster. Re-assign it (assignment re-pins) or pin manually in Images. |
-| kubeconfig button disabled | The CP has not uploaded yet (`409` by design). Wait for CP **Online** + k3s start, or check the CP console. |
+| kubeconfig button disabled | The CP has not uploaded a non-empty kubeconfig yet (`409` by design). Wait for CP **Online** + `k8s_ready`, or check the CP console. |
 | GPU operator stuck `pending`/`installing` | The CP `k8s-agent` reconciler pulls the manifest every `FF_K8S_ADDON_SYNC_SEC` (30 s). Check the CP console for `addon` log lines; if it says `curl not found` the node is booting an image without curl (use `k8s-nvidia-x86_64`/`k8s-rocm-x86_64`, or add curl to a custom image) — the reconciler disables add-ons and warns. |
 | NVIDIA pods `ContainerIllegal` / no `nvidia.com/gpu` capacity | The runtime is missing or k3s was started without it. Ensure `driver_mode=preinstalled` with the current `k8s-nvidia-x86_64` image, which bakes `nvidia-container-toolkit` and sets `FF_K3S_DEFAULT_RUNTIME=nvidia`; a custom image must bake the toolkit and set the same agent knob (or retain the operator-managed k3s containerd socket at `/run/k3s/containerd/containerd.sock`). |
 | Worker boots GPU image but `nvidia-smi` missing | The node has a Pascal/Volta GPU — the `580-open` driver only supports Turing and newer. Rebuild `k8s-nvidia-x86_64` with `--build-arg FF_NVIDIA_FLAVOR=580` (see fastfarm-images README). |
@@ -207,13 +209,14 @@ A per-row `chart_version` override (`PUT /api/v1/clusters/{id}/addons/{addon_id}
 | `FF_K8S_CP_WAIT_SEC` | `600` | worker: max seconds to wait for `cp_endpoint` |
 | `FF_CLUSTER_CONFIG_URL` | derived | full cluster-config URL override (tests) |
 | `FF_KUBECONFIG_FILE` | `/etc/rancher/k3s/k3s.yaml` | kubeconfig path the CP waits for |
-| `FF_K3S_BIN` | `k3s` (image installs `/usr/local/bin/k3s`) | k3s binary override |
+| `FF_K3S_BIN` | auto: `command -v k3s`, then `/usr/local/bin/k3s` | k3s binary override; missing binaries fail fast |
+| `FF_K8S_STATE_FILE` | `/run/fastfarm/k8s-state` | atomic node/role/binary/kubeconfig handoff read by `fastfarm-ready` |
 | `FF_K3S_DEFAULT_RUNTIME` | empty | optional containerd default runtime passed to both k3s server and agent; the NVIDIA image sets it to `nvidia` |
 | `FF_K8S_ADDON_RUNS` | `0` | CP add-on reconcile iterations; `0` = forever (workers ignore this) |
 | `FF_K8S_ADDON_SYNC_SEC` | `30` | CP add-on manifest poll interval (seconds) |
 | `FF_K3S_MANIFEST_DIR` | `/var/lib/rancher/k3s/server/manifests` | k3s auto-import dir the reconciler writes `fastfarm-addons.yaml` into |
 
-The control-plane kubeconfig wait itself is a hard 300 s budget (not a knob) — k3s server writes the file or the CP tail gives up loudly.
+The control-plane kubeconfig wait has a 300 s maximum budget (not a knob) — k3s server writes the file, the CP agent exits early if the server process dies, or the CP tail gives up loudly at the deadline.
 
 ---
 

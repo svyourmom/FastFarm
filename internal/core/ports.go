@@ -52,7 +52,8 @@ type Store interface {
 	MarkHeartbeat(ctx context.Context, mac, ipAddress string) (*Node, error)
 
 	// MarkOfflineBefore transitions online/booting nodes whose last_seen_at is
-	// older than cutoff to offline (the 90s sweeper). Returns affected count.
+	// older than cutoff to offline (the 90s sweeper), clearing stale k8s state.
+	// Returns affected count.
 	MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, error)
 
 	// --- Companion plugins (migration 005, docs/PLUGINS.md) ----------------
@@ -116,10 +117,11 @@ type Store interface {
 	// Returns sql.ErrNoRows when the cluster is unknown.
 	ClusterMembers(ctx context.Context, clusterID string) ([]ClusterMember, error)
 
-	// ClusterLiveness computes the live liveness summary (D6) from member
-	// node status: provisioning when there are no members or the
-	// control-plane is not online; ready when the control-plane is online
-	// and every worker is online; forming otherwise.
+	// ClusterLiveness computes the live liveness summary (D6) from member OS
+	// heartbeats, k8s_ready, and kubeconfig presence: provisioning when there
+	// are no members or the control-plane is not k8s-ready with kubeconfig;
+	// ready when that control-plane is ready and every worker is k8s-ready;
+	// forming otherwise.
 	ClusterLiveness(ctx context.Context, clusterID string) (ClusterLiveness, error)
 
 	// AllClusterLiveness computes the liveness summary for every cluster in

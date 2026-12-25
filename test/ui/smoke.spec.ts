@@ -475,6 +475,130 @@ nodes:
     errs.assertClean();
   });
 
+  test('Clustering readiness follows live k8s heartbeats and kubeconfig', async ({ page, request }) => {
+    test.setTimeout(60_000);
+    const errs = trackErrors(page);
+    const clusterName = 'smoke-honest-readiness';
+    const cpMac = '52:54:00:aa:bb:61';
+    const workerMac = '52:54:00:aa:bb:62';
+    const cpIP = '192.0.2.61';
+    const workerIP = '192.0.2.62';
+    const nodeIDs: string[] = [];
+    let clusterID: string | undefined;
+
+    const register = async (mac: string, hostname: string) => {
+      const response = await request.post('/api/v1/checkin', {
+        data: {
+          mac,
+          arch: 'x86_64',
+          hostname,
+          system_uuid: `00000000-0000-0000-0000-525400aabb${mac.slice(-2)}`,
+          manufacturer: 'QEMU',
+          product_name: 'Standard PC (Q35)',
+          cpu_model: 'Test Xeon',
+          cpu_cores: 2,
+          cpu_threads: 2,
+          memory_mib: 2048,
+          pci_devices: [],
+          nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+          block_devices: [],
+        },
+      });
+      expect(response.ok()).toBeTruthy();
+      const body = (await response.json()) as { node_id: string; status: string };
+      nodeIDs.push(body.node_id);
+      if (body.status !== 'booting' && body.status !== 'online') {
+        const booting = await request.patch(`/api/v1/nodes/${body.node_id}`, {
+          data: { status: 'booting' },
+        });
+        expect(booting.ok()).toBeTruthy();
+      }
+      return body.node_id;
+    };
+
+    const ready = async (mac: string, ip: string, k8s?: { k8s_node: string; k8s_ready: boolean }) => {
+      const response = await request.post(`/api/v1/nodes/${mac}/ready`, {
+        data: { ip, image: '', ...(k8s ?? {}) },
+      });
+      expect(response.ok()).toBeTruthy();
+    };
+
+    const selectCluster = async () => {
+      const card = page.getByRole('button', { name: new RegExp(clusterName) });
+      await expect(card).toBeVisible();
+      await card.click();
+    };
+    const reloadCluster = async () => {
+      await page.reload();
+      await selectCluster();
+    };
+    const controlPlaneCard = () => page.getByText('Control-plane', { exact: true }).locator('..');
+    const workersCard = () => page.getByText('Workers joined', { exact: true }).locator('..');
+    const download = () => page.getByRole('button', { name: 'Download kubeconfig', exact: true });
+
+    try {
+      await register(cpMac, 'honest-cp');
+      await register(workerMac, 'honest-worker');
+      const created = await request.post('/api/v1/clusters', { data: { name: clusterName } });
+      expect(created.status()).toBe(201);
+      const cluster = (await created.json()) as { id: string };
+      clusterID = cluster.id;
+      const id = cluster.id;
+
+      for (const [mac, role] of [
+        [cpMac, 'control-plane'],
+        [workerMac, 'worker'],
+      ] as const) {
+        const assigned = await request.post(`/api/v1/clusters/${id}/nodes`, { data: { mac, role } });
+        expect(assigned.ok()).toBeTruthy();
+      }
+
+      // OS heartbeats alone must not make the cluster ready.
+      await ready(cpMac, cpIP);
+      await ready(workerMac, workerIP);
+      await page.goto('/clustering');
+      await selectCluster();
+      await expect(page.getByText('provisioning', { exact: true }).first()).toBeVisible();
+      await expect(controlPlaneCard()).toContainText('waiting for k3s');
+      await expect(workersCard()).toContainText('0 / 1');
+      await expect(download()).toBeDisabled();
+      const cpRow = page.getByRole('row').filter({ hasText: cpMac });
+      const workerRow = page.getByRole('row').filter({ hasText: workerMac });
+      await expect(cpRow).toContainText('waiting for k3s');
+      await expect(workerRow).toContainText('waiting for k3s');
+
+      // The CP becomes k8s-ready and uploads kubeconfig: workers are still joining.
+      await ready(cpMac, cpIP, { k8s_node: 'smoke-cp', k8s_ready: true });
+      const uploaded = await request.post(`/api/v1/clusters/${id}/kubeconfig?mac=${cpMac}`, {
+        headers: { 'Content-Type': 'application/yaml' },
+        data: 'apiVersion: v1\nclusters:\n- cluster:\n    server: https://127.0.0.1:6443\n',
+      });
+      expect(uploaded.status()).toBe(204);
+      await reloadCluster();
+      await expect(page.getByText('forming', { exact: true }).first()).toBeVisible();
+      await expect(controlPlaneCard()).toContainText('k3s ready');
+      await expect(workersCard()).toContainText('0 / 1');
+      await expect(download()).toBeEnabled();
+      await expect(cpRow).toContainText('smoke-cp');
+      await expect(cpRow).toContainText('ready');
+
+      // The worker live probe completes the cluster.
+      await ready(workerMac, workerIP, { k8s_node: 'smoke-worker', k8s_ready: true });
+      await reloadCluster();
+      await expect(page.getByText('ready', { exact: true }).first()).toBeVisible();
+      await expect(workersCard()).toContainText('1 / 1');
+      await expect(workerRow).toContainText('smoke-worker');
+      await expect(workerRow).toContainText('ready');
+
+      errs.assertClean();
+    } finally {
+      if (clusterID) await request.delete(`/api/v1/clusters/${clusterID}`).catch(() => undefined);
+      for (const nodeID of nodeIDs) {
+        await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
+      }
+    }
+  });
+
   test('Inventory BMC and companion plugin actions preserve zero-plugin state', async ({ page, request }) => {
     const errs = trackErrors(page);
     const mac = '52:54:00:aa:bb:42';

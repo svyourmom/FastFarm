@@ -122,6 +122,11 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 		// RebootRequested patch still takes precedence over this implicit clear.
 		add("reboot_requested", 0)
 	}
+	if patch.Status != nil && *patch.Status != core.StatusOnline {
+		// Kubernetes telemetry belongs to the online boot. Never carry a stale
+		// node name or readiness bit into PXE, Discovery, offline, or disabled.
+		sets = append(sets, "k8s_node = NULL", "k8s_ready = 0")
+	}
 	if patch.IPAddress != nil {
 		add("ip_address", nullString(*patch.IPAddress))
 	}
@@ -234,7 +239,7 @@ func (s *Store) MarkHeartbeat(ctx context.Context, mac, ipAddress string) (*core
 // last_seen_at, are untouched.
 func (s *Store) MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE nodes SET status = ?, reboot_requested = 0
+		UPDATE nodes SET status = ?, reboot_requested = 0, k8s_node = NULL, k8s_ready = 0
 		WHERE status IN (?, ?)
 		  AND last_seen_at IS NOT NULL
 		  AND last_seen_at < ?`,

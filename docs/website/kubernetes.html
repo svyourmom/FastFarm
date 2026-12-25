@@ -40,7 +40,7 @@
 <ul>
   <li><strong>Single-control-plane k3s clusters:</strong> you can create one or more clusters; each cluster has <strong>one control plane</strong> + <strong>any number of workers</strong> (and each node belongs to at most one cluster).</li>
   <li><strong>Requires a custom k3s image:</strong> FastFarm's built-in <code>default</code> image does <em>not</em> include <code>k3s</code> or <code>k8s-agent</code>. Connect <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> to get the ready-to-build <code>k8s-x86_64</code> recipe (<code>x86_64/k8s/</code>), or author your own.</li>
-  <li><strong>Server-computed status:</strong> <code>provisioning</code> → <code>forming</code> → <code>ready</code>, derived from member heartbeats — never stored, never set by hand.</li>
+  <li><strong>Server-computed status:</strong> <code>provisioning</code> → <code>forming</code> → <code>ready</code>, derived from live OS heartbeats, Kubernetes readiness, and kubeconfig availability — never stored, never set by hand. An OS-online node is not necessarily Kubernetes-ready.</li>
   <li><strong>Join tokens with rotation:</strong> generated server-side per cluster; only a 4-character prefix is shown in the UI; rotation regenerates the token.</li>
   <li><strong>Clock-skew &amp; architecture guards:</strong> assigning a node enforces matching architecture with the cluster image and warns if the node's clock is skewed (etcd and TLS are sensitive to clock drift — check the <strong>Time</strong> page if flagged).</li>
 </ul>
@@ -66,7 +66,7 @@
   <li><strong>Create the cluster.</strong> Clustering page → enter a name → pick your <code>k8s</code> image (images tagged <span class="tag">#k8s</span> sort to the top; picking a <code>pending</code> image queues its build on demand) → <strong>Create cluster</strong>. A join token is generated server-side (only its 4-char prefix is shown).</li>
   <li><strong>Tag and assign nodes.</strong> Either type a node's MAC + role (<strong>control-plane first</strong>, workers for the rest) and hit <strong>Assign</strong>, or hit <strong>Add all #k8s nodes</strong> to bulk-assign every unassigned <span class="tag">#k8s</span>-tagged node (the first becomes control-plane when the cluster has none yet). Assignment <strong>pins</strong> each node to the cluster's image automatically (and warns if a node has significant clock skew).</li>
   <li><strong>PXE-boot the members.</strong> Order doesn't matter: if an image is still building, iPXE shows a build-wait screen and retries every 30 seconds automatically, and workers that boot before the control plane keep re-polling for its address until it appears.</li>
-  <li><strong>Watch it form.</strong> The cluster card moves <code>provisioning</code> → <code>forming</code> → <code>ready</code>; the detail panel shows control-plane-online and workers-joined counts, plus the members table (MAC, role, node status, k3s node name).</li>
+  <li><strong>Watch it form.</strong> The cluster card moves <code>provisioning</code> → <code>forming</code> → <code>ready</code>; the detail panel shows control-plane Kubernetes-ready and workers-joined counts, plus the members table (MAC, role, node status, live k3s node name and readiness badge). OS-online alone does not make a cluster ready.</li>
   <li><strong>Use the cluster.</strong> Once the control plane uploads its kubeconfig, the download button enables. Point kubectl at it:</li>
 </ol>
 <pre><code>$ kubectl --kubeconfig alpha-kubeconfig.yaml get nodes
@@ -82,17 +82,19 @@ node-06     Ready    &lt;none&gt;        90s   v1.37.3+k3s1</code></pre>
   <li>The node PXE-boots; normal image selection picks an image — cluster members are pinned to the cluster's image at assignment time, so they deterministically boot the <code>k8s</code> recipe.</li>
   <li>The image's init runs a small <strong>k8s agent</strong> that:
     <ul>
+      <li>appends missing <code>/usr/local/sbin</code> and <code>/usr/local/bin</code> entries to <code>PATH</code>, resolves <code>k3s</code> with <code>command -v</code> or <code>/usr/local/bin/k3s</code>, and fails immediately if the binary is missing;</li>
       <li>starts the standard FastFarm ready/heartbeat agent underneath — so the node shows <strong>Online</strong> in Node Status even before a cluster assignment lands;</li>
       <li>polls FastFarm for its cluster config (role, join token, and — once the control plane is up — the control-plane endpoint), with capped exponential backoff. "Not assigned yet" just means keep retrying.</li>
     </ul>
   </li>
   <li>When the config arrives, the agent acts on the role:
     <ul>
-      <li><strong>control-plane:</strong> launches <code>k3s server</code>, waits for k3s to write its kubeconfig, then uploads it back to FastFarm.</li>
+      <li><strong>control-plane:</strong> hands off its node name, role, k3s binary, and kubeconfig path through an atomic state file; launches <code>k3s server</code>, waits for k3s to write its kubeconfig (or exits early if the server process dies), then uploads it back to FastFarm.</li>
       <li><strong>worker:</strong> waits until the control-plane endpoint is published (the CP may still be booting — this "CP-late" race is handled natively), then launches <code>k3s agent --server &lt;endpoint&gt; --token &lt;token&gt;</code>. k3s retries from there on.</li>
     </ul>
   </li>
-  <li>FastFarm computes cluster status from member heartbeats: no members or CP not online → <code>provisioning</code>; CP online and every worker online → <code>ready</code>; otherwise → <code>forming</code>.</li>
+  <li>Every 30-second heartbeat safely reads that state and reports <code>k8s_node</code> plus live <code>k8s_ready</code>: the control plane checks its node's <code>Ready</code> condition through <code>kubectl</code>, and a worker checks its local kubelet health endpoint. Non-Kubernetes nodes omit both fields.</li>
+  <li>FastFarm computes cluster status from those heartbeats: no members, or a control plane without OS-online + <code>k8s_ready</code> + a non-empty kubeconfig → <code>provisioning</code>; a ready control plane and every worker OS-online + <code>k8s_ready</code> → <code>ready</code>; otherwise → <code>forming</code>.</li>
 </ol>
 
 <h2>Cluster operations</h2>
@@ -180,7 +182,7 @@ kubectl logs rocm-smoke</code></pre>
   </tr>
   <tr>
     <td>Cluster stuck <code>provisioning</code></td>
-    <td>No members assigned, the CP isn't online yet, <strong>or the cluster points at a non-k8s image</strong> (such as <code>default</code>). Confirm the cluster image includes <code>k3s</code> + <code>k8s-agent</code>, and check Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one.</td>
+    <td>No members assigned, the CP isn't OS-online + <code>k8s_ready</code>, its kubeconfig is missing/empty, <strong>or the cluster points at a non-k8s image</strong> (such as <code>default</code>). Confirm the cluster image includes <code>k3s</code> + <code>k8s-agent</code>, and inspect the member's k3s readiness badge and Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one.</td>
   </tr>
   <tr>
     <td>Amber clock-skew alert on a member</td>
@@ -204,7 +206,7 @@ kubectl logs rocm-smoke</code></pre>
   </tr>
   <tr>
     <td>kubeconfig button disabled</td>
-    <td>The CP hasn't uploaded yet (409 by design). Wait for CP <strong>Online</strong> + k3s start, or check the CP console.</td>
+    <td>The CP hasn't uploaded a non-empty kubeconfig yet (409 by design). Wait for CP <strong>Online</strong> + <code>k8s_ready</code>, or check the CP console.</td>
   </tr>
   <tr>
     <td>GPU operator stuck <code>pending</code>/<code>installing</code></td>
@@ -241,13 +243,14 @@ kubectl logs rocm-smoke</code></pre>
   <tr><td><code>FF_K8S_CP_WAIT_SEC</code></td><td><code>600</code></td><td>Worker: max seconds to wait for the control-plane endpoint.</td></tr>
   <tr><td><code>FF_CLUSTER_CONFIG_URL</code></td><td>derived</td><td>Full cluster-config URL override (tests).</td></tr>
   <tr><td><code>FF_KUBECONFIG_FILE</code></td><td><code>/etc/rancher/k3s/k3s.yaml</code></td><td>Kubeconfig path the CP waits for.</td></tr>
-  <tr><td><code>FF_K3S_BIN</code></td><td><code>k3s</code></td><td>k3s binary override (image installs <code>/usr/local/bin/k3s</code>).</td></tr>
+  <tr><td><code>FF_K3S_BIN</code></td><td>auto: <code>command -v k3s</code>, then <code>/usr/local/bin/k3s</code></td><td>k3s binary override; missing binaries fail fast.</td></tr>
+  <tr><td><code>FF_K8S_STATE_FILE</code></td><td><code>/run/fastfarm/k8s-state</code></td><td>Atomic node/role/binary/kubeconfig handoff read by <code>fastfarm-ready</code>.</td></tr>
   <tr><td><code>FF_K3S_DEFAULT_RUNTIME</code></td><td><code>empty</code></td><td>Optional containerd default runtime passed to k3s server and agent; the NVIDIA image sets it to <code>nvidia</code>.</td></tr>
   <tr><td><code>FF_K8S_ADDON_RUNS</code></td><td><code>0</code></td><td>CP add-on reconcile iterations; <code>0</code> = forever (workers ignore this).</td></tr>
   <tr><td><code>FF_K8S_ADDON_SYNC_SEC</code></td><td><code>30</code></td><td>CP add-on manifest poll interval (seconds).</td></tr>
   <tr><td><code>FF_K3S_MANIFEST_DIR</code></td><td><code>/var/lib/rancher/k3s/server/manifests</code></td><td>k3s auto-import dir the reconciler writes <code>fastfarm-addons.yaml</code> into.</td></tr>
 </table>
-<p>The control-plane kubeconfig wait itself is a hard 300 s budget (not a knob) — k3s server writes the file, or the CP tail gives up loudly.</p>
+<p>The control-plane kubeconfig wait has a 300 s maximum budget (not a knob) — k3s server writes the file, the CP agent exits early if the server process dies, or the CP tail gives up loudly at the deadline.</p>
 
 <h2>Airgapped networks and version bumps</h2>
 <p>The <code>x86_64/k8s/Containerfile</code> recipe in <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> pins the exact k3s release and verifies its SHA-256 at build time:</p>

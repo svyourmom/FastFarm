@@ -370,6 +370,7 @@ const seedNodes: NodeDTO[] = [
     cluster_id: 'cluster-alpha',
     cluster_role: 'worker',
     k8s_node: 'compute-06',
+    k8s_ready: true,
     last_seen_at: ago(12_000),
     hardware: hwNode06,
   }),
@@ -1416,17 +1417,18 @@ function findClusterOrThrow(id: string): ClusterDTO {
 
 /**
  * Recompute a cluster's derived liveness from member node state — mirrors
- * store.ClusterLiveness (D6): provisioning when there are no members or the
- * control-plane is not online; ready when the CP is online and every worker
- * is (vacuously true with no workers); forming otherwise.
+ * store.ClusterLiveness (D6): the CP needs an online OS heartbeat, live k8s
+ * readiness, and kubeconfig; workers count only when both OS and k8s are ready.
  */
 function refreshCluster(c: ClusterDTO) {
   const members = state.nodes.filter((n) => n.cluster_id === c.id);
   const workers = members.filter((n) => n.cluster_role === 'worker');
   c.node_count = members.length;
-  c.cp_online = members.some((n) => n.cluster_role === 'control-plane' && n.status === 'online');
-  c.worker_ready = workers.filter((n) => n.status === 'online').length;
   c.has_kubeconfig = mockKubeconfigs.has(c.id);
+  c.cp_online = c.has_kubeconfig && members.some(
+    (n) => n.cluster_role === 'control-plane' && n.status === 'online' && n.k8s_ready === true,
+  );
+  c.worker_ready = workers.filter((n) => n.status === 'online' && n.k8s_ready === true).length;
   // GPU-tagged member counts (Slice B D4; server mirrors AllClusterGPUCounts):
   // omitted when zero, matching the dto omitempty contract.
   const nv = members.filter((n) => n.tags.includes('#nvidia')).length;
