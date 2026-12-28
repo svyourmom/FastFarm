@@ -202,6 +202,7 @@ kernel_args: "console=tty0 console=ttyS0,115200"  # Optional kernel cmdline args
   <li><strong>Build fails pulling an oci_ref</strong> — confirm the registry image is reachable from the FastFarm host and has a manifest for the target architecture.</li>
   <li><strong>Node drops to <code>(initramfs)</code> or hangs before handoff</strong> — the ramdisk didn't handle <code>rootfs=&lt;url&gt;</code> (a stock distro initramfs got extracted instead of your netboot one).</li>
   <li><strong>Node pings/SSHes but stays Booting (amber)</strong> — the ready callback isn't running or can't reach <code>FF_SERVER</code>.</li>
+  <li><strong>Multiple systemd nodes get the exact same IP</strong> — <code>dbus</code> bakes <code>/var/lib/dbus/machine-id</code> at build time, which <code>systemd</code> copies into an empty <code>/etc/machine-id</code> at boot so <code>systemd-networkd</code> sends identical DHCPv4 DUIDs. Remove <code>/var/lib/dbus/machine-id</code> alongside <code>: &gt; /etc/machine-id</code>, and set <code>ClientIdentifier=mac</code> under <code>[DHCPv4]</code> in <code>20-dhcp.network</code>.</li>
 </ul>
 <p>Full symptom-by-symptom list: <a href="troubleshooting.html">Troubleshooting</a>.</p>
 

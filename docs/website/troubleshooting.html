@@ -194,6 +194,12 @@
   <li><strong>systemd gotcha:</strong> systemd does not pass kernel-command-line <code>FF_*</code> tokens into service environments. On systemd distros (e.g. Ubuntu 24.04), the ready-agent must read <code>FF_SERVER</code>, <code>FF_MAC</code>, <code>FF_IMAGE</code> from <code>/proc/cmdline</code> directly.</li>
 </ul>
 
+<h3>Multiple systemd nodes boot with the exact same IP address</h3>
+<ul>
+  <li>On <code>systemd</code> images (such as Ubuntu 24.04), truncating <code>/etc/machine-id</code> alone leaves a build-time <code>/var/lib/dbus/machine-id</code> baked into the squashfs. On boot, <code>systemd</code> copies it back into <code>/etc/machine-id</code>, causing <code>systemd-networkd</code> (which defaults to <code>ClientIdentifier=duid</code>) to request the exact same DHCP lease on every node — breaking SSH and preventing Kubernetes workers from reaching the control plane.</li>
+  <li><strong>Fix:</strong> in your Containerfile, run <code>: &gt; /etc/machine-id; rm -f /var/lib/dbus/machine-id</code> and add <code>[DHCPv4]</code> with <code>ClientIdentifier=mac</code> to <code>/etc/systemd/network/20-dhcp.network</code>. If using <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a>, click <strong>Sync All → Rebuild</strong> on the Images page and reboot the nodes.</li>
+</ul>
+
 <h2>Head-Node Mode (built-in DHCP &amp; NAT)</h2>
 
 <h3>Container refuses to start with <code>FF_DHCP_ENABLED=true</code></h3>

@@ -186,6 +186,10 @@ kubectl logs rocm-smoke</code></pre>
     <td>No members assigned, the CP isn't OS-online + <code>k8s_ready</code>, its kubeconfig is missing/empty, <strong>or the cluster points at a non-k8s image</strong> (such as <code>default</code>). Confirm the cluster image includes <code>k3s</code> + <code>k8s-agent</code>, and inspect the member's k3s readiness badge and Node Status; a member that never heartbeats is a PXE/network problem, not a cluster one.</td>
   </tr>
   <tr>
+    <td>Cluster stuck <code>forming</code> (<code>0</code> workers ready) and multiple nodes share the same IP</td>
+    <td>Duplicate DHCP Client-ID from a baked <code>/var/lib/dbus/machine-id</code> on <code>systemd-networkd</code> images (such as older Ubuntu-based <code>k8s-nvidia-x86_64</code> / <code>k8s-rocm-x86_64</code> builds): every node gets the same IP so workers try to dial themselves instead of the CP. Sync and rebuild from current <a href="https://github.com/svyourmom/fastfarm-images">svyourmom/fastfarm-images</a> (which removes <code>/var/lib/dbus/machine-id</code> and sets <code>[DHCPv4] ClientIdentifier=mac</code>), then reboot the nodes.</td>
+  </tr>
+  <tr>
     <td>Amber clock-skew alert on a member</td>
     <td>Open the <strong>Time</strong> page (<code>/time</code>) and follow <strong>How to resolve clock skew</strong>. Verify the FastFarm host clock in relay mode, configure reachable upstream NTP servers if needed, and for whole-hour Windows local-time RTC offsets optionally use <span class="tag">#rtc-sync</span> for one boot. Save settings and click <strong>Reboot OS</strong> on the Online member (or power-cycle an offline one); rebuild older custom images first if needed. See the <a href="troubleshooting.html#time--clock-skew">clock-skew troubleshooting guide</a>.</td>
   </tr>
