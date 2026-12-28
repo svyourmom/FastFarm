@@ -928,4 +928,241 @@ nodes:
       await request.delete(`/api/v1/nodes/${nodeID}`).catch(() => undefined);
     }
   });
+
+  test('Clustering picker assigns nodes with GPU auto-override and reboots pending members', async ({ page, request }) => {
+    test.setTimeout(60_000);
+    const errs = trackErrors(page);
+    const clusterName = 'smoke-picker';
+    const cpuMac = '52:54:00:aa:bb:71';
+    const gpuMac = '52:54:00:aa:bb:72';
+    const nodeIDs: string[] = [];
+    let clusterID: string | undefined;
+    let gpuImageID: string | undefined;
+
+    const registerOnline = async (mac: string, hostname: string, withNvidia: boolean) => {
+      const checkin = await request.post('/api/v1/checkin', {
+        data: {
+          mac,
+          arch: 'x86_64',
+          hostname,
+          system_uuid: `00000000-0000-0000-0000-525400aabb${mac.slice(-2)}`,
+          manufacturer: 'QEMU',
+          product_name: 'Standard PC (Q35)',
+          cpu_model: 'Test Xeon',
+          cpu_cores: 4,
+          cpu_threads: 4,
+          memory_mib: 4096,
+          pci_devices: withNvidia
+            ? [{ vendor_id: '0x10de', device_id: '0x2488', class: '0x030000', summary: 'NVIDIA RTX 3070' }]
+            : [],
+          nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+          block_devices: [],
+        },
+      });
+      expect(checkin.ok()).toBeTruthy();
+      const body = (await checkin.json()) as { node_id: string; status: string };
+      nodeIDs.push(body.node_id);
+      if (body.status !== 'booting' && body.status !== 'online') {
+        const booting = await request.patch(`/api/v1/nodes/${body.node_id}`, { data: { status: 'booting' } });
+        expect(booting.ok()).toBeTruthy();
+      }
+      const ready = await request.post(`/api/v1/nodes/${mac}/ready`, {
+        data: { ip: `192.0.2.${mac.slice(-2)}`, image: '' },
+      });
+      expect(ready.ok()).toBeTruthy();
+      return body.node_id;
+    };
+
+    try {
+      await registerOnline(cpuMac, 'picker-cpu', false);
+      await registerOnline(gpuMac, 'picker-gpu', true);
+
+      const imgRes = await request.post('/api/v1/images', {
+        data: {
+          name: 'smoke-k8s-nvidia',
+          arch: 'x86_64',
+          oci_ref: 'example.invalid/k8s-nvidia:smoke',
+          tags: [
+            { tag: '#k8s', required: true },
+            { tag: '#nvidia', required: true },
+          ],
+          priority: 10,
+          enabled: true,
+        },
+      });
+      expect(imgRes.status()).toBe(201);
+      gpuImageID = ((await imgRes.json()) as { id: string }).id;
+
+      await page.goto('/clustering');
+      await page.getByLabel('Cluster name').fill(clusterName);
+      await page.getByLabel('Image').selectOption('default-x86_64');
+      const createdCluster = page.waitForResponse(
+        (r) => r.url().endsWith('/api/v1/clusters') && r.request().method() === 'POST',
+      );
+      await page.getByRole('button', { name: /Create cluster/ }).click();
+      const clusterResp = await createdCluster;
+      expect(clusterResp.ok()).toBeTruthy();
+      clusterID = ((await clusterResp.json()) as { id: string }).id;
+
+      await page.reload();
+      await page.getByRole('button', { name: new RegExp(clusterName) }).click();
+
+      // Neither node carries #k8s; wait until the GPU image option is loaded,
+      // then Select all assigns CPU as control-plane and auto-selects the
+      // #k8s + #nvidia image override for the GPU worker.
+      await expect(page.getByLabel(`Select ${cpuMac}`)).toBeVisible();
+      await expect(page.getByLabel(`Select ${gpuMac}`)).toBeVisible();
+      await expect(
+        page.getByLabel(`Image for ${gpuMac}`).locator(`option[value="${gpuImageID}"]`),
+      ).toBeAttached();
+      await page.getByRole('button', { name: 'Select all', exact: true }).click();
+      await expect(page.getByLabel(`Role for ${cpuMac}`)).toHaveValue('control-plane');
+      await expect(page.getByLabel(`Image for ${cpuMac}`)).toHaveValue('');
+      await expect(page.getByLabel(`Role for ${gpuMac}`)).toHaveValue('worker');
+      await expect(page.getByLabel(`Image for ${gpuMac}`)).toHaveValue(gpuImageID);
+
+      await page.getByRole('button', { name: /Assign selected \(2\)/ }).click();
+
+      const cpuRow = page.getByRole('row').filter({ hasText: cpuMac });
+      const gpuRow = page.getByRole('row').filter({ hasText: gpuMac });
+      await expect(cpuRow).toBeVisible();
+      await expect(gpuRow).toBeVisible();
+      await expect(cpuRow).toContainText('control-plane');
+      await expect(gpuRow).toContainText('worker');
+      await expect(gpuRow).toContainText('smoke-k8s-nvidia');
+
+      // Reboot pending members right from /clustering and cancel one cleanly.
+      const rebootPending = page.getByRole('button', { name: 'Reboot pending (2)', exact: true });
+      await expect(rebootPending).toBeVisible();
+      await rebootPending.click();
+      const dialog = page.getByRole('dialog', { name: 'Reboot 2 cluster nodes (in-band)?', exact: true });
+      await expect(dialog).toBeVisible();
+      await dialog.getByRole('button', { name: 'Reboot OS', exact: true }).click();
+      await expect(dialog).toHaveCount(0);
+
+      await expect(cpuRow.getByText('Queued (≤30s)', { exact: true })).toBeVisible();
+      await expect(gpuRow.getByText('Queued (≤30s)', { exact: true })).toBeVisible();
+
+      await gpuRow.getByRole('button', { name: 'Cancel', exact: true }).click();
+      await expect(gpuRow.getByText('Queued (≤30s)', { exact: true })).toHaveCount(0);
+      await expect(gpuRow.getByRole('button', { name: 'Reboot OS', exact: true })).toBeVisible();
+
+      errs.assertClean();
+    } finally {
+      if (clusterID) await request.delete(`/api/v1/clusters/${clusterID}`).catch(() => undefined);
+      for (const id of nodeIDs) await request.delete(`/api/v1/nodes/${id}`).catch(() => undefined);
+      if (gpuImageID) await request.delete(`/api/v1/images/${gpuImageID}`).catch(() => undefined);
+    }
+  });
+
+  test('Inventory bulk bar updates tags, image pins, disabled re-enable, and online reboots', async ({
+    page,
+    request,
+  }) => {
+    test.setTimeout(60_000);
+    const errs = trackErrors(page);
+    const onlineMac = '52:54:00:aa:bb:81';
+    const disabledMac = '52:54:00:aa:bb:82';
+    const nodeIDs: string[] = [];
+
+    const registerNode = async (mac: string, hostname: string) => {
+      const checkin = await request.post('/api/v1/checkin', {
+        data: {
+          mac,
+          arch: 'x86_64',
+          hostname,
+          system_uuid: `00000000-0000-0000-0000-525400aabb${mac.slice(-2)}`,
+          manufacturer: 'QEMU',
+          product_name: 'Standard PC (Q35)',
+          cpu_model: 'Test Xeon',
+          cpu_cores: 2,
+          cpu_threads: 2,
+          memory_mib: 2048,
+          pci_devices: [],
+          nics: [{ name: 'eth0', mac, speed_mbps: 1000, link_up: true }],
+          block_devices: [],
+        },
+      });
+      expect(checkin.ok()).toBeTruthy();
+      const body = (await checkin.json()) as { node_id: string; status: string };
+      nodeIDs.push(body.node_id);
+      return body;
+    };
+
+    try {
+      const n1 = await registerNode(onlineMac, 'bulk-online');
+      if (n1.status !== 'booting' && n1.status !== 'online') {
+        expect((await request.patch(`/api/v1/nodes/${n1.node_id}`, { data: { status: 'booting' } })).ok()).toBeTruthy();
+      }
+      expect(
+        (await request.post(`/api/v1/nodes/${onlineMac}/ready`, { data: { ip: '192.0.2.81', image: 'default-x86_64' } })).ok(),
+      ).toBeTruthy();
+
+      const n2 = await registerNode(disabledMac, 'bulk-disabled');
+      expect((await request.patch(`/api/v1/nodes/${n2.node_id}`, { data: { status: 'disabled' } })).ok()).toBeTruthy();
+
+      await page.goto('/inventory');
+      const table = page.locator('table');
+      const row1 = table.getByRole('row').filter({ hasText: onlineMac });
+      const row2 = table.getByRole('row').filter({ hasText: disabledMac });
+      await expect(row1).toBeVisible();
+      await expect(row2).toBeVisible();
+
+      // Selecting checkboxes must not open the Node Inspector drawer.
+      await table.getByLabel(`Select ${onlineMac}`).check();
+      await table.getByLabel(`Select ${disabledMac}`).check();
+      await expect(page.locator('aside[role="dialog"]')).toHaveCount(0);
+
+      const bar = page.getByLabel('Bulk node actions');
+      await expect(bar).toBeVisible();
+      await expect(bar).toContainText('2 selected');
+
+      // Bulk Add tag and Remove tag.
+      await bar.getByLabel('Bulk add tag').fill('#rack-smoke');
+      await bar.getByRole('button', { name: 'Add tag', exact: true }).click();
+      await expect(row1).toContainText('#rack-smoke');
+      await expect(row2).toContainText('#rack-smoke');
+
+      await bar.getByLabel('Bulk remove tag').selectOption('#rack-smoke');
+      await bar.getByRole('button', { name: 'Remove', exact: true }).click();
+      await expect(row1).not.toContainText('#rack-smoke');
+      await expect(row2).not.toContainText('#rack-smoke');
+
+      // Bulk Pin image to ready default-x86_64, then clear back to Auto.
+      await bar.getByLabel('Bulk pin image').selectOption('default-x86_64');
+      await bar.getByRole('button', { name: 'Apply', exact: true }).click();
+      await expect(row1).toContainText('default-x86_64');
+      await expect(row2).toContainText('default-x86_64');
+
+      await bar.getByLabel('Bulk pin image').selectOption('');
+      await bar.getByRole('button', { name: 'Apply', exact: true }).click();
+      await expect(row1).toContainText('auto');
+      await expect(row2).toContainText('auto');
+
+      // Bulk Enable re-enables disabled node via disabled -> discovering (200 OK).
+      const reEnable = page.waitForResponse(
+        (r) => r.url().endsWith(`/api/v1/nodes/${n2.node_id}`) && r.request().method() === 'PATCH',
+      );
+      await bar.getByRole('button', { name: 'Enable', exact: true }).click();
+      expect((await reEnable).status()).toBe(200);
+      await expect(row2).toContainText('discovering');
+
+      // Bulk Reboot OS queues only the 1 online node and skips the non-online node.
+      await bar.getByRole('button', { name: 'Reboot OS', exact: true }).click();
+      const rebootDialog = page.getByRole('dialog', { name: 'Reboot 1 online node (in-band)?', exact: true });
+      await expect(rebootDialog).toBeVisible();
+      await expect(rebootDialog).toContainText('1 selected node is non-online');
+      await rebootDialog.getByRole('button', { name: 'Reboot OS', exact: true }).click();
+      await expect(rebootDialog).toHaveCount(0);
+
+      const cancelReboots = bar.getByRole('button', { name: 'Cancel reboots (1)', exact: true });
+      await expect(cancelReboots).toBeVisible();
+      await cancelReboots.click();
+      await expect(cancelReboots).toHaveCount(0);
+
+      errs.assertClean();
+    } finally {
+      for (const id of nodeIDs) await request.delete(`/api/v1/nodes/${id}`).catch(() => undefined);
+    }
+  });
 });

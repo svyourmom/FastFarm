@@ -20,9 +20,10 @@
  * There are no cluster events in the Live Feed (core.EventType is frozen).
  */
 
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   assignClusterNode,
+  cancelNodeReboot,
   createCluster,
   deleteCluster,
   downloadKubeconfig,
@@ -31,6 +32,7 @@ import {
   listClusters,
   listImages,
   listNodes,
+  rebootNode,
   unassignClusterNode,
   updateCluster,
   updateClusterAddon,
@@ -45,8 +47,10 @@ import type {
   ClusterRole,
   ClusterStatus,
   ImageDTO,
+  NodeDTO,
   UpdateClusterAddonRequest,
 } from '../api/types';
+import { ConfirmDialog } from '../components/ConfirmDialog';
 import { CopyButton } from '../components/CopyButton';
 import { IconAlert, IconGit, IconPlus, IconRefresh, IconTrash } from '../components/Icons';
 import { toast } from '../components/Toast';
@@ -413,6 +417,32 @@ function CreateClusterForm({ onCreated }: { onCreated: (id: string) => void }) {
 // ② + ③ Detail: assign members, watch status, kubeconfig, rotate, delete
 // ---------------------------------------------------------------------------
 
+type DraftEntry = {
+  selected: boolean;
+  role: ClusterRole;
+  imageId: string;
+};
+
+type ClusterRebootTarget =
+  | { mode: 'single'; nodeId: string; label: string }
+  | { mode: 'pending'; targets: Array<{ nodeId: string; mac: string }> };
+
+function gpuImageForNode(n: NodeDTO, k8sImgs: ImageDTO[]): string {
+  const gpuTag = n.tags.includes('#nvidia')
+    ? '#nvidia'
+    : n.tags.includes('#amd')
+      ? '#amd'
+      : undefined;
+  if (!gpuTag) return '';
+  const match = k8sImgs.find(
+    (i) =>
+      i.tags.some((t) => t.tag === '#k8s') &&
+      i.tags.some((t) => t.tag === gpuTag) &&
+      (!n.arch || !i.arch || i.arch === n.arch),
+  );
+  return match?.id ?? '';
+}
+
 function ClusterDetail({
   cluster,
   onChanged,
@@ -426,7 +456,11 @@ function ClusterDetail({
   const [role, setRole] = useState<ClusterRole>('worker');
   // Per-node boot image override (Slice B D5): "" = the cluster default.
   const [overrideImage, setOverrideImage] = useState('');
+  const [showManualMac, setShowManualMac] = useState(false);
+  const [draft, setDraft] = useState<Record<string, DraftEntry>>({});
   const [busy, setBusy] = useState(false);
+  const [rebootBusy, setRebootBusy] = useState(false);
+  const [rebootTarget, setRebootTarget] = useState<ClusterRebootTarget | null>(null);
   const members = useQuery(() => listClusterNodes(cluster.id), [cluster.id], {
     pollMs: 10_000,
   });
@@ -443,63 +477,253 @@ function ClusterDetail({
     ? memberList.filter((m) => m.role === 'worker').length
     : null;
 
-  // Enabled #k8s images for the per-node override. Pending/building recipes
-  // build on demand; ready recipes retain precedence for GPU auto-highlight.
-  const k8sImages = (images.data?.images ?? [])
-    .filter(
-      (i) =>
-        i.enabled &&
-        (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building') &&
-        i.tags.some((t) => t.tag === '#k8s'),
-    )
-    .sort((a, b) => {
-      const ar = a.build_status === 'ready' ? 0 : 1;
-      const br = b.build_status === 'ready' ? 0 : 1;
-      return ar - br || a.name.localeCompare(b.name);
-    });
+  const memberMacs = useMemo(
+    () => new Set(memberList.map((m) => m.mac.toLowerCase())),
+    [memberList],
+  );
 
-  // The discovered node behind the typed MAC, when known — drives the
+  // Unassigned discovered nodes (excludes all cluster members so assigned
+  // rows stay unique in the Members table).
+  const unassignedNodes = useMemo(
+    () =>
+      (nodes.data?.nodes ?? [])
+        .filter((n) => !n.cluster_id && !memberMacs.has(n.mac.toLowerCase()))
+        .sort((a, b) => (a.hostname ?? a.mac).localeCompare(b.hostname ?? b.mac)),
+    [nodes.data, memberMacs],
+  );
+
+  // Enabled #k8s images for per-node overrides. Pending/building recipes
+  // build on demand; ready recipes retain precedence for GPU auto-selection.
+  const k8sImages = useMemo(
+    () =>
+      (images.data?.images ?? [])
+        .filter(
+          (i) =>
+            i.enabled &&
+            (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building') &&
+            i.tags.some((t) => t.tag === '#k8s'),
+        )
+        .sort((a, b) => {
+          const ar = a.build_status === 'ready' ? 0 : 1;
+          const br = b.build_status === 'ready' ? 0 : 1;
+          return ar - br || a.name.localeCompare(b.name);
+        }),
+    [images.data],
+  );
+
+  const imagesById = useMemo(
+    () => new Map((images.data?.images ?? []).map((i) => [i.id, i])),
+    [images.data],
+  );
+
+  // Reset picker & manual form when switching clusters.
+  useEffect(() => {
+    setDraft({});
+    setMac('');
+    setOverrideImage('');
+    setShowManualMac(false);
+    setRebootTarget(null);
+  }, [cluster.id]);
+
+  // Polling-safe draft maintenance (D3): prune MACs that became members or
+  // disappeared without clobbering active operator edits. Also demote any
+  // draft control-plane once the cluster gains a CP.
+  useEffect(() => {
+    const valid = new Set(unassignedNodes.map((n) => n.mac.toLowerCase()));
+    setDraft((prev) => {
+      let changed = false;
+      const next: Record<string, DraftEntry> = {};
+      for (const [k, entry] of Object.entries(prev)) {
+        if (!valid.has(k)) {
+          changed = true;
+          continue;
+        }
+        if (hasCp && entry.role === 'control-plane') {
+          changed = true;
+          next[k] = { ...entry, role: 'worker' };
+        } else {
+          next[k] = entry;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [unassignedNodes, hasCp]);
+
+  // The discovered node behind the typed manual MAC, when known — drives the
   // GPU-image auto-highlight (D5) below.
   const macNode = (nodes.data?.nodes ?? []).find(
     (n) => n.mac.toLowerCase() === mac.trim().toLowerCase(),
   );
-  const macGpuTag = macNode?.tags.includes('#nvidia')
-    ? '#nvidia'
-    : macNode?.tags.includes('#amd')
-      ? '#amd'
-      : undefined;
 
-  // Auto-highlight the matching #k8s + #nvidia / #amd recipe when a
-  // discovered GPU node's MAC is entered (the operator can still change it).
-  // Keyed on the MAC only: re-running on every poll must not fight a manual
-  // dropdown change.
   useEffect(() => {
-    if (!macGpuTag) return;
-    const match = k8sImages.find(
-      (i) => i.tags.some((t) => t.tag === '#k8s') && i.tags.some((t) => t.tag === macGpuTag),
-    );
-    if (match) setOverrideImage(match.id);
+    if (!macNode) return;
+    const matchId = gpuImageForNode(macNode, k8sImages);
+    if (matchId) setOverrideImage(matchId);
   }, [macNode?.mac]);
 
-  const assign = async (m: string, r: ClusterRole, imageId?: string) => {
+  const toggleDraftNode = (n: NodeDTO) => {
+    const key = n.mac.toLowerCase();
+    setDraft((prev) => {
+      const existing = prev[key];
+      const nextSelected = !(existing?.selected ?? false);
+      if (!nextSelected) {
+        return {
+          ...prev,
+          [key]: {
+            selected: false,
+            role: existing?.role ?? 'worker',
+            imageId: existing?.imageId ?? '',
+          },
+        };
+      }
+      const otherHasCp = Object.entries(prev).some(
+        ([k, v]) => k !== key && v.selected && v.role === 'control-plane',
+      );
+      const nextRole: ClusterRole =
+        existing?.role === 'control-plane' && !hasCp && !otherHasCp
+          ? 'control-plane'
+          : !hasCp && !otherHasCp
+            ? 'control-plane'
+            : 'worker';
+      const nextImage =
+        existing !== undefined
+          ? existing.imageId
+          : nextRole === 'worker'
+            ? gpuImageForNode(n, k8sImages)
+            : '';
+      return {
+        ...prev,
+        [key]: { selected: true, role: nextRole, imageId: nextImage },
+      };
+    });
+  };
+
+  const selectDraftBatch = (targets: NodeDTO[]) => {
+    if (targets.length === 0) return;
+    const defaultCp = !hasCp
+      ? (targets.find((n) => !n.tags.includes('#nvidia') && !n.tags.includes('#amd')) ?? targets[0])
+      : undefined;
+    const cpKey = defaultCp?.mac.toLowerCase();
+    setDraft(() => {
+      const next: Record<string, DraftEntry> = {};
+      for (const n of targets) {
+        const key = n.mac.toLowerCase();
+        const nextRole: ClusterRole = cpKey === key ? 'control-plane' : 'worker';
+        const nextImage = nextRole === 'worker' ? gpuImageForNode(n, k8sImages) : '';
+        next[key] = { selected: true, role: nextRole, imageId: nextImage };
+      }
+      return next;
+    });
+  };
+
+  const setDraftRole = (n: NodeDTO, nextRole: ClusterRole) => {
+    if (hasCp && nextRole === 'control-plane') return;
+    const key = n.mac.toLowerCase();
+    setDraft((prev) => {
+      const next: Record<string, DraftEntry> = { ...prev };
+      if (nextRole === 'control-plane') {
+        for (const [k, entry] of Object.entries(next)) {
+          if (k !== key && entry.role === 'control-plane') {
+            next[k] = { ...entry, role: 'worker' };
+          }
+        }
+      }
+      const existing = next[key];
+      let imageId = existing?.imageId ?? '';
+      if (nextRole === 'worker' && imageId === '') {
+        imageId = gpuImageForNode(n, k8sImages);
+      } else if (nextRole === 'control-plane' && imageId !== '' && imageId === gpuImageForNode(n, k8sImages)) {
+        imageId = '';
+      }
+      next[key] = { selected: true, role: nextRole, imageId };
+      return next;
+    });
+  };
+
+  const setDraftImage = (n: NodeDTO, imageId: string) => {
+    const key = n.mac.toLowerCase();
+    setDraft((prev) => {
+      const existing = prev[key];
+      const otherHasCp = Object.entries(prev).some(
+        ([k, v]) => k !== key && v.selected && v.role === 'control-plane',
+      );
+      const nextRole: ClusterRole =
+        existing?.role ?? (!hasCp && !otherHasCp ? 'control-plane' : 'worker');
+      return {
+        ...prev,
+        [key]: { selected: true, role: nextRole, imageId },
+      };
+    });
+  };
+
+  const selectedUnassigned = unassignedNodes.filter((n) => draft[n.mac.toLowerCase()]?.selected);
+  const k8sTaggedUnassigned = unassignedNodes.filter((n) => n.tags.includes('#k8s'));
+
+  const assign = async (m: string, r: ClusterRole, imageId?: string, silent = false) => {
     try {
       const res = await assignClusterNode(cluster.id, {
         mac: m.trim(),
         role: r,
         ...(imageId ? { image_id: imageId } : {}),
       });
-      toast(`Assigned ${m.trim()} as ${r}`, 'success');
-      // K8s clock-skew preflight (docs/DESIGN_SPEC.md §9.2): significant
-      // drift on a member warns the operator before k3s bootstraps —
-      // etcd quorum and TLS certificate validation degrade well before a
-      // full second of skew. The assignment itself succeeded either way.
+      if (!silent) toast(`Assigned ${m.trim()} as ${r}`, 'success');
       if (res.clock_warning) toast(res.clock_warning, 'error');
-      members.refresh();
-      onChanged();
-      return true;
+      return { ok: true as const };
     } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), 'error');
-      return false;
+      const message = err instanceof Error ? err.message : String(err);
+      if (!silent) toast(message, 'error');
+      return { ok: false as const, error: message };
+    }
+  };
+
+  const assignSelected = async () => {
+    if (selectedUnassigned.length === 0 || busy) return;
+    setBusy(true);
+    // Assign any chosen control-plane first, then workers (D4).
+    const ordered = [...selectedUnassigned].sort((a, b) => {
+      const ar = draft[a.mac.toLowerCase()]?.role === 'control-plane' ? 0 : 1;
+      const br = draft[b.mac.toLowerCase()]?.role === 'control-plane' ? 0 : 1;
+      return ar - br;
+    });
+    let okCount = 0;
+    let firstErr = '';
+    const assignedKeys = new Set<string>();
+    for (const n of ordered) {
+      const key = n.mac.toLowerCase();
+      const entry = draft[key];
+      const chosenRole: ClusterRole =
+        hasCp && entry?.role === 'control-plane' ? 'worker' : (entry?.role ?? 'worker');
+      const res = await assign(n.mac, chosenRole, entry?.imageId || undefined, true);
+      if (res.ok) {
+        okCount++;
+        assignedKeys.add(key);
+      } else if (!firstErr) {
+        firstErr = res.error;
+      }
+    }
+    if (assignedKeys.size > 0) {
+      setDraft((prev) => {
+        const next: Record<string, DraftEntry> = {};
+        for (const [k, v] of Object.entries(prev)) {
+          if (!assignedKeys.has(k)) next[k] = v;
+        }
+        return next;
+      });
+    }
+    members.refresh();
+    nodes.refresh();
+    onChanged();
+    setBusy(false);
+    if (okCount > 0) {
+      toast(`Assigned ${okCount}/${ordered.length} node${ordered.length === 1 ? '' : 's'}`, 'success');
+    }
+    if (firstErr) {
+      toast(
+        okCount > 0
+          ? `${ordered.length - okCount} failed: ${firstErr}`
+          : firstErr,
+        'error',
+      );
     }
   };
 
@@ -507,37 +731,75 @@ function ClusterDetail({
     e.preventDefault();
     if (!mac.trim() || busy) return;
     setBusy(true);
-    const ok = await assign(mac, hasCp && role === 'control-plane' ? 'worker' : role, overrideImage || undefined);
-    if (ok) {
+    const res = await assign(mac, hasCp && role === 'control-plane' ? 'worker' : role, overrideImage || undefined);
+    if (res.ok) {
       setMac('');
       setOverrideImage('');
+      members.refresh();
+      nodes.refresh();
+      onChanged();
     }
     setBusy(false);
   };
 
-  // Bulk-add: every #k8s-tagged node not yet a member. The first becomes
-  // control-plane when the cluster has none (D4); the server rejects a second
-  // CP regardless.
-  const bulkAdd = async () => {
-    const memberMacs = new Set((members.data?.nodes ?? []).map((m) => m.mac.toLowerCase()));
-    const targets = (nodes.data?.nodes ?? []).filter(
-      (n) =>
-        n.tags.includes('#k8s') &&
-        !memberMacs.has(n.mac.toLowerCase()) &&
-        n.cluster_id === undefined,
-    );
-    if (targets.length === 0) {
-      toast('No unassigned #k8s-tagged nodes available', 'info');
-      return;
+  // Online members not yet running their assigned cluster image and not
+  // already queued for reboot (D5).
+  const pendingRebootMembers = memberList.filter((m) => {
+    if (!m.node || m.node.status !== 'online' || m.node.reboot_requested) return false;
+    const effImgId = m.image_id || cluster.image_id || '';
+    return effImgId !== '' && m.node.last_booted_image_id !== effImgId;
+  });
+
+  const confirmReboot = async () => {
+    if (!rebootTarget || rebootBusy) return;
+    setRebootBusy(true);
+    try {
+      if (rebootTarget.mode === 'single') {
+        await rebootNode(rebootTarget.nodeId);
+        toast(`OS reboot queued for ${rebootTarget.label} (≤30s)`, 'success');
+      } else {
+        let ok = 0;
+        let firstErr = '';
+        for (const t of rebootTarget.targets) {
+          try {
+            await rebootNode(t.nodeId);
+            ok++;
+          } catch (err) {
+            if (!firstErr) firstErr = err instanceof Error ? err.message : String(err);
+          }
+        }
+        if (ok > 0) {
+          toast(`Queued OS reboot for ${ok}/${rebootTarget.targets.length} nodes`, 'success');
+        }
+        if (firstErr) {
+          toast(ok > 0 ? `${rebootTarget.targets.length - ok} failed: ${firstErr}` : firstErr, 'error');
+        }
+      }
+      setRebootTarget(null);
+      members.refresh();
+      nodes.refresh();
+      onChanged();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to queue OS reboot', 'error');
+    } finally {
+      setRebootBusy(false);
     }
-    setBusy(true);
-    let ok = 0;
-    for (const n of targets) {
-      const done = await assign(n.mac, hasCp || ok > 0 ? 'worker' : 'control-plane');
-      if (done) ok++;
+  };
+
+  const cancelMemberReboot = async (nodeId: string) => {
+    if (rebootBusy) return;
+    setRebootBusy(true);
+    try {
+      await cancelNodeReboot(nodeId);
+      toast('OS reboot cancelled', 'success');
+      members.refresh();
+      nodes.refresh();
+      onChanged();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : 'Failed to cancel OS reboot', 'error');
+    } finally {
+      setRebootBusy(false);
     }
-    setBusy(false);
-    toast(`Bulk-add done: ${ok}/${targets.length} nodes assigned`, ok > 0 ? 'success' : 'error');
   };
 
   const fetchKubeconfig = async () => {
@@ -586,6 +848,7 @@ function ClusterDetail({
       await unassignClusterNode(cluster.id, m);
       toast(`Unassigned ${m}`, 'success');
       members.refresh();
+      nodes.refresh();
       onChanged();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), 'error');
@@ -610,7 +873,6 @@ function ClusterDetail({
 
   // Inline warning (D5): an enabled operator whose GPU-tagged members boot an
   // image without the matching tag (e.g. the plain Alpine k8s image).
-  const imagesById = new Map((images.data?.images ?? []).map((i) => [i.id, i]));
   const memberImageWarning = (tag: '#nvidia' | '#amd', recipe: string): string | undefined => {
     const offenders = memberList.filter((m) => {
       if (!m.node?.tags.includes(tag)) return false;
@@ -704,6 +966,25 @@ function ClusterDetail({
         >
           Download kubeconfig
         </button>
+        {pendingRebootMembers.length > 0 && (
+          <button
+            type="button"
+            onClick={() =>
+              setRebootTarget({
+                mode: 'pending',
+                targets: pendingRebootMembers.map((m) => ({
+                  nodeId: m.node!.id,
+                  mac: m.mac,
+                })),
+              })
+            }
+            disabled={busy || rebootBusy}
+            title="Queue an in-band OS reboot for Online members not yet running their assigned cluster image"
+            className="rounded-lg bg-amber-600/20 px-3 py-1.5 text-xs font-semibold text-amber-200 ring-1 ring-amber-500/40 hover:bg-amber-600/30 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Reboot pending ({pendingRebootMembers.length})
+          </button>
+        )}
         <button
           type="button"
           onClick={rotate}
@@ -725,66 +1006,213 @@ function ClusterDetail({
         </span>
       </div>
 
-      {/* Assign members */}
-      <form onSubmit={submitAssign} className="mt-4 flex flex-wrap items-end gap-2" aria-label="Assign node">
-        <label className="flex min-w-44 flex-1 flex-col gap-1 text-[11px] font-medium text-slate-400">
-          Node MAC
-          <input
-            value={mac}
-            onChange={(e) => setMac(e.target.value)}
-            placeholder="aa:bb:cc:dd:ee:ff"
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
-          />
-        </label>
-        <label className="flex flex-col gap-1 text-[11px] font-medium text-slate-400">
-          Role
-          <select
-            value={role}
-            onChange={(e) => setRole(e.target.value as ClusterRole)}
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+      {/* Add nodes — direct multi-select picker of unassigned discovered nodes */}
+      <div className="mt-4 rounded-lg border border-slate-800 bg-slate-950/70 p-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-xs font-bold tracking-wide text-slate-300 uppercase">Add nodes</h2>
+            <p className="text-[11px] text-slate-500">
+              Select unassigned nodes directly — assignment pins their image automatically (no manual{' '}
+              <code className="font-mono text-slate-400">#k8s</code> tag required).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => selectDraftBatch(unassignedNodes)}
+              disabled={busy || unassignedNodes.length === 0}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Select all
+            </button>
+            <button
+              type="button"
+              onClick={() => selectDraftBatch(k8sTaggedUnassigned)}
+              disabled={busy || k8sTaggedUnassigned.length === 0}
+              title="Select every unassigned #k8s-tagged node"
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Select #k8s
+            </button>
+            <button
+              type="button"
+              onClick={() => setDraft({})}
+              disabled={busy || selectedUnassigned.length === 0}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Clear
+            </button>
+            <button
+              type="button"
+              onClick={() => void assignSelected()}
+              disabled={busy || selectedUnassigned.length === 0}
+              className="rounded-lg bg-cyan-600 px-3 py-1 text-xs font-semibold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+            >
+              Assign selected ({selectedUnassigned.length})
+            </button>
+          </div>
+        </div>
+
+        {unassignedNodes.length === 0 ? (
+          <p className="mt-3 text-center text-xs text-slate-500">
+            All discovered nodes are assigned to clusters.
+          </p>
+        ) : (
+          <div className="mt-3 flex flex-col divide-y divide-slate-800/70 rounded-lg border border-slate-800 bg-slate-950">
+            {unassignedNodes.map((n) => {
+              const key = n.mac.toLowerCase();
+              const entry = draft[key];
+              const isSelected = Boolean(entry?.selected);
+              const rowRole: ClusterRole = entry?.role ?? 'worker';
+              const rowImageId = entry?.imageId ?? '';
+              const effImgId = rowImageId || cluster.image_id || '';
+              const effImg = effImgId ? imagesById.get(effImgId) : undefined;
+              const archMismatch = Boolean(n.arch && effImg?.arch && n.arch !== effImg.arch);
+              const badges = n.tags.filter((t) => t === '#nvidia' || t === '#amd' || t === '#k8s');
+
+              return (
+                <div
+                  key={n.id}
+                  className={`flex flex-wrap items-center gap-2.5 px-3 py-2 text-xs ${
+                    isSelected ? 'bg-cyan-500/5' : ''
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    disabled={busy}
+                    aria-label={`Select ${n.mac}`}
+                    onChange={() => toggleDraftNode(n)}
+                    className="size-3.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+                  />
+                  <div className="min-w-36 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-medium text-slate-200">{n.hostname ?? n.id}</span>
+                      <NodeStatusBadge status={n.status} />
+                      {n.arch && (
+                        <span className="rounded bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                          {n.arch}
+                        </span>
+                      )}
+                      {badges.map((tag) => (
+                        <span
+                          key={tag}
+                          className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-1.5 py-0.5 font-mono text-[10px] text-cyan-300"
+                        >
+                          {tag}
+                        </span>
+                      ))}
+                    </div>
+                    <div className="font-mono text-[10px] text-slate-500">{n.mac}</div>
+                    {archMismatch && effImg && (
+                      <div className="mt-1 inline-flex items-center gap-1 text-[10px] text-amber-300">
+                        <IconAlert className="!size-3" />
+                        <span>
+                          arch mismatch: node {n.arch} vs image {effImg.arch}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  <select
+                    aria-label={`Role for ${n.mac}`}
+                    value={rowRole}
+                    disabled={busy}
+                    onChange={(e) => setDraftRole(n, e.target.value as ClusterRole)}
+                    className="rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                  >
+                    <option value="worker">worker</option>
+                    <option value="control-plane" disabled={hasCp}>
+                      control-plane{hasCp ? ' (taken)' : ''}
+                    </option>
+                  </select>
+                  <select
+                    aria-label={`Image for ${n.mac}`}
+                    value={rowImageId}
+                    disabled={busy}
+                    onChange={(e) => setDraftImage(n, e.target.value)}
+                    className="min-w-44 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                    title="Boot image for this member (defaults to the cluster image)"
+                  >
+                    <option value="">Cluster default ({cluster.image_name ?? '—'})</option>
+                    {k8sImages.map((i) => (
+                      <option key={i.id} value={i.id}>
+                        {i.name}
+                        {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
+                        {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
+                        {imageBuildSuffix(i)}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {/* Collapsible manual MAC fallback for pre-seeded / not-yet-discovered MACs */}
+        <div className="mt-2.5">
+          <button
+            type="button"
+            onClick={() => setShowManualMac((v) => !v)}
+            className="text-[11px] font-semibold text-slate-400 hover:text-slate-200"
+            aria-expanded={showManualMac}
           >
-            <option value="worker">worker</option>
-            <option value="control-plane" disabled={hasCp}>
-              control-plane{hasCp ? ' (taken)' : ''}
-            </option>
-          </select>
-        </label>
-        <label className="flex min-w-44 flex-1 flex-col gap-1 text-[11px] font-medium text-slate-400">
-          Image override
-          <select
-            value={overrideImage}
-            onChange={(e) => setOverrideImage(e.target.value)}
-            className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
-            title="Boot this member with a different #k8s image than the cluster default (Slice B D5)"
-          >
-            <option value="">Cluster default ({cluster.image_name ?? '—'})</option>
-            {k8sImages.map((i) => (
-              <option key={i.id} value={i.id}>
-                {i.name}
-                {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
-                {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
-                {imageBuildSuffix(i)}
-              </option>
-            ))}
-          </select>
-        </label>
-        <button
-          type="submit"
-          disabled={!mac.trim() || busy}
-          className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
-        >
-          Assign
-        </button>
-        <button
-          type="button"
-          onClick={bulkAdd}
-          disabled={busy}
-          className="rounded-lg bg-slate-800 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 disabled:cursor-not-allowed disabled:text-slate-600"
-          title="Assign every unassigned #k8s-tagged node (first becomes control-plane)"
-        >
-          Add all #k8s nodes
-        </button>
-      </form>
+            {showManualMac ? '▾' : '▸'} Enter MAC manually
+          </button>
+          {showManualMac && (
+            <form onSubmit={submitAssign} className="mt-2 flex flex-wrap items-end gap-2" aria-label="Assign node">
+              <label className="flex min-w-44 flex-1 flex-col gap-1 text-[11px] font-medium text-slate-400">
+                Node MAC
+                <input
+                  value={mac}
+                  onChange={(e) => setMac(e.target.value)}
+                  placeholder="aa:bb:cc:dd:ee:ff"
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+                />
+              </label>
+              <label className="flex flex-col gap-1 text-[11px] font-medium text-slate-400">
+                Role
+                <select
+                  value={role}
+                  onChange={(e) => setRole(e.target.value as ClusterRole)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                >
+                  <option value="worker">worker</option>
+                  <option value="control-plane" disabled={hasCp}>
+                    control-plane{hasCp ? ' (taken)' : ''}
+                  </option>
+                </select>
+              </label>
+              <label className="flex min-w-44 flex-1 flex-col gap-1 text-[11px] font-medium text-slate-400">
+                Image override
+                <select
+                  value={overrideImage}
+                  onChange={(e) => setOverrideImage(e.target.value)}
+                  className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-100 focus:border-cyan-500 focus:outline-none"
+                  title="Boot this member with a different #k8s image than the cluster default (Slice B D5)"
+                >
+                  <option value="">Cluster default ({cluster.image_name ?? '—'})</option>
+                  {k8sImages.map((i) => (
+                    <option key={i.id} value={i.id}>
+                      {i.name}
+                      {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
+                      {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
+                      {imageBuildSuffix(i)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <button
+                type="submit"
+                disabled={!mac.trim() || busy}
+                className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:bg-slate-800 disabled:text-slate-500"
+              >
+                Assign
+              </button>
+            </form>
+          )}
+        </div>
+      </div>
 
       {/* Members */}
       <div className="mt-4 overflow-x-auto">
@@ -852,14 +1280,46 @@ function ClusterDetail({
                   )}
                 </td>
                 <td className="py-2 text-right">
-                  <button
-                    type="button"
-                    onClick={() => unassign(m.mac)}
-                    disabled={busy}
-                    className="rounded px-2 py-1 text-[11px] font-semibold text-slate-400 hover:bg-slate-800 hover:text-red-400 disabled:cursor-not-allowed"
-                  >
-                    Remove
-                  </button>
+                  <div className="inline-flex items-center justify-end gap-1.5">
+                    {m.node?.reboot_requested ? (
+                      <>
+                        <span className="rounded-full border border-amber-500/40 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-300">
+                          Queued (≤30s)
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => void cancelMemberReboot(m.node!.id)}
+                          disabled={busy || rebootBusy}
+                          className="rounded px-2 py-1 text-[11px] font-semibold text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed"
+                        >
+                          Cancel
+                        </button>
+                      </>
+                    ) : m.node?.status === 'online' ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setRebootTarget({
+                            mode: 'single',
+                            nodeId: m.node!.id,
+                            label: m.node!.hostname ?? m.mac,
+                          })
+                        }
+                        disabled={busy || rebootBusy}
+                        className="rounded border border-slate-700 px-2 py-1 text-[11px] font-medium text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed"
+                      >
+                        Reboot OS
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      onClick={() => unassign(m.mac)}
+                      disabled={busy}
+                      className="rounded px-2 py-1 text-[11px] font-semibold text-slate-400 hover:bg-slate-800 hover:text-red-400 disabled:cursor-not-allowed"
+                    >
+                      Remove
+                    </button>
+                  </div>
                 </td>
               </tr>
             ))}
@@ -908,6 +1368,26 @@ function ClusterDetail({
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={rebootTarget !== null}
+        title={
+          rebootTarget?.mode === 'pending'
+            ? rebootTarget.targets.length === 1
+              ? 'Reboot 1 cluster node (in-band)?'
+              : `Reboot ${rebootTarget.targets.length} cluster nodes (in-band)?`
+            : 'Reboot OS (in-band)?'
+        }
+        body={
+          rebootTarget?.mode === 'pending'
+            ? `Queue a soft in-band OS reboot via each node's fastfarm-ready heartbeat agent (runs within ≤30 s; no SSH or IPMI/BMC used) for ${rebootTarget.targets.length} Online member${rebootTarget.targets.length === 1 ? '' : 's'} not yet running their assigned cluster image.`
+            : "Queue a soft in-band OS reboot via the node's fastfarm-ready heartbeat agent (runs within ≤30 s; no SSH or IPMI/BMC used). The node will PXE-boot into its assigned cluster image."
+        }
+        confirmLabel="Reboot OS"
+        busy={rebootBusy}
+        onConfirm={() => void confirmReboot()}
+        onCancel={() => setRebootTarget(null)}
+      />
     </div>
   );
 }
@@ -930,7 +1410,7 @@ export function ClusteringPage() {
         </h1>
         <p className="mt-1 text-sm text-slate-400">
           Boot bare-metal nodes straight into a Kubernetes cluster (k3s). Create a cluster,
-          assign nodes by MAC, and watch it form — kubeconfig downloads once the
+          select nodes to assign and reboot, and watch it form — kubeconfig downloads once the
           control-plane is up.
         </p>
       </div>
@@ -989,7 +1469,7 @@ export function ClusteringPage() {
         })}
         {list.length === 0 && !clusters.loading && (
           <div className="rounded-xl border border-dashed border-slate-800 p-6 text-center text-sm text-slate-500 sm:col-span-2">
-            No clusters yet — create one above, then assign #k8s-tagged nodes.
+            No clusters yet — create one above, then select nodes to assign.
           </div>
         )}
       </div>

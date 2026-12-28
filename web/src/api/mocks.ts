@@ -1680,6 +1680,9 @@ export const mockApi = {
     if (!n) throw new Error(`node ${id} not found`);
     if (patch.hostname !== undefined) n.hostname = patch.hostname;
     if (patch.status !== undefined) {
+      if (n.status === 'disabled' && patch.status !== 'disabled' && patch.status !== 'discovering') {
+        throw new Error(`core: invalid node status transition: ${n.status} → ${patch.status}`);
+      }
       n.status = patch.status;
       if (n.status !== 'online') n.reboot_requested = false;
     }

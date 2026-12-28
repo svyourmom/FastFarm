@@ -4,7 +4,7 @@
  * here); closing the drawer clears the search param.
  */
 
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useSearchParams } from 'react-router-dom';
 import {
   cancelNodeReboot,
@@ -374,11 +374,11 @@ function NodeDrawer({
                         if (e.target.value === 'disabled') {
                           void apply({ status: 'disabled' }, 'PXE boot disabled — node exits iPXE to local disk');
                         } else {
-                          // Re-enabling a disabled node returns it to 'offline' until
-                          // its next PXE boot re-registers it (no "enabled" NodeStatus exists).
+                          // Re-enabling a disabled node returns it to 'discovering'
+                          // (the only legal exit from disabled in core.CanTransition).
                           void apply(
-                            { status: 'offline' },
-                            'PXE boot re-enabled — node shows offline until its next boot',
+                            { status: 'discovering' },
+                            'PXE boot re-enabled — node returns to discovering until its next boot',
                           );
                         }
                       }}
@@ -389,8 +389,8 @@ function NodeDrawer({
                   </div>
                   {node.status === 'disabled' && (
                     <p className="text-[11px] text-slate-500">
-                      Disabled nodes skip PXE provisioning; re-enabling marks them offline until the
-                      next boot.
+                      Disabled nodes skip PXE provisioning; re-enabling returns them to discovering
+                      until the next boot.
                     </p>
                   )}
                   <div className="mt-1 flex items-center gap-2 border-t border-slate-800 pt-2.5">
@@ -703,12 +703,22 @@ export function InventoryPage() {
   const [params, setParams] = useSearchParams();
   const selected = params.get('node');
   const { data, loading, refresh } = useQuery(listNodes, [], { pollMs: 15_000 });
+  const { data: imgData } = useQuery(listImages, [], { pollMs: 30_000 });
   const { data: pluginData, refresh: refreshPlugins } = useQuery(listPlugins, [], { pollMs: 15_000 });
   const plugins = pluginData?.plugins ?? [];
   const [search, setSearch] = useState('');
   const [tagFilter, setTagFilter] = useState('');
   const [exportOpen, setExportOpen] = useState(false);
   const [importOpen, setImportOpen] = useState(false);
+
+  // Multi-select bulk state (preserved across 15s background polls, D3/D6).
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set());
+  const [bulkTagInput, setBulkTagInput] = useState('');
+  const [bulkRemoveTag, setBulkRemoveTag] = useState('');
+  const [bulkPinImageId, setBulkPinImageId] = useState('__unset__');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [bulkRebootConfirmOpen, setBulkRebootConfirmOpen] = useState(false);
+  const selectAllRef = useRef<HTMLInputElement | null>(null);
 
   const inventoryImported = (result: InventoryImportResultDTO) => {
     refresh();
@@ -719,10 +729,32 @@ export function InventoryPage() {
   };
 
   const nodes = useMemo(() => data?.nodes ?? [], [data]);
+  const selectableImages = useMemo(
+    () =>
+      (imgData?.images ?? []).filter(
+        (i) => i.enabled && (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building'),
+      ),
+    [imgData],
+  );
   const allTags = useMemo(
     () => [...new Set(nodes.flatMap((n) => n.tags))].sort(),
     [nodes],
   );
+
+  // Prune deleted IDs on refresh without clearing active selections (D3).
+  useEffect(() => {
+    const valid = new Set(nodes.map((n) => n.id));
+    setSelectedIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [nodes]);
 
   const filtered = nodes.filter((n) => {
     const q = search.trim().toLowerCase();
@@ -736,6 +768,228 @@ export function InventoryPage() {
     const matchesTag = !tagFilter || n.tags.includes(tagFilter);
     return matchesQ && matchesTag;
   });
+
+  const selectedNodes = useMemo(
+    () => nodes.filter((n) => selectedIds.has(n.id)),
+    [nodes, selectedIds],
+  );
+  const visibleSelectedCount = filtered.filter((n) => selectedIds.has(n.id)).length;
+  const hiddenSelectedCount = selectedNodes.length - visibleSelectedCount;
+  const allVisibleSelected = filtered.length > 0 && visibleSelectedCount === filtered.length;
+  const someVisibleSelected = visibleSelectedCount > 0 && !allVisibleSelected;
+
+  useEffect(() => {
+    if (selectAllRef.current) {
+      selectAllRef.current.indeterminate = someVisibleSelected;
+    }
+  }, [someVisibleSelected]);
+
+  const removableManualTags = useMemo(
+    () => [...new Set(selectedNodes.flatMap((n) => n.manual_tags))].sort(),
+    [selectedNodes],
+  );
+
+  useEffect(() => {
+    if (bulkRemoveTag && !removableManualTags.includes(bulkRemoveTag)) {
+      setBulkRemoveTag('');
+    }
+  }, [bulkRemoveTag, removableManualTags]);
+
+  const rebootableNodes = selectedNodes.filter((n) => n.status === 'online' && !n.reboot_requested);
+  const skippedRebootCount = selectedNodes.length - rebootableNodes.length;
+  const queuedRebootNodes = selectedNodes.filter((n) => Boolean(n.reboot_requested));
+  const disableableNodes = selectedNodes.filter((n) => n.status !== 'disabled');
+  const enableableNodes = selectedNodes.filter((n) => n.status === 'disabled');
+
+  const toggleRow = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleAllVisible = () => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allVisibleSelected) {
+        for (const n of filtered) next.delete(n.id);
+      } else {
+        for (const n of filtered) next.add(n.id);
+      }
+      return next;
+    });
+  };
+
+  const bulkAddTag = async () => {
+    if (bulkBusy || selectedNodes.length === 0) return;
+    const raw = bulkTagInput.trim().toLowerCase();
+    if (!raw) return;
+    const tag = raw.startsWith('#') ? raw : `#${raw}`;
+    setBulkBusy(true);
+    let ok = 0;
+    let skipped = 0;
+    let firstErr = '';
+    for (const n of selectedNodes) {
+      if (n.manual_tags.includes(tag) || n.auto_tags.includes(tag)) {
+        skipped++;
+        continue;
+      }
+      try {
+        await patchNode(n.id, { manual_tags: [...n.manual_tags, tag] });
+        ok++;
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    setBulkTagInput('');
+    setBulkBusy(false);
+    refresh();
+    if (ok > 0) {
+      toast(
+        `Added ${tag} to ${ok} node${ok === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} skipped)` : ''}`,
+        'success',
+      );
+    } else if (!firstErr) {
+      toast(`All ${skipped} selected node${skipped === 1 ? '' : 's'} already have ${tag}`, 'info');
+    }
+    if (firstErr) toast(firstErr, 'error');
+  };
+
+  const bulkRemoveSelectedTag = async () => {
+    if (bulkBusy || selectedNodes.length === 0 || !bulkRemoveTag) return;
+    const tag = bulkRemoveTag;
+    setBulkBusy(true);
+    let ok = 0;
+    let skipped = 0;
+    let firstErr = '';
+    for (const n of selectedNodes) {
+      if (!n.manual_tags.includes(tag)) {
+        skipped++;
+        continue;
+      }
+      try {
+        await patchNode(n.id, { manual_tags: n.manual_tags.filter((t) => t !== tag) });
+        ok++;
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    setBulkRemoveTag('');
+    setBulkBusy(false);
+    refresh();
+    if (ok > 0) {
+      toast(
+        `Removed ${tag} from ${ok} node${ok === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} skipped)` : ''}`,
+        'success',
+      );
+    }
+    if (firstErr) toast(firstErr, 'error');
+  };
+
+  const bulkApplyPin = async () => {
+    if (bulkBusy || selectedNodes.length === 0 || bulkPinImageId === '__unset__') return;
+    const targetId = bulkPinImageId;
+    const img = selectableImages.find((i) => i.id === targetId);
+    setBulkBusy(true);
+    let ok = 0;
+    let firstErr = '';
+    for (const n of selectedNodes) {
+      try {
+        await patchNode(n.id, { pinned_image_id: targetId });
+        ok++;
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    setBulkPinImageId('__unset__');
+    setBulkBusy(false);
+    refresh();
+    if (ok > 0) {
+      toast(
+        targetId === ''
+          ? `Cleared image pin on ${ok}/${selectedNodes.length} node${selectedNodes.length === 1 ? '' : 's'}`
+          : `Pinned ${img?.name ?? targetId} on ${ok}/${selectedNodes.length} node${selectedNodes.length === 1 ? '' : 's'}`,
+        'success',
+      );
+    }
+    if (firstErr) toast(firstErr, 'error');
+  };
+
+  const bulkConfirmReboot = async () => {
+    if (bulkBusy || rebootableNodes.length === 0) return;
+    setBulkBusy(true);
+    let ok = 0;
+    let firstErr = '';
+    for (const n of rebootableNodes) {
+      try {
+        await rebootNode(n.id);
+        ok++;
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    setBulkRebootConfirmOpen(false);
+    setBulkBusy(false);
+    refresh();
+    if (ok > 0) {
+      toast(
+        `Queued OS reboot for ${ok}/${rebootableNodes.length} online node${rebootableNodes.length === 1 ? '' : 's'}${skippedRebootCount > 0 ? ` (${skippedRebootCount} skipped)` : ''}`,
+        'success',
+      );
+    }
+    if (firstErr) toast(firstErr, 'error');
+  };
+
+  const bulkCancelReboots = async () => {
+    if (bulkBusy || queuedRebootNodes.length === 0) return;
+    setBulkBusy(true);
+    let ok = 0;
+    let firstErr = '';
+    for (const n of queuedRebootNodes) {
+      try {
+        await cancelNodeReboot(n.id);
+        ok++;
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    setBulkBusy(false);
+    refresh();
+    if (ok > 0) {
+      toast(`Cancelled OS reboot on ${ok}/${queuedRebootNodes.length} node${queuedRebootNodes.length === 1 ? '' : 's'}`, 'success');
+    }
+    if (firstErr) toast(firstErr, 'error');
+  };
+
+  const bulkSetBootState = async (mode: 'disable' | 'enable') => {
+    const targets = mode === 'disable' ? disableableNodes : enableableNodes;
+    const skipped = selectedNodes.length - targets.length;
+    if (bulkBusy || targets.length === 0) return;
+    setBulkBusy(true);
+    let ok = 0;
+    let firstErr = '';
+    for (const n of targets) {
+      try {
+        await patchNode(n.id, { status: mode === 'disable' ? 'disabled' : 'discovering' });
+        ok++;
+      } catch (e) {
+        if (!firstErr) firstErr = e instanceof Error ? e.message : String(e);
+      }
+    }
+    setBulkBusy(false);
+    refresh();
+    if (ok > 0) {
+      toast(
+        mode === 'disable'
+          ? `Disabled PXE boot on ${ok} node${ok === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} skipped)` : ''}`
+          : `Re-enabled PXE boot on ${ok} node${ok === 1 ? '' : 's'}${skipped > 0 ? ` (${skipped} skipped)` : ''}`,
+        'success',
+      );
+    }
+    if (firstErr) toast(firstErr, 'error');
+  };
 
   const closeDrawer = () => {
     params.delete('node');
@@ -790,6 +1044,159 @@ export function InventoryPage() {
 
       <PluginsStatusCard plugins={plugins} onChanged={refreshPlugins} />
 
+      {/* Sticky multi-select bulk action bar (D6) */}
+      {selectedNodes.length > 0 && (
+        <div
+          aria-label="Bulk node actions"
+          className="sticky top-2 z-20 flex flex-wrap items-center gap-2 rounded-xl border border-cyan-500/40 bg-slate-900/95 px-3 py-2.5 shadow-lg backdrop-blur"
+        >
+          <span className="text-xs font-semibold text-cyan-200">
+            {selectedNodes.length} selected
+            {hiddenSelectedCount > 0 && (
+              <span className="ml-1 font-normal text-slate-400">
+                ({hiddenSelectedCount} hidden by filter)
+              </span>
+            )}
+          </span>
+          <button
+            type="button"
+            disabled={bulkBusy}
+            onClick={() => setSelectedIds(new Set())}
+            className="rounded-lg border border-slate-700 px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-slate-200 disabled:opacity-40"
+          >
+            Clear
+          </button>
+
+          <span className="hidden h-4 w-px bg-slate-700 sm:inline-block" />
+
+          {/* Add tag */}
+          <div className="flex items-center gap-1">
+            <input
+              aria-label="Bulk add tag"
+              value={bulkTagInput}
+              disabled={bulkBusy}
+              onChange={(e) => setBulkTagInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void bulkAddTag();
+                }
+              }}
+              placeholder="#tag"
+              className="w-28 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-200 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+            />
+            <button
+              type="button"
+              disabled={bulkBusy || !bulkTagInput.trim()}
+              onClick={() => void bulkAddTag()}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Add tag
+            </button>
+          </div>
+
+          {/* Remove manual tag */}
+          <div className="flex items-center gap-1">
+            <select
+              aria-label="Bulk remove tag"
+              value={bulkRemoveTag}
+              disabled={bulkBusy || removableManualTags.length === 0}
+              onChange={(e) => setBulkRemoveTag(e.target.value)}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-200 focus:border-cyan-500 focus:outline-none disabled:opacity-40"
+            >
+              <option value="">Remove tag…</option>
+              {removableManualTags.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={bulkBusy || !bulkRemoveTag}
+              onClick={() => void bulkRemoveSelectedTag()}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Remove
+            </button>
+          </div>
+
+          {/* Pin / clear image */}
+          <div className="flex items-center gap-1">
+            <select
+              aria-label="Bulk pin image"
+              value={bulkPinImageId}
+              disabled={bulkBusy}
+              onChange={(e) => setBulkPinImageId(e.target.value)}
+              className="max-w-48 rounded-lg border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none"
+            >
+              <option value="__unset__">Pin image…</option>
+              <option value="">Auto (Tag Scoring)</option>
+              {selectableImages.map((i) => (
+                <option key={i.id} value={i.id}>
+                  {i.name}
+                  {i.build_status === 'pending' ? ' (builds on demand)' : ''}
+                  {i.build_status === 'building' ? ' (building…)' : ''}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={bulkBusy || bulkPinImageId === '__unset__'}
+              onClick={() => void bulkApplyPin()}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              Apply
+            </button>
+          </div>
+
+          <span className="hidden h-4 w-px bg-slate-700 sm:inline-block" />
+
+          {/* Reboot / Cancel reboots */}
+          <button
+            type="button"
+            disabled={bulkBusy || rebootableNodes.length === 0}
+            title={
+              rebootableNodes.length === 0
+                ? rebootUnavailableTitle
+                : `Queue soft in-band OS reboot for ${rebootableNodes.length} online node${rebootableNodes.length === 1 ? '' : 's'}`
+            }
+            onClick={() => setBulkRebootConfirmOpen(true)}
+            className="rounded-lg border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs font-medium text-amber-200 hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Reboot OS
+          </button>
+          {queuedRebootNodes.length > 0 && (
+            <button
+              type="button"
+              disabled={bulkBusy}
+              onClick={() => void bulkCancelReboots()}
+              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-40"
+            >
+              Cancel reboots ({queuedRebootNodes.length})
+            </button>
+          )}
+
+          {/* Enable / Disable PXE boot */}
+          <button
+            type="button"
+            disabled={bulkBusy || disableableNodes.length === 0}
+            onClick={() => void bulkSetBootState('disable')}
+            className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Disable
+          </button>
+          <button
+            type="button"
+            disabled={bulkBusy || enableableNodes.length === 0}
+            onClick={() => void bulkSetBootState('enable')}
+            className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-300 hover:bg-slate-800 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            Enable
+          </button>
+        </div>
+      )}
+
       <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
         {loading && nodes.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500">Loading inventory…</div>
@@ -806,6 +1213,16 @@ export function InventoryPage() {
               <table className="w-full min-w-[900px] text-left text-sm">
                 <thead>
                   <tr className="border-b border-slate-800 text-[11px] tracking-wide text-slate-500 uppercase">
+                    <th className="w-10 px-3 py-2 font-medium">
+                      <input
+                        ref={selectAllRef}
+                        type="checkbox"
+                        checked={allVisibleSelected}
+                        onChange={toggleAllVisible}
+                        aria-label="Select all visible nodes"
+                        className="size-3.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+                      />
+                    </th>
                     <th className="px-4 py-2 font-medium">Node</th>
                     <th className="px-4 py-2 font-medium">Status</th>
                     <th className="px-4 py-2 font-medium">Arch</th>
@@ -823,9 +1240,18 @@ export function InventoryPage() {
                       key={n.id}
                       onClick={() => setParams({ node: n.id })}
                       className={`cursor-pointer border-b border-slate-800/60 last:border-0 hover:bg-slate-800/40 ${
-                        selected === n.id ? 'bg-cyan-500/5' : ''
+                        selected === n.id || selectedIds.has(n.id) ? 'bg-cyan-500/5' : ''
                       }`}
                     >
+                      <td className="w-10 px-3 py-2.5" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(n.id)}
+                          onChange={() => toggleRow(n.id)}
+                          aria-label={`Select ${n.mac}`}
+                          className="size-3.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+                        />
+                      </td>
                       <td className="px-4 py-2.5">
                         <div className="font-medium text-slate-200">{n.hostname ?? n.id}</div>
                         <div className="font-mono text-[10px] text-slate-500">{n.mac}</div>
@@ -875,14 +1301,33 @@ export function InventoryPage() {
             <ul className="flex flex-col gap-2 p-3 md:hidden">
               {filtered.map((n) => (
                 <li key={n.id}>
-                  <button
-                    type="button"
+                  <div
+                    role="button"
+                    tabIndex={0}
                     onClick={() => setParams({ node: n.id })}
-                    className="block w-full rounded-lg border border-slate-800 bg-slate-900 p-3 text-left hover:border-slate-600"
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        setParams({ node: n.id });
+                      }
+                    }}
+                    className={`block w-full cursor-pointer rounded-lg border bg-slate-900 p-3 text-left hover:border-slate-600 ${
+                      selectedIds.has(n.id) ? 'border-cyan-500/50 bg-cyan-500/5' : 'border-slate-800'
+                    }`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <span className="truncate text-sm font-medium text-slate-200">
-                        {n.hostname ?? n.id}
+                      <span className="flex min-w-0 items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={selectedIds.has(n.id)}
+                          onClick={(e) => e.stopPropagation()}
+                          onChange={() => toggleRow(n.id)}
+                          aria-label={`Select ${n.mac}`}
+                          className="size-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+                        />
+                        <span className="truncate text-sm font-medium text-slate-200">
+                          {n.hostname ?? n.id}
+                        </span>
                       </span>
                       <NodeStatusBadge status={n.status} />
                     </div>
@@ -905,7 +1350,7 @@ export function InventoryPage() {
                     {n.pending_pinned_image && (
                       <div className="mt-2 font-mono text-[10px] text-amber-300">pending: {n.pending_pinned_image}</div>
                     )}
-                  </button>
+                  </div>
                 </li>
               ))}
             </ul>
@@ -924,6 +1369,19 @@ export function InventoryPage() {
       )}
       {exportOpen && <ExportInventoryModal onClose={() => setExportOpen(false)} />}
       {importOpen && <ImportInventoryModal onClose={() => setImportOpen(false)} onApplied={inventoryImported} />}
+      <ConfirmDialog
+        open={bulkRebootConfirmOpen}
+        title={
+          rebootableNodes.length === 1
+            ? 'Reboot 1 online node (in-band)?'
+            : `Reboot ${rebootableNodes.length} online nodes (in-band)?`
+        }
+        body={`Queue a soft in-band OS reboot via each node's fastfarm-ready heartbeat agent (runs within ≤30 s; no SSH or IPMI/BMC used) for ${rebootableNodes.length} online node${rebootableNodes.length === 1 ? '' : 's'}.${skippedRebootCount > 0 ? ` ${skippedRebootCount} selected node${skippedRebootCount === 1 ? ' is' : 's are'} non-online or already queued and will be skipped.` : ''}`}
+        confirmLabel="Reboot OS"
+        busy={bulkBusy}
+        onConfirm={() => void bulkConfirmReboot()}
+        onCancel={() => setBulkRebootConfirmOpen(false)}
+      />
     </div>
   );
 }
