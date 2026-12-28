@@ -14,7 +14,7 @@
 # file is the frozen recipe. Smoke-test it with:
 #   docker build -f discovery/Dockerfile.discovery discovery/
 
-FROM public.ecr.aws/docker/library/alpine:3.23 AS builder
+FROM mirror.gcr.io/library/alpine:3.23 AS builder
 
 RUN apk add --no-cache cpio gzip linux-lts linux-firmware-none linux-firmware-rtl_nic linux-firmware-tigon
 
