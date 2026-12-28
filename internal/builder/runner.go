@@ -1,11 +1,15 @@
 package builder
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strings"
+	"time"
 )
 
 // CommandRunner is the injectable surface through which the builder invokes
@@ -28,8 +32,16 @@ type CommandRunner interface {
 	Output(ctx context.Context, name string, args ...string) ([]byte, error)
 }
 
-// Compile-time assertion: the real runner satisfies the port.
+// StreamingCommandRunner is an optional extension for runners that can emit
+// subprocess output as it arrives. CommandRunner remains unchanged so existing
+// fakes and adapters continue to work without implementing this interface.
+type StreamingCommandRunner interface {
+	OutputStream(ctx context.Context, onLine func(string), name string, args ...string) ([]byte, error)
+}
+
+// Compile-time assertions: the real runner satisfies both ports.
 var _ CommandRunner = ExecRunner{}
+var _ StreamingCommandRunner = ExecRunner{}
 
 // ExecRunner is the production CommandRunner: it shells out to the real
 // binaries via os/exec, killing the process when the context is cancelled.
@@ -55,6 +67,112 @@ func (ExecRunner) Output(ctx context.Context, name string, args ...string) ([]by
 		return out, commandError(name, args, err)
 	}
 	return out, nil
+}
+
+// OutputStream implements StreamingCommandRunner. Stdout and stderr share a
+// single pipe so their lines retain the combined-output ordering expected by
+// build logs. The reader drains until EOF even after an overlong line; the
+// decoder caps emitted lines without using bufio.Scanner's token limit.
+func (ExecRunner) OutputStream(ctx context.Context, onLine func(string), name string, args ...string) ([]byte, error) {
+	pr, pw := io.Pipe()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Stdout = pw
+	cmd.Stderr = pw
+	cmd.WaitDelay = 5 * time.Second
+	if err := cmd.Start(); err != nil {
+		_ = pw.Close()
+		_ = pr.Close()
+		return nil, commandError(name, args, err)
+	}
+
+	var raw bytes.Buffer
+	done := make(chan struct{})
+	var readErr error
+	go func() {
+		defer close(done)
+		defer func() { _ = pr.Close() }()
+		reader := bufio.NewReaderSize(pr, streamLineCap)
+		decoder := streamLineDecoder{onLine: onLine}
+		buffer := make([]byte, streamLineCap)
+		for {
+			// Read available chunks rather than waiting for LF: the decoder
+			// handles CR progress updates as soon as they arrive. Every chunk
+			// is drained into raw output and the decoder, even after a line
+			// exceeds the emitted-line cap.
+			n, err := reader.Read(buffer)
+			if n > 0 {
+				_, _ = raw.Write(buffer[:n])
+				decoder.write(buffer[:n])
+			}
+			if err != nil {
+				if !errors.Is(err, io.EOF) {
+					readErr = err
+				}
+				decoder.finish()
+				return
+			}
+		}
+	}()
+
+	waitErr := cmd.Wait()
+	_ = pw.Close()
+	<-done
+	if waitErr != nil {
+		return raw.Bytes(), commandError(name, args, waitErr)
+	}
+	if readErr != nil {
+		return raw.Bytes(), commandError(name, args, readErr)
+	}
+	return raw.Bytes(), nil
+}
+
+const streamLineCap = 4096
+
+// streamLineDecoder splits on both LF and CR, treating CRLF as one delimiter.
+// It retains at most streamLineCap bytes for each emitted logical line while
+// continuing to consume and discard the remainder of an overlong line.
+type streamLineDecoder struct {
+	onLine func(string)
+	line   []byte
+	open   bool
+	skipLF bool
+}
+
+func (d *streamLineDecoder) write(p []byte) {
+	for _, b := range p {
+		if d.skipLF {
+			d.skipLF = false
+			if b == '\n' {
+				continue
+			}
+		}
+		switch b {
+		case '\r':
+			d.emit()
+			d.skipLF = true
+		case '\n':
+			d.emit()
+		default:
+			d.open = true
+			if len(d.line) < streamLineCap {
+				d.line = append(d.line, b)
+			}
+		}
+	}
+}
+
+func (d *streamLineDecoder) finish() {
+	if d.open {
+		d.emit()
+	}
+}
+
+func (d *streamLineDecoder) emit() {
+	if d.onLine != nil {
+		d.onLine(string(d.line))
+	}
+	d.line = d.line[:0]
+	d.open = false
 }
 
 // commandError renders a uniform, wrapped error for a failed command so

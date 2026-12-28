@@ -107,6 +107,8 @@ To transition the node from `Booting` (Amber) to **`Online` (Green)** in FastFar
 
 Optionally, the agent may inspect the `/ready` response body for `"reboot_requested": true` and perform a soft in-band OS reboot (after `sync`). This is delivered at most once: FastFarm atomically consumes the flag, so later heartbeats omit it and the node must not reboot-loop. The reboot uses no SSH, IPMI, or BMC action and PXE-boots into the currently selected image. Older custom-image agents may ignore the response body without failing; FastFarm still clears the flag on delivery, so they do not leave a stale queued-reboot badge.
 
+Kubernetes agents can also ship diagnostics with `POST $FF_SERVER/api/v1/nodes/$FF_MAC/logs?source=<source>` using a plain-text body. The allowed sources are `agent`, `k8s-agent`, `k3s-server`, `k3s-agent`, `k8s-addon`, and `ready`; the server sanitizes and bounds each request. `FF_K8S_JOIN_WAIT_SEC` (default `300`, `0` disables the worker join watch) and `FF_NODE_LOG_STREAM=1` (foreground live agent-log shipping after join) may be supplied through the environment or kernel command line.
+
 > **PID 1 reboot gotcha:** Use `systemctl reboot` on systemd images (`[ -d /run/systemd/system ]`), and `reboot -f` (with `/proc/sysrq-trigger` fallback) on minimal shell-PID-1 images (such as BusyBox/Alpine netboot images where `/sbin/init` is a shell script rather than BusyBox `init`—plain `reboot` sends `SIGTERM` to PID 1, which Linux ignores silently). [`discovery/fastfarm-ready.sh`](../discovery/fastfarm-ready.sh) (byte-identical to [`packaging/default-image/fastfarm-ready.sh`](../packaging/default-image/fastfarm-ready.sh)) implements all of this out of the box.
 
 ### 3.4 SSH Access & Operator Key Injection Contract *(Recommended)*

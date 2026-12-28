@@ -117,7 +117,7 @@ func (b *Builder) EnsureDefaults(ctx context.Context) ([]*core.Image, error) {
 		for _, arch := range arches {
 			img, err := b.ensureBundledDefault(ctx, arch)
 			if err != nil {
-				log.Printf("default-image: seeding %s from bundle failed: %v", arch, err)
+				log.Printf("default-image: seeding %s from bundle failed: %s", sanitizeLogText(arch), sanitizeLogText(err.Error()))
 				lastErr = err
 				continue
 			}
@@ -155,19 +155,22 @@ func (b *Builder) ensureDefaultBuilt(ctx context.Context, id, arch, kernelArgs s
 		if wantStamp == "" || defaultStampMatches(finalDir, wantStamp) {
 			return b.defaultRecordFor(id, arch, kernelArgs, finalDir), nil
 		}
-		log.Printf("default-image: source changed (%s); rebuilding %s", b.defaultSource, finalDir)
+		log.Printf("default-image: source changed (%s); rebuilding %s", sanitizeLogText(b.defaultSource), sanitizeLogText(finalDir))
 	}
 	if b.defaultSource == "" {
 		return nil, ErrNoDefaultSource
 	}
 
-	// Tee every buildLog line to the server logger (docs/PLANS/logs-page.md
-	// Track B): buildah/skopeo/mksquashfs command lines and their combined
-	// output flow into docker logs and — via the stdlib-log ring tee'd in
-	// cmd/fastfarm — onto the Logs page, so a failed default-image build
-	// (e.g. buildah exit 125) shows the tool's actual output instead of
-	// dying with the error.
-	lg := newBuildLog(func(line string) { log.Printf("default-image: %s", line) })
+	// Default-image builds use the same server-log policy as explicit builds:
+	// command lines always, subprocess output live only with
+	// FF_LOG_BUILD_OUTPUT=always, and full output replayed on failure.
+	lg := newBuildLog(nil)
+	lg.tee = func(line string) { log.Printf("default-image: %s", sanitizeLogText(line)) }
+	lg.teeAlways = b.logOutputAlways
+	// Keep phase messages such as rootfs copying and artifact extraction in
+	// the server log. runLogged uses commandLine for subprocess output, so
+	// failure-only/live output policy is still applied exactly once.
+	lg.directTee = lg.tee
 	staging, err := newStagingDir(b.dataDir, id)
 	if err != nil {
 		return nil, err

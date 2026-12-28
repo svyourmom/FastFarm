@@ -5,9 +5,9 @@
  * Polls GET /api/v1/logs?after=<seq>&limit=500 every 2s with a seq cursor
  * (gapless continuation), accumulates into a client buffer capped at the
  * ring capacity, and renders a monospace console with pause/resume,
- * case-insensitive substring filter, auto-scroll (+ jump-to-latest when
- * scrolled up), the ring-eviction notice, and copy/download of the visible
- * lines.
+ * case-insensitive substring filter, source chips, auto-scroll
+ * (+ jump-to-latest when scrolled up), the ring-eviction notice, and
+ * copy/download of the visible lines.
  */
 
 import { useEffect, useRef, useState } from 'react';
@@ -21,9 +21,22 @@ import { IconPause, IconPlay } from '../components/Icons';
 const POLL_MS = 2000;
 /** GET /api/v1/logs page size per poll; the server caps limit at 5000. */
 const PAGE_LIMIT = 500;
-/** Mirrors internal/logring Capacity — the client buffer never holds more
- * than the ring itself can remember. */
-const MAX_BUFFERED = 2000;
+/** Matches the maximum configurable server ring and API page limit. */
+const MAX_BUFFERED = 5000;
+
+const SOURCE_FILTERS = ['all', 'boot', 'tftp', 'build', 'cluster', 'node', 'gitsync', 'dhcp', 'plugins', 'api'] as const;
+type SourceFilter = (typeof SOURCE_FILTERS)[number];
+
+const GO_TIMESTAMP = /^\d{4}\/\d{2}\/\d{2} \d{2}:\d{2}:\d{2} /;
+
+function matchesSource(message: string, source: SourceFilter): boolean {
+  if (source === 'all') return true;
+  if (source === 'build') {
+    return message.startsWith('build ') || message.startsWith('builder:') || message.startsWith('default-image:');
+  }
+  if (source === 'node') return message.startsWith('node[');
+  return message.startsWith(`${source}:`);
+}
 
 const card = 'rounded-xl border border-slate-800 bg-slate-900/50';
 const cardHeader =
@@ -36,6 +49,7 @@ export function LogsPage() {
   const [evicted, setEvicted] = useState(0);
   const [paused, setPaused] = useState(false);
   const [filter, setFilter] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<SourceFilter>('all');
   const [atBottom, setAtBottom] = useState(true);
   const [unread, setUnread] = useState(0);
 
@@ -110,7 +124,13 @@ export function LogsPage() {
   };
 
   const q = filter.trim().toLowerCase();
-  const visible = q === '' ? lines : lines.filter((l) => l.text.toLowerCase().includes(q));
+  const visible = lines.filter((l) => {
+    // Go's stdlib logger includes a timestamp in the ring text. Match both
+    // source and substring filters against the message without that prefix,
+    // while retaining the original text for display and export.
+    const message = l.text.replace(GO_TIMESTAMP, '');
+    return matchesSource(message, sourceFilter) && (q === '' || message.toLowerCase().includes(q));
+  });
   const exportText = visible.map((l) => `${clockTime(l.time)}  ${l.text}`).join('\n');
 
   const download = () => {
@@ -158,6 +178,23 @@ export function LogsPage() {
             Download .log
           </button>
         </div>
+      </div>
+
+      <div className="flex flex-wrap gap-1.5" aria-label="Log source filters">
+        {SOURCE_FILTERS.map((source) => {
+          const active = sourceFilter === source;
+          return (
+            <button
+              key={source}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setSourceFilter(source)}
+              className={`${toolBtn} ${active ? 'border-cyan-500 bg-cyan-500/10 text-cyan-200' : ''}`}
+            >
+              {source === 'all' ? 'All' : source}
+            </button>
+          );
+        })}
       </div>
 
       {/* Poll failure banner */}

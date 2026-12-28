@@ -170,6 +170,7 @@ func (q *Queue) EnqueueManual(ctx context.Context, imageID string) (*core.Image,
 	if q.activeID != "" || len(q.pending) > 0 {
 		q.pending = append(q.pending, imageID)
 		q.queued[imageID] = true
+		log.Printf("builder: queued %s (manual)", sanitizeLogText(img.Name))
 		q.publish(core.Event{
 			ID:      core.NewEventID(),
 			Type:    core.EventBuild,
@@ -229,7 +230,7 @@ func (q *Queue) EnsurePending(ctx context.Context, imageID, reason string) (bool
 	if q.isForeignContainerfile(*img) {
 		if !q.foreign[imageID] {
 			q.foreign[imageID] = true
-			log.Printf("builder: skipping on-demand build of %s (arch=%s Containerfile on %s host)", img.Name, img.Arch, q.hostArch)
+			log.Printf("builder: skipping on-demand build of %s (arch=%s Containerfile on %s host)", sanitizeLogText(img.Name), sanitizeLogText(img.Arch), sanitizeLogText(q.hostArch))
 			q.publish(core.Event{
 				ID:      core.NewEventID(),
 				Type:    core.EventBuild,
@@ -258,6 +259,7 @@ func (q *Queue) EnsurePending(ctx context.Context, imageID, reason string) (bool
 		q.activeID, q.active = claimed.ID, claimed
 		q.signalLocked()
 	}
+	log.Printf("builder: queued %s (%s)", sanitizeLogText(img.Name), sanitizeLogText(reason))
 	q.publish(core.Event{
 		ID:      core.NewEventID(),
 		Type:    core.EventBuild,
@@ -350,6 +352,7 @@ func (q *Queue) run(ctx context.Context, done chan struct{}) {
 			delete(q.queued, id)
 			img, ok, err := q.st.ClaimImageBuild(ctx, id)
 			if err != nil {
+				log.Printf("builder: claim %s failed: %s", sanitizeLogText(id), sanitizeLogText(err.Error()))
 				q.mu.Unlock()
 				q.publish(core.Event{
 					ID:      core.NewEventID(),

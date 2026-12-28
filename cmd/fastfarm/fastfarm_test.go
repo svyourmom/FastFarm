@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -303,6 +305,9 @@ func TestLoadConfigDefaults(t *testing.T) {
 	if cfg.SSHPubkey != "" {
 		t.Errorf("SSHPubkey = %q, want empty", cfg.SSHPubkey)
 	}
+	if cfg.LogRingLines != DefaultLogRingLines || cfg.LogBuildOutput != DefaultLogBuildOutput {
+		t.Errorf("logging config = (%d, %q), want defaults (%d, %q)", cfg.LogRingLines, cfg.LogBuildOutput, DefaultLogRingLines, DefaultLogBuildOutput)
+	}
 	for _, tc := range []struct{ got, want string }{
 		{cfg.DBPath, filepath.Join("/data", "db", "fastfarm.db")},
 		{cfg.DiscoveryDir, filepath.Join("/data", "discovery")},
@@ -335,6 +340,121 @@ func TestLoadConfigEnvOverrides(t *testing.T) {
 	}
 	if cfg.DefaultImgDir != filepath.Join("/var/lib/fastfarm", "images", "default") {
 		t.Errorf("DefaultImgDir = %q", cfg.DefaultImgDir)
+	}
+}
+
+func captureFastFarmLogs(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var buf bytes.Buffer
+	old := log.Writer()
+	log.SetOutput(&buf)
+	t.Cleanup(func() { log.SetOutput(old) })
+	return &buf
+}
+
+func TestLoadConfigLoggingOverrides(t *testing.T) {
+	cfg := LoadConfig(func(k string) string {
+		switch k {
+		case "FF_LOG_RING_LINES":
+			return "4200"
+		case "FF_LOG_BUILD_OUTPUT":
+			return " ALWAYS "
+		default:
+			return ""
+		}
+	})
+	if cfg.LogRingLines != 4200 || cfg.LogBuildOutput != LogBuildOutputAlways {
+		t.Fatalf("logging config = (%d, %q), want (4200, always)", cfg.LogRingLines, cfg.LogBuildOutput)
+	}
+}
+
+func TestParseLogRingLines(t *testing.T) {
+	captureFastFarmLogs(t)
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{
+		{"", DefaultLogRingLines},
+		{"500", MinLogRingLines},
+		{" 1200 ", 1200},
+		{"5000", MaxLogRingLines},
+		{"499", MinLogRingLines},
+		{"5001", MaxLogRingLines},
+		{"not-a-number", DefaultLogRingLines},
+	} {
+		if got := parseLogRingLines(tc.value); got != tc.want {
+			t.Errorf("parseLogRingLines(%q) = %d, want %d", tc.value, got, tc.want)
+		}
+	}
+}
+
+func TestParseLogBuildOutput(t *testing.T) {
+	logs := captureFastFarmLogs(t)
+	for _, tc := range []struct {
+		value string
+		want  string
+	}{
+		{"", DefaultLogBuildOutput},
+		{"failure", DefaultLogBuildOutput},
+		{" ALWAYS ", LogBuildOutputAlways},
+		{"verbose", DefaultLogBuildOutput},
+	} {
+		if got := parseLogBuildOutput(tc.value); got != tc.want {
+			t.Errorf("parseLogBuildOutput(%q) = %q, want %q", tc.value, got, tc.want)
+		}
+	}
+	if !strings.Contains(logs.String(), `invalid FF_LOG_BUILD_OUTPUT="verbose"; using "failure"`) {
+		t.Errorf("invalid build output warning missing: %s", logs.String())
+	}
+}
+
+func TestLogPrefixWriter(t *testing.T) {
+	logs := captureFastFarmLogs(t)
+	w := &logPrefixWriter{}
+	if _, err := w.Write([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	if logs.Len() != 0 {
+		t.Fatalf("partial line logged too early: %q", logs.String())
+	}
+	_, _ = w.Write([]byte(" line\r\nsecond\nthird"))
+	_, _ = w.Write([]byte(" line\n"))
+	for _, want := range []string{"dhcp: first line", "dhcp: second", "dhcp: third line"} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("log output missing %q: %s", want, logs.String())
+		}
+	}
+}
+
+func TestLogPrefixWriterSanitizesControls(t *testing.T) {
+	logs := captureFastFarmLogs(t)
+	w := &logPrefixWriter{}
+	_, _ = w.Write([]byte("safe\r\x1b[2J\napi: forged\nnext\x00line\n"))
+	got := logs.String()
+	for _, control := range []string{"\r", "\x1b", "\x00"} {
+		if strings.Contains(got, control) {
+			t.Errorf("DHCP log contains control character %q: %q", control, got)
+		}
+	}
+	if strings.Contains(got, "\napi: forged") {
+		t.Errorf("DHCP output forged an unprefixed log line: %q", got)
+	}
+	for _, want := range []string{"dhcp: safe[2J", "dhcp: api: forged", "dhcp: nextline"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("DHCP log missing %q: %q", want, got)
+		}
+	}
+}
+
+func TestCommandLogSanitizesEarlyExitError(t *testing.T) {
+	logs := captureFastFarmLogs(t)
+	logf("fastfarm: %s", "dhcp: dnsmasq exited immediately: exit status 1 (output: bad\napi: forged)")
+	got := logs.String()
+	if strings.Contains(got, "\napi: forged") || strings.Contains(got, "\r") {
+		t.Fatalf("early-exit error injected a log line: %q", got)
+	}
+	if !strings.Contains(got, "output: badapi: forged") {
+		t.Fatalf("early-exit error missing sanitized output: %q", got)
 	}
 }
 

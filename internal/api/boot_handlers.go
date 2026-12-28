@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"log"
 	"net/http"
 	"os"
 	"path"
@@ -169,7 +168,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	} else {
 		msg += ": " + reason
 	}
-	log.Printf("boot: %s (remote=%s)", msg, r.RemoteAddr)
+	logf("boot: %s (remote=%s)", msg, r.RemoteAddr)
 	s.publish(core.Event{
 		Type:    core.EventCheckin,
 		Time:    s.now(),
@@ -199,7 +198,7 @@ func (s *Server) clearStaleRebootRequest(ctx context.Context, node *core.Node) {
 	requested := false
 	updated, err := s.st.UpdateNode(ctx, node.ID, core.NodePatch{RebootRequested: &requested})
 	if err != nil {
-		log.Printf("boot: clear stale reboot request for %s: %v", node.MAC, err)
+		logf("boot: clear stale reboot request for %s: %v", node.MAC, err)
 		return
 	}
 	*node = *updated
@@ -213,7 +212,7 @@ func (s *Server) clearStaleK8sState(ctx context.Context, node *core.Node) {
 		return
 	}
 	if err := s.st.MarkK8sState(ctx, node.MAC, "", false); err != nil {
-		log.Printf("boot: clear stale k8s state for %s: %v", node.MAC, err)
+		logf("boot: clear stale k8s state for %s: %v", node.MAC, err)
 		return
 	}
 	node.K8sNode = ""
@@ -275,10 +274,14 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	// the heartbeat itself must not fail on a k8s-state write error.
 	if req.K8sNode != "" || req.K8sReady {
 		if err := s.st.MarkK8sState(ctx, mac, req.K8sNode, req.K8sReady); err != nil {
-			log.Printf("boot: mark k8s state for %s: %v", mac, err)
+			logf("boot: mark k8s state for %s: %s", sanitizeLogText(mac), sanitizeLogText(err.Error()))
+		} else {
+			node.K8sNode = req.K8sNode
+			node.K8sReady = req.K8sReady
+			if prev.K8sNode != node.K8sNode || prev.K8sReady != node.K8sReady {
+				logf("cluster: node %s k8s_node=%s k8s_ready=%t->%t", sanitizeLogText(mac), sanitizeLogText(node.K8sNode), prev.K8sReady, node.K8sReady)
+			}
 		}
-		node.K8sNode = req.K8sNode
-		node.K8sReady = req.K8sReady
 	}
 
 	// Clock telemetry (docs/DESIGN_SPEC.md §9.8): additive optional
@@ -297,7 +300,7 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	}
 	node.RebootRequested = consumed
 	if consumed {
-		log.Printf("boot: delivered in-band reboot request to %s", node.MAC)
+		logf("boot: delivered in-band reboot request to %s", sanitizeLogText(node.MAC))
 		s.publish(core.Event{
 			Type:    core.EventBoot,
 			Time:    s.now(),
@@ -309,8 +312,8 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 
 	s.readyCallbacks.Add(1)
 	if prev.Status != core.StatusOnline || prev.IPAddress != req.IP || node.LastBootedImageID != prev.LastBootedImageID {
-		log.Printf("boot: ready %s ip=%s image=%s status=%s->%s (remote=%s)",
-			node.MAC, req.IP, req.Image, prev.Status, node.Status, r.RemoteAddr)
+		logf("boot: ready %s ip=%s image=%s status=%s->%s (remote=%s)",
+			sanitizeLogText(node.MAC), sanitizeLogText(req.IP), sanitizeLogText(req.Image), sanitizeLogText(string(prev.Status)), sanitizeLogText(string(node.Status)), sanitizeLogText(r.RemoteAddr))
 	}
 	if prev.Status != core.StatusOnline {
 		if node.Status == core.StatusOnline {
@@ -371,7 +374,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 			s.serveArchMissing(w, r, mac, requestedArch)
 			return
 		}
-		log.Printf("boot: GET /boot/%s -> discovery (unknown MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
+		logf("boot: GET /boot/%s -> discovery (unknown MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
 			Time:    s.now(),
@@ -398,7 +401,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		}
 		s.clearStaleRebootRequest(ctx, node)
 		s.clearStaleK8sState(ctx, node)
-		log.Printf("boot: GET /boot/%s -> discovery (pre-seeded MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
+		logf("boot: GET /boot/%s -> discovery (pre-seeded MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
 			Time:    s.now(),
@@ -494,7 +497,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 	if waitImage != nil {
 		eventImage = waitImage.Name
 	}
-	log.Printf("boot: GET /boot/%s -> %s (mac=%s image=%q reason=%q remote=%s)",
+	logf("boot: GET /boot/%s -> %s (mac=%s image=%q reason=%q remote=%s)",
 		file, kind, node.MAC, eventImage, reason, r.RemoteAddr)
 	s.publish(core.Event{
 		Type:    core.EventBoot,
@@ -535,7 +538,7 @@ func (s *Server) serveIPXEScript(w http.ResponseWriter, script string) {
 // this host.
 func (s *Server) serveArchMissing(w http.ResponseWriter, r *http.Request, mac, requestedArch string) {
 	staged := s.availableDiscoveryArches()
-	log.Printf("boot: GET /boot/%s -> arch_missing (arch=%q staged=[%s] remote=%s)",
+	logf("boot: GET /boot/%s -> arch_missing (arch=%q staged=[%s] remote=%s)",
 		strings.TrimSuffix(r.PathValue("file"), ".ipxe"), requestedArch, strings.Join(staged, ","), r.RemoteAddr)
 	s.publish(core.Event{
 		Type:    core.EventError,
@@ -583,7 +586,7 @@ func (s *Server) resolveDiscovery(requestedArch, base string) (pxe.DiscoveryPara
 		// exactly as before, with the x86_64 kernel args (test/e2e pins
 		// that literal; legacy autoexec clients are overwhelmingly
 		// x86_64).
-		log.Printf("boot: boot request without ?arch=; serving legacy flat Discovery bundle (x86_64 kernel args)")
+		logf("boot: boot request without ?arch=; serving legacy flat Discovery bundle (x86_64 kernel args)")
 		return pxe.DiscoveryParams{
 			BaseURL:    base,
 			KernelPath: "/assets/discovery/" + discoveryAssetKernel,
@@ -684,11 +687,11 @@ func (s *Server) handleSSHPubkey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if strings.TrimSpace(key) == "" {
-		log.Printf("boot: GET /boot/ssh_pubkey -> 404 (unset, remote=%s)", r.RemoteAddr)
+		logf("boot: GET /boot/ssh_pubkey -> 404 (unset, remote=%s)", r.RemoteAddr)
 		writeError(w, http.StatusNotFound, "no ssh public key configured")
 		return
 	}
-	log.Printf("boot: GET /boot/ssh_pubkey -> 200 (remote=%s)", r.RemoteAddr)
+	logf("boot: GET /boot/ssh_pubkey -> 200 (remote=%s)", r.RemoteAddr)
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	_, _ = fmt.Fprint(w, key)
 }
@@ -735,7 +738,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	f, err := os.Open(clean)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			log.Printf("boot: GET /assets/%s/%s -> 404 (remote=%s)", imageID, file, r.RemoteAddr)
+			logf("boot: GET /assets/%s/%s -> 404 (remote=%s)", imageID, file, r.RemoteAddr)
 			writeError(w, http.StatusNotFound, "asset %s/%s not found", imageID, file)
 			return
 		}
@@ -748,7 +751,7 @@ func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
-	log.Printf("boot: GET /assets/%s/%s (%d bytes, remote=%s)", imageID, file, st.Size(), r.RemoteAddr)
+	logf("boot: GET /assets/%s/%s (%d bytes, remote=%s)", imageID, file, st.Size(), r.RemoteAddr)
 	http.ServeContent(w, r, path.Base(clean), st.ModTime(), f)
 }
 

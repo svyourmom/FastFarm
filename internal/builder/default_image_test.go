@@ -278,6 +278,56 @@ func TestEnsureDefaultTeesToServerLog(t *testing.T) {
 	}
 }
 
+func TestEnsureDefaultServerLogOutputMode(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		always     bool
+		wantOutput bool
+	}{
+		{name: "failure mode success", always: false, wantOutput: false},
+		{name: "always mode success", always: true, wantOutput: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logBuf := captureLog(t)
+			b := newTestBuilder(t, &fakeStore{}, &fakeRunner{fn: scriptOCIPull(t)},
+				WithDefaultSource("alpine:latest"), WithLogOutputAlways(tc.always))
+			if _, err := b.EnsureDefault(context.Background()); err != nil {
+				t.Fatalf("EnsureDefault: %v", err)
+			}
+			got := logBuf.String()
+			if !strings.Contains(got, "default-image: $ skopeo copy") {
+				t.Errorf("server log missing command line:\n%s", got)
+			}
+			if gotOutput := strings.Contains(got, "default-image:   Copying push 100%"); gotOutput != tc.wantOutput {
+				t.Errorf("subprocess output logged = %t, want %t:\n%s", gotOutput, tc.wantOutput, got)
+			}
+		})
+	}
+}
+
+func TestEnsureDefaultLogsPhaseMessages(t *testing.T) {
+	cf := filepath.Join(t.TempDir(), "Containerfile")
+	if err := os.WriteFile(cf, []byte("FROM scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	logBuf := captureLog(t)
+	b := newTestBuilder(t, &fakeStore{}, &fakeRunner{fn: scriptBuildahPull(t)}, WithDefaultSource(cf))
+	if _, err := b.EnsureDefault(context.Background()); err != nil {
+		t.Fatalf("EnsureDefault: %v", err)
+	}
+	got := logBuf.String()
+	for _, want := range []string{
+		"default-image: copying container rootfs from",
+		"default-image: extracted kernel",
+		"default-image: extracted initrd",
+		"default-image: removed unpacked rootfs",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("server log missing phase message %q:\n%s", want, got)
+		}
+	}
+}
+
 func TestEnsureDefaultRebuildsWhenContainerfileChanges(t *testing.T) {
 	store := &fakeStore{}
 	runner := &fakeRunner{fn: scriptBuildahPull(t)}

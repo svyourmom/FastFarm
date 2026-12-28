@@ -24,6 +24,7 @@ import (
 	"log"
 	"net/http"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -45,8 +46,8 @@ type GitSyncer interface {
 	Sync(ctx context.Context, repoID string) error
 }
 
-// Server is the FastFarm HTTP server. It is safe for concurrent use; all
-// state is either immutable after NewServer or atomic.
+// Server is the FastFarm HTTP server. It is safe for concurrent use; immutable
+// configuration is set at construction and mutable caches are mutex-guarded.
 type Server struct {
 	st         core.Store
 	bus        core.EventBus
@@ -77,6 +78,17 @@ type Server struct {
 	// polling never blocks on a dead NTP host. Guarded by ntpMu.
 	ntpMu    sync.Mutex
 	ntpCache map[string]core.UpstreamNTPDTO
+
+	// logMu guards the explicit prior-state maps used to deduplicate polling
+	// endpoints. Keys and values never contain cluster tokens or request bodies.
+	logMu            sync.Mutex
+	clusterConfigLog map[string]string // normalized MAC -> clusterID|role|hasCP
+	addonManifestLog map[string]string // clusterID|normalized MAC -> status:digest
+
+	// nodeLogMu guards the per-MAC ingest token buckets. Buckets are allocated
+	// only after the registered-node lookup succeeds.
+	nodeLogMu      sync.Mutex
+	nodeLogBuckets map[string]*nodeLogBucket
 }
 
 // Option configures optional Server dependencies.
@@ -144,14 +156,17 @@ func WithNow(fn func() time.Time) Option { return func(s *Server) { s.now = fn }
 // serve via Handler.
 func NewServer(st core.Store, bus core.EventBus, opts ...Option) *Server {
 	s := &Server{
-		st:           st,
-		bus:          bus,
-		now:          time.Now,
-		imageDir:     "/data/images",
-		sourcesDir:   "/data/sources",
-		discoveryDir: "/data/discovery",
-		sseHeartbeat: 15 * time.Second,
-		hostArch:     core.HostArch(),
+		st:               st,
+		bus:              bus,
+		now:              time.Now,
+		imageDir:         "/data/images",
+		sourcesDir:       "/data/sources",
+		discoveryDir:     "/data/discovery",
+		sseHeartbeat:     15 * time.Second,
+		hostArch:         core.HostArch(),
+		clusterConfigLog: make(map[string]string),
+		addonManifestLog: make(map[string]string),
+		nodeLogBuckets:   make(map[string]*nodeLogBucket),
 	}
 	for _, opt := range opts {
 		opt(s)
@@ -185,6 +200,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /boot/{file...}", s.handleIPXEScript)
 	mux.HandleFunc("POST /api/v1/checkin", s.handleCheckin)
 	mux.HandleFunc("POST /api/v1/nodes/{mac}/ready", s.handleReady)
+	mux.HandleFunc("POST /api/v1/nodes/{mac}/logs", s.handleNodeLogs)
 	mux.HandleFunc("GET /assets/{image_id}/{file}", s.handleAsset)
 
 	// Management API (Web UI / CLI-facing).
@@ -268,6 +284,24 @@ func (s *Server) Counters() core.PXECounters {
 
 // --- helpers -----------------------------------------------------------------
 
+// logf formats and sanitizes one complete API log message. Sanitizing after
+// formatting covers raw request paths, metadata, and error strings alike.
+func logf(format string, args ...any) {
+	log.Printf("%s", sanitizeLogText(fmt.Sprintf(format, args...)))
+}
+
+// sanitizeLogText keeps dynamic metadata on one log-ring entry. Log metadata
+// can originate in node reports, image names, cluster names, URLs, or errors,
+// so control characters must not be allowed to create forged log lines.
+func sanitizeLogText(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, value)
+}
+
 // publish sends ev on the event bus (no-op when no bus is wired).
 func (s *Server) publish(ev core.Event) {
 	if s.bus == nil {
@@ -299,14 +333,18 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	if err := json.NewEncoder(w).Encode(v); err != nil {
-		log.Printf("api: write json: %v", err)
+		logf("api: write json: %v", err)
 	}
 }
 
 // writeError answers with the frozen ErrorResponse envelope ({"error": ...}),
 // which web/src/api/client.ts reads on non-2xx responses.
 func writeError(w http.ResponseWriter, status int, format string, args ...any) {
-	writeJSON(w, status, core.ErrorResponse{Error: fmt.Sprintf(format, args...)})
+	msg := fmt.Sprintf(format, args...)
+	if status >= 500 {
+		logf("api: HTTP %d: %s", status, sanitizeLogText(redactAPIErrorSecrets(msg)))
+	}
+	writeJSON(w, status, core.ErrorResponse{Error: msg})
 }
 
 // decodeJSON decodes the request body into v, bounding the body size. It
@@ -332,6 +370,20 @@ func notFound(w http.ResponseWriter, err error) bool {
 		return true
 	}
 	return false
+}
+
+var apiSecretKeyPattern = regexp.MustCompile(`(?i)(bmc[._-]?password["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;,}]+)`)
+var apiGitURLCredentialsPattern = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/@]+@`)
+var apiGitSCPURLCredentialsPattern = regexp.MustCompile(`(?i)(^|[\s("'])([^/@]+@)([a-z0-9.-]+):`)
+
+// redactAPIErrorSecrets keeps structured BMC and Git URL credentials out of
+// centralized 5xx logs while leaving ordinary internal errors unchanged. The
+// response body is formatted separately and therefore retains its original text.
+func redactAPIErrorSecrets(message string) string {
+	message = sanitizeLogText(message)
+	message = apiSecretKeyPattern.ReplaceAllString(message, "${1}[redacted]")
+	message = apiGitURLCredentialsPattern.ReplaceAllString(message, "${1}redacted@")
+	return apiGitSCPURLCredentialsPattern.ReplaceAllString(message, "${1}redacted@${3}:")
 }
 
 // normalizeMAC mirrors the store's MAC normalization (any common notation →
@@ -556,7 +608,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			}
 			data, err := json.Marshal(ev)
 			if err != nil {
-				log.Printf("api: sse marshal: %v", err)
+				logf("api: sse marshal: %v", err)
 				continue
 			}
 			if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {

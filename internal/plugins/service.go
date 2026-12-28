@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -219,6 +220,10 @@ func (s *Service) Register(ctx context.Context, req core.RegisterPluginRequest) 
 	if err := ValidateManifest(req); err != nil {
 		return core.PluginDTO{}, fmt.Errorf("%w: %v", ErrBadRequest, err)
 	}
+	previous, previousErr := s.st.GetPluginByName(ctx, req.Name)
+	if previousErr != nil && !errors.Is(previousErr, sql.ErrNoRows) {
+		return core.PluginDTO{}, previousErr
+	}
 	p := core.Plugin{
 		Name:          req.Name,
 		Version:       req.Version,
@@ -234,6 +239,15 @@ func (s *Service) Register(ctx context.Context, req core.RegisterPluginRequest) 
 	}
 	if stored == nil {
 		return core.PluginDTO{}, errors.New("plugins: store returned a nil plugin")
+	}
+	first := errors.Is(previousErr, sql.ErrNoRows)
+	manifestChanged := previousErr == nil && (previous == nil ||
+		previous.Version != stored.Version ||
+		previous.CallbackURL != stored.CallbackURL ||
+		len(previous.Capabilities) != len(stored.Capabilities))
+	onlineTransition := previousErr == nil && previous != nil && s.Status(*previous) == core.PluginStatusOffline && s.Status(*stored) == core.PluginStatusOnline
+	if first || manifestChanged || onlineTransition {
+		s.logger.Printf("plugins: registered %s v%s (%d capabilities, %d hooks)", sanitizeLogText(stored.Name), sanitizeLogText(stored.Version), len(stored.Capabilities), len(stored.Hooks))
 	}
 	return pluginDTO(*stored, s.Status(*stored)), nil
 }
@@ -259,6 +273,7 @@ func (s *Service) Delete(ctx context.Context, name string) error {
 		}
 		return err
 	}
+	s.logger.Printf("plugins: deleted %s", sanitizeLogText(name))
 	return nil
 }
 
@@ -270,13 +285,45 @@ func (s *Service) Status(p core.Plugin) core.PluginStatus {
 	return core.PluginStatusOffline
 }
 
+// redactedActionError preserves the original error chain for errors.Is while
+// ensuring the API's centralized 5xx logger cannot log a credential again.
+type redactedActionError struct {
+	cause   error
+	message string
+}
+
+func (e *redactedActionError) Error() string { return e.message }
+func (e *redactedActionError) Unwrap() error { return e.cause }
+
 // ProxyAction validates and forwards one operator-triggered capability. HTTP
 // responses from the companion are relayed with their original status and raw
 // body; transport failures are returned as 502/504 statuses plus an error.
-func (s *Service) ProxyAction(ctx context.Context, pluginName, capabilityID string, req core.PluginActionRequest) (int, []byte, error) {
+func (s *Service) ProxyAction(ctx context.Context, pluginName, capabilityID string, req core.PluginActionRequest) (status int, body []byte, err error) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var logPasswords []string
+	for _, key := range []string{"bmc_password", "bmc.password"} {
+		if value, ok := req.Extra[key].(string); ok {
+			logPasswords = append(logPasswords, value)
+		}
+	}
+	defer func() {
+		if err != nil {
+			original := err.Error()
+			message := original
+			for _, password := range logPasswords {
+				message = redactSecrets(message, password)
+			}
+			message = redactSecrets(message, "")
+			s.logger.Printf("plugins: action %s/%s failed: %s", sanitizeLogText(pluginName), sanitizeLogText(capabilityID), sanitizeLogText(message))
+			if message != original {
+				err = &redactedActionError{cause: err, message: message}
+			}
+			return
+		}
+		s.logger.Printf("plugins: action %s/%s -> HTTP %d", sanitizeLogText(pluginName), sanitizeLogText(capabilityID), status)
+	}()
 	p, err := s.st.GetPluginByName(ctx, pluginName)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
@@ -313,6 +360,7 @@ func (s *Service) ProxyAction(ctx context.Context, pluginName, capabilityID stri
 		if err != nil {
 			return status, nil, err
 		}
+		logPasswords = append(logPasswords, node.BMCPassword)
 		if p.NeedsBMCCreds && node.BMCIP == "" {
 			return http.StatusBadRequest, nil, fmt.Errorf("%w: node %s has no bmc_ip", ErrBMCRequired, node.ID)
 		}
@@ -433,7 +481,7 @@ func (s *Service) enqueue(job hookJob) {
 	select {
 	case s.queue <- job:
 	default:
-		s.logger.Printf("plugins: dropping %s hook: queue full", job.event)
+		s.logger.Printf("plugins: dropping %s hook: queue full", sanitizeLogText(job.event))
 	}
 }
 
@@ -455,7 +503,7 @@ func (s *Service) deliverHook(ctx context.Context, job hookJob) {
 	}
 	plugins, err := s.st.ListPlugins(ctx)
 	if err != nil {
-		s.logger.Printf("plugins: list subscribers for %s: %v", job.event, err)
+		s.logger.Printf("plugins: list subscribers for %s: %s", sanitizeLogText(job.event), sanitizeLogText(err.Error()))
 		return
 	}
 	for i := range plugins {
@@ -532,14 +580,31 @@ func (s *Service) postHook(ctx context.Context, callbackURL, event string, paylo
 
 func (s *Service) logHookError(event, plugin string, err error, password string) {
 	message := redactSecrets(err.Error(), password)
-	s.logger.Printf("plugins: hook %s delivery to %s failed: %s", event, plugin, message)
+	s.logger.Printf("plugins: hook %s delivery to %s failed: %s", sanitizeLogText(event), sanitizeLogText(plugin), sanitizeLogText(message))
+}
+
+var pluginSecretKeyPattern = regexp.MustCompile(`(?i)(bmc[._-]?password["']?\s*[:=]\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s;,}]+)`)
+
+// sanitizeLogText prevents plugin metadata and companion errors from creating
+// additional server-log lines. Stored plugin data and returned errors remain
+// unchanged; only the logging boundary is sanitized.
+func sanitizeLogText(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, value)
 }
 
 func redactSecrets(message, password string) string {
-	message = strings.ReplaceAll(message, "bmc.password", "[redacted]")
+	// Replace the known credential first so a quoted value containing spaces
+	// cannot be partially redacted by the structured-key pass below.
 	if password != "" {
 		message = strings.ReplaceAll(message, password, "[redacted]")
 	}
+	message = pluginSecretKeyPattern.ReplaceAllString(message, "${1}[redacted]")
+	message = strings.ReplaceAll(message, "bmc.password", "[redacted]")
 	return message
 }
 

@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
 
 	"github.com/svyourmom/fastfarm/internal/core"
 )
@@ -99,7 +98,7 @@ func (s *Server) ResolvePendingPinsForImages(ctx context.Context, images []core.
 // references contribute as well. Unused repository examples remain pending.
 func (s *Server) ReconcilePendingBuilds(ctx context.Context) {
 	if err := s.reconcilePendingBuilds(ctx); err != nil {
-		log.Printf("api: reconcile pending image builds: %v", err)
+		logf("api: reconcile pending image builds: %v", err)
 	}
 }
 

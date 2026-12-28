@@ -12,6 +12,18 @@ import (
 // persisted BuildLog column at a 64 KiB tail (internal/store/images.go).
 const maxLogBytes = 512 * 1024
 
+// sanitizeLogText removes control characters from values written directly to
+// the server logger. In particular, embedded newlines cannot forge additional
+// log-ring entries; ordinary build output and identifiers remain unchanged.
+func sanitizeLogText(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, value)
+}
+
 // buildLog accumulates build log lines: every line is streamed to the
 // caller's onLog callback (for the Web UI build monitor) and kept in a
 // bounded in-memory copy that is persisted to the store at phase
@@ -31,6 +43,15 @@ type buildLog struct {
 	// Set once at construction; read-only afterwards like onLog.
 	tee func(line string)
 
+	// teeAlways streams subprocess output to tee as lines arrive. When false,
+	// output is replayed only after a failed command.
+	teeAlways bool
+
+	// directTee receives phase messages emitted with line. Command transcripts
+	// use commandLine instead so their output remains subject to teeAlways and
+	// failure-only replay rather than being logged twice.
+	directTee func(line string)
+
 	mu    sync.Mutex
 	lines []string
 	size  int
@@ -42,12 +63,24 @@ func newBuildLog(onLog func(line string)) *buildLog {
 	return &buildLog{onLog: onLog}
 }
 
-// line appends one formatted line, streams it to onLog, and evicts the
-// oldest lines when the accumulator exceeds maxLogBytes.
+// line appends one formatted phase line, streams it to onLog and directTee,
+// and evicts the oldest lines when the accumulator exceeds maxLogBytes.
 func (l *buildLog) line(format string, args ...any) {
-	s := fmt.Sprintf(format, args...)
+	l.record(fmt.Sprintf(format, args...), true)
+}
+
+// commandLine records a command or subprocess output line without invoking
+// directTee. runLogged handles those lines through tee explicitly.
+func (l *buildLog) commandLine(format string, args ...any) {
+	l.record(fmt.Sprintf(format, args...), false)
+}
+
+func (l *buildLog) record(s string, direct bool) {
 	if l.onLog != nil {
 		l.onLog(s)
+	}
+	if direct && l.directTee != nil {
+		l.directTee(s)
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
@@ -77,21 +110,39 @@ func (l *buildLog) text() string {
 // stays out of the server log, failures remain diagnosable.
 func runLogged(ctx context.Context, r CommandRunner, name string, args []string, lg *buildLog) ([]byte, error) {
 	cmdLine := fmt.Sprintf("$ %s %s", name, strings.Join(args, " "))
-	lg.line(cmdLine)
+	lg.commandLine("%s", cmdLine)
 	if lg.tee != nil {
 		lg.tee(cmdLine)
 	}
-	out, err := r.Output(ctx, name, args...)
-	var outLines []string
-	if len(out) > 0 {
-		for _, l := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
-			lg.line("  %s", l)
-			outLines = append(outLines, "  "+l)
+
+	var out []byte
+	var err error
+	var outputLines []string
+	if streaming, ok := r.(StreamingCommandRunner); ok {
+		out, err = streaming.OutputStream(ctx, func(line string) {
+			formatted := "  " + line
+			lg.commandLine("%s", formatted)
+			outputLines = append(outputLines, formatted)
+			if lg.teeAlways && lg.tee != nil {
+				lg.tee(formatted)
+			}
+		}, name, args...)
+	} else {
+		out, err = r.Output(ctx, name, args...)
+		if len(out) > 0 {
+			for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+				formatted := "  " + line
+				lg.commandLine("%s", formatted)
+				outputLines = append(outputLines, formatted)
+				if lg.teeAlways && lg.tee != nil {
+					lg.tee(formatted)
+				}
+			}
 		}
 	}
-	if err != nil && lg.tee != nil {
-		for _, l := range outLines {
-			lg.tee(l)
+	if err != nil && lg.tee != nil && !lg.teeAlways {
+		for _, line := range outputLines {
+			lg.tee(line)
 		}
 	}
 	return out, err

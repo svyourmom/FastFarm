@@ -5,8 +5,11 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -167,20 +170,13 @@ func (s *Service) Sync(ctx context.Context, repoID string) error {
 		return err
 	}
 
-	if sha != repo.LastCommit {
-		synced, err := s.upsertImages(ctx, repo, sha, defs)
+	changed := sha != repo.LastCommit
+	var synced []core.Image
+	if changed {
+		synced, err = s.upsertImages(ctx, repo, sha, defs)
 		if err != nil {
 			s.recordFailure(ctx, repo, err)
 			return err
-		}
-		s.publish(core.Event{
-			ID:      core.NewEventID(),
-			Type:    core.EventBuild,
-			Time:    s.now(),
-			Message: fmt.Sprintf("synced %d image definitions from %s at %s (on-demand builds)", len(synced), repo.URL, shortSHA(sha)),
-		})
-		if s.onSyncComplete != nil {
-			s.onSyncComplete(ctx, synced)
 		}
 	}
 
@@ -189,7 +185,24 @@ func (s *Service) Sync(ctx context.Context, repoID string) error {
 	if _, err := s.store.UpdateGitRepo(ctx, repo.ID, core.GitRepoPatch{
 		LastCommit: &sha, LastSyncedAt: &now, LastError: &lastErr,
 	}); err != nil {
-		return fmt.Errorf("gitsync: record sync of repo %s: %w", repoID, err)
+		syncErr := fmt.Errorf("gitsync: record sync of repo %s: %w", repoID, err)
+		s.recordFailure(ctx, repo, syncErr)
+		return syncErr
+	}
+
+	// Success side effects belong after the final bookkeeping update. If that
+	// update fails, callers must not see a success event, callback, or log line.
+	if changed {
+		s.publish(core.Event{
+			ID:      core.NewEventID(),
+			Type:    core.EventBuild,
+			Time:    s.now(),
+			Message: fmt.Sprintf("synced %d image definitions from %s at %s (on-demand builds)", len(synced), sanitizeLogText(redactGitURL(repo.URL)), sanitizeLogText(shortSHA(sha))),
+		})
+		log.Printf("gitsync: synced %d images from %s at %s", len(synced), sanitizeLogText(redactGitURL(repo.URL)), sanitizeLogText(shortSHA(sha)))
+		if s.onSyncComplete != nil {
+			s.onSyncComplete(ctx, synced)
+		}
 	}
 	return nil
 }
@@ -491,7 +504,8 @@ func (s *Service) recordFailure(ctx context.Context, repo core.GitRepo, cause er
 		return
 	}
 	detached := context.WithoutCancel(ctx)
-	msg := truncate(cause.Error(), 4096)
+	msg := redactGitMessage(repo.URL, truncate(cause.Error(), 4096))
+	log.Printf("gitsync: sync failed for %s: %s", sanitizeLogText(redactGitURL(repo.URL)), sanitizeLogText(msg))
 	patch := core.GitRepoPatch{LastError: &msg}
 	if _, err := s.store.UpdateGitRepo(detached, repo.ID, patch); err != nil {
 		return // the caller already gets the original error
@@ -500,7 +514,7 @@ func (s *Service) recordFailure(ctx context.Context, repo core.GitRepo, cause er
 		ID:      core.NewEventID(),
 		Type:    core.EventError,
 		Time:    s.now(),
-		Message: fmt.Sprintf("git sync failed for repo %s: %s", repo.URL, msg),
+		Message: fmt.Sprintf("git sync failed for repo %s: %s", sanitizeLogText(redactGitURL(repo.URL)), sanitizeLogText(msg)),
 	})
 }
 
@@ -509,6 +523,46 @@ func (s *Service) publish(ev core.Event) {
 	if s.bus != nil {
 		s.bus.Publish(ev)
 	}
+}
+
+var gitURLUserinfoPattern = regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/@]+@`)
+var gitSCPURLUserinfoPattern = regexp.MustCompile(`(?i)(^|[\s("'])([^/@]+@)([a-z0-9.-]+):`)
+
+// redactGitURL removes URL userinfo, which can contain a Git credential. The
+// SCP-like form without a scheme is handled as well. The expressions deliberately
+// allow control characters in userinfo: stripping those characters afterwards
+// must not turn an unredacted URL into a credential-bearing one.
+func redactGitURL(raw string) string {
+	redacted := gitURLUserinfoPattern.ReplaceAllString(raw, "${1}redacted@")
+	redacted = gitSCPURLUserinfoPattern.ReplaceAllString(redacted, "${1}redacted@${3}:")
+	if redacted != raw {
+		return redacted
+	}
+	if at := strings.LastIndex(raw, "@"); at > 0 && !strings.Contains(raw[:at], "/") {
+		return "redacted@" + raw[at+1:]
+	}
+	return raw
+}
+
+// redactGitMessage removes credentials from both the known repository URL and
+// scheme-qualified or SCP-style URLs embedded in an error returned by git.
+func redactGitMessage(repoURL, message string) string {
+	if repoURL != "" {
+		message = strings.ReplaceAll(message, repoURL, redactGitURL(repoURL))
+	}
+	message = gitURLUserinfoPattern.ReplaceAllString(message, "${1}redacted@")
+	return gitSCPURLUserinfoPattern.ReplaceAllString(message, "${1}redacted@${3}:")
+}
+
+// sanitizeLogText prevents repository metadata and errors from injecting
+// additional server-log lines while leaving normal Git URLs readable.
+func sanitizeLogText(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, value)
 }
 
 // shortSHA abbreviates a commit SHA for log/event messages.

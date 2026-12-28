@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"sort"
@@ -383,7 +382,7 @@ func (s *Server) handleImportInventory(w http.ResponseWriter, r *http.Request) {
 		img := buildImages[name]
 		_, skipped, queueErr := s.ensureDesiredBuild(ctx, img, "inventory YAML import for "+name)
 		if queueErr != nil {
-			log.Printf("api: inventory import build %s: %v", name, queueErr)
+			logf("api: inventory import build %s: %v", name, queueErr)
 			result.Warnings = append(result.Warnings, core.InventoryImportIssueDTO{
 				Field: "builds_queued", Message: fmt.Sprintf("image %q could not be queued: %v", name, queueErr),
 			})

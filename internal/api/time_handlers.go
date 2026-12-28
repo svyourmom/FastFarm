@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"log"
 	"net/http"
 	"strings"
 	"time"
@@ -73,7 +72,7 @@ func (s *Server) upstreamStatus(ctx context.Context, servers []string) []core.Up
 		cancel()
 		if err != nil {
 			row.Error = err.Error()
-			log.Printf("time: ntp probe %s: %v", srv, err)
+			logf("time: ntp probe %s: %v", srv, err)
 		} else {
 			row.Synced = true
 			row.Stratum = res.Stratum
@@ -109,7 +108,7 @@ func (s *Server) captureClock(ctx context.Context, mac string, nodeTimeMS int64,
 		offsetMS = &off
 	}
 	if err := s.st.MarkClockState(ctx, mac, offsetMS, tz, rtcUTC); err != nil {
-		log.Printf("time: mark clock state for %s: %v", mac, err)
+		logf("time: mark clock state for %s: %v", mac, err)
 	}
 }
 

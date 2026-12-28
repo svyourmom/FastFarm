@@ -51,6 +51,10 @@
 #   FF_K8S_POLL_BASE_SEC   initial cluster-config poll backoff (default 2)
 #   FF_K8S_POLL_MAX_SEC    poll backoff cap (default 30)
 #   FF_K8S_CP_WAIT_SEC     worker: max seconds to wait for cp_endpoint (default 600)
+#   FF_K8S_JOIN_WAIT_SEC   worker: max seconds to wait for healthz (default 300; 0 skips)
+#   FF_NODE_LOG_STREAM     1 = foreground and ship the live k3s-agent.log tail
+#   FF_READY_PID_FILE      heartbeat PID guard (default /run/fastfarm/ready.pid)
+#   FF_K8S_HEALTH_URL      worker health endpoint override (tests)
 #   FF_KUBECONFIG_FILE     kubeconfig path k3s server writes (default /etc/rancher/k3s/k3s.yaml)
 #   FF_K3S_BIN             k3s binary (default: k3s on PATH; the image installs /usr/local/bin/k3s)
 #   FF_K8S_STATE_FILE      key=value handoff for fastfarm-ready (default /run/fastfarm/k8s-state)
@@ -160,6 +164,13 @@ dry_run="${FF_K8S_DRY_RUN:-$(cmdline_arg FF_K8S_DRY_RUN)}"
 poll_base=$(num_or 2 "${FF_K8S_POLL_BASE_SEC:-$(cmdline_arg FF_K8S_POLL_BASE_SEC)}")
 poll_max=$(num_or 30 "${FF_K8S_POLL_MAX_SEC:-$(cmdline_arg FF_K8S_POLL_MAX_SEC)}")
 cp_wait=$(num_or 600 "${FF_K8S_CP_WAIT_SEC:-$(cmdline_arg FF_K8S_CP_WAIT_SEC)}")
+join_wait=$(num_or 300 "${FF_K8S_JOIN_WAIT_SEC:-$(cmdline_arg FF_K8S_JOIN_WAIT_SEC)}")
+node_log_stream="${FF_NODE_LOG_STREAM:-$(cmdline_arg FF_NODE_LOG_STREAM)}"
+[ "$node_log_stream" = "1" ] || node_log_stream=0
+health_url="${FF_K8S_HEALTH_URL:-$(cmdline_arg FF_K8S_HEALTH_URL)}"
+[ -n "$health_url" ] || health_url=http://127.0.0.1:10248/healthz
+ready_pid_file="${FF_READY_PID_FILE:-$(cmdline_arg FF_READY_PID_FILE)}"
+[ -n "$ready_pid_file" ] || ready_pid_file=/run/fastfarm/ready.pid
 kubeconfig_file="${FF_KUBECONFIG_FILE:-$(cmdline_arg FF_KUBECONFIG_FILE)}"
 [ -n "$kubeconfig_file" ] || kubeconfig_file=/etc/rancher/k3s/k3s.yaml
 k8s_state_file="${FF_K8S_STATE_FILE:-$(cmdline_arg FF_K8S_STATE_FILE)}"
@@ -240,8 +251,28 @@ for candidate in "$self_dir/fastfarm-ready" "$self_dir/fastfarm-ready.sh" \
     fi
 done
 if [ -n "$ready_agent" ]; then
-    echo "k8s-agent: starting heartbeat agent underneath ($ready_agent)"
-    "$ready_agent" &
+    ready_running=0
+    if [ -r "$ready_pid_file" ]; then
+        old_ready_pid=$(read_first_line "$ready_pid_file")
+        case "$old_ready_pid" in
+            "" | *[!0-9]*) old_ready_pid="" ;;
+        esac
+        if [ -n "$old_ready_pid" ] && kill -0 "$old_ready_pid" 2>/dev/null; then
+            ready_running=1
+        fi
+    fi
+    if [ "$ready_running" = "1" ]; then
+        echo "k8s-agent: heartbeat agent already running (pid $old_ready_pid)"
+    else
+        echo "k8s-agent: starting heartbeat agent underneath ($ready_agent)"
+        "$ready_agent" &
+        ready_pid=$!
+        ready_pid_dir=$(dirname "$ready_pid_file" 2>/dev/null)
+        [ -n "$ready_pid_dir" ] && mkdir -p "$ready_pid_dir" 2>/dev/null || true
+        if ! printf "%s\n" "$ready_pid" >"$ready_pid_file" 2>/dev/null; then
+            echo "k8s-agent: WARNING: could not write heartbeat PID file $ready_pid_file" >&2
+        fi
+    fi
 else
     echo "k8s-agent: WARNING: fastfarm-ready not found — node will not flip Online" >&2
 fi
@@ -307,6 +338,92 @@ write_k8s_state() {
     fi
 }
 
+# ensure_tmp_dir ensures a writable scratch directory exists for kubeconfig
+# staging, add-on downloads, and bounded log-shipping payloads.
+ensure_tmp_dir() {
+    tmp_dir="${TMPDIR:-/tmp}"
+    if [ ! -d "$tmp_dir" ]; then
+        mkdir -p "$tmp_dir" 2>/dev/null || true
+        [ "$tmp_dir" = "/tmp" ] && chmod 1777 "$tmp_dir" 2>/dev/null || true
+    fi
+    if [ ! -d "$tmp_dir" ] || [ ! -w "$tmp_dir" ]; then
+        tmp_dir="/run/fastfarm"
+        mkdir -p "$tmp_dir" 2>/dev/null || true
+    fi
+}
+
+# ship_log_payload sends one bounded text file to the node log endpoint. curl
+# is preferred; BusyBox wget is the fallback when curl is absent. All errors,
+# including 404 from an older FastFarm server, are deliberately best effort.
+ship_log_payload() {
+    ship_url="$base/api/v1/nodes/$mac/logs?source=$1"
+    ship_file="$2"
+    ensure_tmp_dir
+    # Bound every caller, including long milestone lines and kubectl output,
+    # below the server 16 KiB request limit. The wget fallback is tighter.
+    ship_bounded="$tmp_dir/fastfarm-log-send.$$"
+    rm -f "$ship_bounded" 2>/dev/null || true
+    if ! tail -c 12288 "$ship_file" 2>/dev/null >"$ship_bounded"; then
+        rm -f "$ship_bounded" 2>/dev/null || true
+        return 0
+    fi
+    if command -v curl >/dev/null 2>&1; then
+        curl -fsS -m 5 -X POST -H "Content-Type: text/plain" \
+            --data-binary "@$ship_bounded" "$ship_url" >/dev/null 2>&1 || true
+    else
+        ship_data=$(tail -c 4096 "$ship_bounded" 2>/dev/null)
+        wget -q -T 5 -O /dev/null --header "Content-Type: text/plain" \
+            --post-data "$ship_data" "$ship_url" >/dev/null 2>&1 || true
+    fi
+    rm -f "$ship_bounded" 2>/dev/null || true
+}
+
+ship_log_line() {
+    ensure_tmp_dir
+    ship_seq=$((ship_seq + 1))
+    ship_tmp="$tmp_dir/fastfarm-log.$$.$ship_seq"
+    if ! printf "%s\n" "$2" >"$ship_tmp" 2>/dev/null; then
+        return 0
+    fi
+    ship_log_payload "$1" "$ship_tmp"
+    rm -f "$ship_tmp" 2>/dev/null || true
+}
+
+ship_log_file_tail() {
+    [ -r "$2" ] || return 0
+    ensure_tmp_dir
+    ship_seq=$((ship_seq + 1))
+    ship_tmp="$tmp_dir/fastfarm-log.$$.$ship_seq"
+    # Keep curl payloads below the server 16 KiB limit as well as bounding the
+    # wget fallback to 4096 bytes in ship_log_payload.
+    if ! tail -n "$3" "$2" 2>/dev/null | tail -c 12288 >"$ship_tmp"; then
+        rm -f "$ship_tmp" 2>/dev/null || true
+        return 0
+    fi
+    ship_log_payload "$1" "$ship_tmp"
+    rm -f "$ship_tmp" 2>/dev/null || true
+}
+
+ship_addon_job_log() {
+    ensure_tmp_dir
+    ship_seq=$((ship_seq + 1))
+    # Keep this source path distinct from ship_tmp, which the nested tail
+    # helper reuses while creating its bounded payload.
+    addon_ship_tmp="$tmp_dir/fastfarm-addon-log.$$.$ship_seq"
+    "$k3s_bin" kubectl -n kube-system logs "job/$1" --tail=40 >"$addon_ship_tmp" 2>&1 || true
+    if [ -s "$addon_ship_tmp" ]; then
+        ship_log_file_tail k8s-addon "$addon_ship_tmp" 40
+    fi
+    rm -f "$addon_ship_tmp" 2>/dev/null || true
+}
+
+ship_seq=0
+addon_degraded_logged=""
+
+if [ "$dry_run" != "1" ]; then
+    ship_log_line k8s-agent "assigned to cluster $cluster_id ($cluster_name) as $role"
+fi
+
 ensure_k3s_bin() {
     if command -v "$k3s_bin" >/dev/null 2>&1 || [ -x "$k3s_bin" ]; then
         return 0
@@ -315,6 +432,7 @@ ensure_k3s_bin() {
     echo "$message" >&2
     mkdir -p "$log_dir" 2>/dev/null || true
     echo "$message" >>"$log_dir/k3s-$role.log" 2>/dev/null || true
+    ship_log_line k8s-agent "$message"
     exit 1
 }
 
@@ -328,21 +446,6 @@ elif [ "$k8s_state_file_explicit" = "1" ]; then
 fi
 
 # -------------------------------------------------------- role dispatch
-
-# ensure_tmp_dir ensures a writable scratch directory exists for kubeconfig
-# staging and add-on manifest downloads (defends against images whose /tmp
-# mountpoint was missing at boot).
-ensure_tmp_dir() {
-    tmp_dir="${TMPDIR:-/tmp}"
-    if [ ! -d "$tmp_dir" ]; then
-        mkdir -p "$tmp_dir" 2>/dev/null || true
-        [ "$tmp_dir" = "/tmp" ] && chmod 1777 "$tmp_dir" 2>/dev/null || true
-    fi
-    if [ ! -d "$tmp_dir" ] || [ ! -w "$tmp_dir" ]; then
-        tmp_dir="/run/fastfarm"
-        mkdir -p "$tmp_dir" 2>/dev/null || true
-    fi
-}
 
 upload_kubeconfig() {
     url="$base/api/v1/clusters/$cluster_id/kubeconfig?mac=$mac"
@@ -481,6 +584,19 @@ probe_and_report() {
         fi
         state=${pair%% *}
         msg=${pair#* }
+        if [ "$state" = "degraded" ]; then
+            degraded_job=$("$k3s_bin" kubectl -n kube-system get helmchart "$release" -o jsonpath="{.status.jobName}" 2>/dev/null)
+            if [ -n "$degraded_job" ]; then
+                degraded_key="$release|$degraded_job"
+                case " $addon_degraded_logged " in
+                    *" $degraded_key "*) ;;
+                    *)
+                        ship_addon_job_log "$degraded_job"
+                        addon_degraded_logged="${addon_degraded_logged}${addon_degraded_logged:+ }$degraded_key"
+                        ;;
+                esac
+            fi
+        fi
         case "$addon" in
             nvidia-gpu-operator) cap=$nv_total ;;
             amd-gpu-operator) cap=$amd_total ;;
@@ -516,6 +632,7 @@ reconcile_addons() {
     amd_total=0
     tick=0
     echo "k8s-agent: add-on reconciler running (manifest: $addon_file, sync every ${addon_sync_sec}s)"
+    ship_log_line k8s-agent "add-on reconciler running for cluster $cluster_id"
     while :; do
         ensure_tmp_dir
         hdr="$tmp_dir/fastfarm-addons-headers.$$"
@@ -583,6 +700,7 @@ control-plane)
         exit 0
     fi
     echo "k8s-agent: launching k3s server as $node_name (log: $log_dir/k3s-server.log)"
+    ship_log_line k8s-agent "launching k3s server as $node_name"
     mkdir -p "$log_dir"
     set -- server --token "$token" --node-name "$node_name" --write-kubeconfig-mode 644
     if [ -n "$default_runtime" ]; then
@@ -594,19 +712,28 @@ control-plane)
     "$k3s_bin" "$@" >>"$log_dir/k3s-server.log" 2>&1 &
     k3s_pid=$!
     waited=0
+    progress_shipped=0
     while [ ! -s "$kubeconfig_file" ]; do
         if ! kill -0 "$k3s_pid" 2>/dev/null; then
             echo "k8s-agent: ERROR: k3s server exited before creating $kubeconfig_file (log: $log_dir/k3s-server.log)" >&2
+            ship_log_file_tail k3s-server "$log_dir/k3s-server.log" 80
             exit 1
         fi
         if [ "$waited" -ge 300 ]; then
             echo "k8s-agent: ERROR: $kubeconfig_file did not appear within 300s — is k3s server running? (log: $log_dir/k3s-server.log)" >&2
+            ship_log_file_tail k3s-server "$log_dir/k3s-server.log" 80
             exit 1
+        fi
+        if [ "$waited" -ge 60 ] && [ "$progress_shipped" -eq 0 ]; then
+            ship_log_file_tail k3s-server "$log_dir/k3s-server.log" 80
+            progress_shipped=1
+            echo "k8s-agent: kubeconfig still pending after ${waited}s; shipped a k3s-server log tail" >&2
         fi
         waited=$((waited + 2))
         sleep 2
     done
     upload_kubeconfig
+    ship_log_line k8s-agent "kubeconfig uploaded for cluster $cluster_id"
     reconcile_addons
     exit 0
     ;;
@@ -638,6 +765,61 @@ worker)
         set -- "$@" --node-ip "$ip_addr"
     fi
     "$k3s_bin" "$@" >>"$log_dir/k3s-agent.log" 2>&1 &
+    k3s_pid=$!
+    ship_log_line k8s-agent "launching k3s agent as $node_name"
+    if [ "$join_wait" -gt 0 ]; then
+        waited=0
+        progress_shipped=0
+        join_started=$(date +%s 2>/dev/null)
+        case "$join_started" in
+            "" | *[!0-9]*) join_started=0 ;;
+        esac
+        while :; do
+            # Count actual elapsed seconds rather than loop iterations: a
+            # health request can take two seconds and must not multiply the
+            # configured join timeout.
+            join_now=$(date +%s 2>/dev/null)
+            case "$join_now" in
+                "" | *[!0-9]*) join_now=0 ;;
+            esac
+            if [ "$join_started" -gt 0 ] && [ "$join_now" -gt 0 ]; then
+                waited=$((join_now - join_started))
+            else
+                waited=$((waited + 1))
+            fi
+            if ! kill -0 "$k3s_pid" 2>/dev/null; then
+                echo "k8s-agent: ERROR: k3s agent exited before joining (log: $log_dir/k3s-agent.log)" >&2
+                ship_log_file_tail k3s-agent "$log_dir/k3s-agent.log" 80
+                exit 1
+            fi
+            if [ "$waited" -ge "$join_wait" ]; then
+                echo "k8s-agent: WARNING: k3s agent did not join within ${join_wait}s; leaving k3s agent running" >&2
+                ship_log_file_tail k3s-agent "$log_dir/k3s-agent.log" 80
+                exit 0
+            fi
+            if wget -q -T 2 -O /dev/null "$health_url" >/dev/null 2>&1; then
+                ship_log_line k8s-agent "k3s agent joined"
+                break
+            fi
+            if [ "$waited" -ge 60 ] && [ "$progress_shipped" -eq 0 ]; then
+                ship_log_file_tail k3s-agent "$log_dir/k3s-agent.log" 80
+                progress_shipped=1
+                echo "k8s-agent: k3s agent has not joined after ${waited}s; shipped a k3s-agent log tail" >&2
+            fi
+            sleep 1
+        done
+    fi
+    if [ "$node_log_stream" = "1" ]; then
+        echo "k8s-agent: streaming k3s-agent.log to FastFarm"
+        tail -n 80 -f "$log_dir/k3s-agent.log" 2>/dev/null |
+            while IFS= read -r stream_line; do
+                ship_log_line k3s-agent "$stream_line"
+                # The ingest API refills one request per second after its
+                # burst. Pace the optional tailer so verbose k3s output does
+                # not turn into silently ignored 429 responses.
+                sleep 1
+            done
+    fi
     exit 0
     ;;
 *)

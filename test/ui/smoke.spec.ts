@@ -108,6 +108,53 @@ test.describe('FastFarm Web UI smoke suite', () => {
     errs.assertClean();
   });
 
+  test('Logs source chips ignore Go timestamps and compose with substring filter', async ({ page }) => {
+    const errs = trackErrors(page);
+    const lines = [
+      { seq: 1, time: '2026-12-28T10:00:00Z', text: '2026/12/28 10:00:00 boot: pxe ready' },
+      { seq: 2, time: '2026-12-28T10:00:01Z', text: '2026/12/28 10:00:01 cluster: gpu operator degraded needle' },
+      { seq: 3, time: '2026-12-28T10:00:02Z', text: '2026/12/28 10:00:02 cluster: routine status' },
+      { seq: 4, time: '2026-12-28T10:00:03Z', text: '2026/12/28 10:00:03 build img1:   STEP 1/1: COMMIT' },
+      { seq: 5, time: '2026-12-28T10:00:04Z', text: '2026/12/28 10:00:04 node[52:54:00:aa:bb:01] k3s-agent: joined' },
+    ];
+    await page.route('**/api/v1/logs*', async (route) => {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ lines, next_seq: lines.length, evicted: 0 }),
+      });
+    });
+
+    await page.goto('/logs');
+    const chips = page.locator('[aria-label="Log source filters"]');
+    const bootLine = page.getByText('boot: pxe ready', { exact: false });
+    const degradedLine = page.getByText('cluster: gpu operator degraded needle', { exact: false });
+    const routineLine = page.getByText('cluster: routine status', { exact: false });
+    await expect(bootLine).toBeVisible();
+    await expect(degradedLine).toBeVisible();
+
+    await chips.getByRole('button', { name: 'boot', exact: true }).click();
+    await expect(bootLine).toBeVisible();
+    await expect(degradedLine).toHaveCount(0);
+
+    await chips.getByRole('button', { name: 'cluster', exact: true }).click();
+    await expect(degradedLine).toBeVisible();
+    await expect(routineLine).toBeVisible();
+    await expect(bootLine).toHaveCount(0);
+    await page.getByLabel('Filter log lines').fill('needle');
+    await expect(degradedLine).toBeVisible();
+    await expect(routineLine).toHaveCount(0);
+    await page.getByLabel('Filter log lines').fill('');
+
+    await chips.getByRole('button', { name: 'build', exact: true }).click();
+    await expect(page.getByText('build img1:   STEP 1/1: COMMIT', { exact: false })).toBeVisible();
+    await expect(degradedLine).toHaveCount(0);
+    await chips.getByRole('button', { name: 'node', exact: true }).click();
+    await expect(page.getByText('node[52:54:00:aa:bb:01] k3s-agent: joined', { exact: false })).toBeVisible();
+
+    errs.assertClean();
+  });
+
   test('PXE page renders mixed-arch bootfiles and DHCP guidance', async ({ page }) => {
     const errs = trackErrors(page);
 

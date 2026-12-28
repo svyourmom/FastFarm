@@ -95,6 +95,68 @@ func (s *stubRunner) Output(context.Context, string, ...string) ([]byte, error) 
 	return s.out, s.err
 }
 
+type streamingStubRunner struct {
+	stubRunner
+	lines []string
+}
+
+func (s *streamingStubRunner) OutputStream(_ context.Context, onLine func(string), _ string, _ ...string) ([]byte, error) {
+	for _, line := range s.lines {
+		onLine(line)
+	}
+	return s.out, s.err
+}
+
+func TestRunLoggedStreamingTeeModes(t *testing.T) {
+	cause := errors.New("exit status 1")
+	for _, tc := range []struct {
+		name   string
+		always bool
+		fail   bool
+	}{
+		{name: "failure mode success"},
+		{name: "always mode success", always: true},
+		{name: "failure mode failure", fail: true},
+		{name: "always mode failure", always: true, fail: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &streamingStubRunner{
+				stubRunner: stubRunner{out: []byte("one\ntwo\n")},
+				lines:      []string{"one", "two"},
+			}
+			if tc.fail {
+				r.err = cause
+			}
+			lg := newBuildLog(nil)
+			lg.teeAlways = tc.always
+			var teed []string
+			lg.tee = func(line string) { teed = append(teed, line) }
+			_, err := runLogged(context.Background(), r, "buildah", []string{"bud"}, lg)
+			if tc.fail && !errors.Is(err, cause) {
+				t.Fatalf("err = %v, want cause", err)
+			}
+			if !tc.fail && err != nil {
+				t.Fatalf("runLogged: %v", err)
+			}
+			wantTee := []string{"$ buildah bud"}
+			if tc.always || tc.fail {
+				wantTee = append(wantTee, "  one", "  two")
+			}
+			if len(teed) != len(wantTee) {
+				t.Fatalf("tee = %v, want %v", teed, wantTee)
+			}
+			for i := range wantTee {
+				if teed[i] != wantTee[i] {
+					t.Errorf("tee[%d] = %q, want %q", i, teed[i], wantTee[i])
+				}
+			}
+			if got := strings.Count(lg.text(), "  one"); got != 1 {
+				t.Errorf("build log contains one %d times, want once: %q", got, lg.text())
+			}
+		})
+	}
+}
+
 // --- Server-log tee policy (docs/PLANS/logs-page.md Track B) ------------------------
 
 func TestRunLoggedServerTeeSuccess(t *testing.T) {

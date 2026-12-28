@@ -3,7 +3,6 @@ package api
 import (
 	"context"
 	"fmt"
-	"log"
 	"time"
 
 	"github.com/svyourmom/fastfarm/internal/core"
@@ -83,7 +82,7 @@ func (sw *OfflineSweeper) Run(ctx context.Context) {
 			return
 		case <-ticker.C:
 			if _, err := sw.SweepOnce(ctx); err != nil && ctx.Err() == nil {
-				log.Printf("api: offline sweep: %v", err)
+				logf("api: offline sweep: %v", err)
 			}
 		}
 	}
@@ -118,6 +117,7 @@ func (sw *OfflineSweeper) SweepOnce(ctx context.Context) (int, error) {
 	}
 	for _, n := range stale {
 		n.Status = core.StatusOffline
+		logf("boot: node %s marked offline (no heartbeat for %s)", sanitizeLogText(n.MAC), sanitizeLogText(sw.threshold.String()))
 		if sw.onNodeOffline != nil {
 			sw.onNodeOffline(n)
 		}

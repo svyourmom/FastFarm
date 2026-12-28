@@ -141,10 +141,23 @@ func (ps *postServer) pubkeyFetches() []recordedPost {
 	return append([]recordedPost(nil), ps.gets...)
 }
 
+func isolateReadyPIDFile(t *testing.T, script string, env []string) []string {
+	t.Helper()
+	if filepath.Base(script) != "k8s-agent.sh" {
+		return env
+	}
+	for _, entry := range env {
+		if strings.HasPrefix(entry, "FF_READY_PID_FILE=") {
+			return env
+		}
+	}
+	return append(env, "FF_READY_PID_FILE="+filepath.Join(t.TempDir(), "ready.pid"))
+}
+
 func runScript(t *testing.T, script string, env ...string) (*exec.Cmd, []byte) {
 	t.Helper()
 	cmd := exec.Command("sh", script)
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(os.Environ(), isolateReadyPIDFile(t, script, env)...)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("%s failed: %v\noutput: %s", script, err, out)
@@ -895,6 +908,8 @@ type clusterTestServer struct {
 	manifestETags    []string
 	inmSeen          []string
 	statusPosts      []recordedPost
+	logPosts         []recordedPost
+	logStatus        int
 	srv              *httptest.Server
 }
 
@@ -963,6 +978,16 @@ func newClusterTestServer(t *testing.T, statuses []int, bodies ...string) *clust
 			cs.uploads = append(cs.uploads, recordedPost{Path: r.URL.Path, Body: body})
 			cs.mu.Unlock()
 			w.WriteHeader(http.StatusNoContent)
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/logs"):
+			body, _ := io.ReadAll(r.Body)
+			cs.mu.Lock()
+			cs.logPosts = append(cs.logPosts, recordedPost{Path: r.URL.RequestURI(), Body: body})
+			code := cs.logStatus
+			cs.mu.Unlock()
+			if code == 0 {
+				code = http.StatusNotFound
+			}
+			w.WriteHeader(code)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
@@ -1018,13 +1043,25 @@ func (cs *clusterTestServer) addonStatusPosts() []recordedPost {
 	return append([]recordedPost(nil), cs.statusPosts...)
 }
 
+func (cs *clusterTestServer) setLogStatus(status int) {
+	cs.mu.Lock()
+	cs.logStatus = status
+	cs.mu.Unlock()
+}
+
+func (cs *clusterTestServer) nodeLogPosts() []recordedPost {
+	cs.mu.Lock()
+	defer cs.mu.Unlock()
+	return append([]recordedPost(nil), cs.logPosts...)
+}
+
 // runScriptExpectStatus runs a script and asserts its exit code, returning
 // the combined output. Unlike runScript it tolerates (and checks) failures —
 // used for the k8s-agent error paths.
 func runScriptExpectStatus(t *testing.T, script string, wantExit int, env ...string) []byte {
 	t.Helper()
 	cmd := exec.Command("sh", script)
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(os.Environ(), isolateReadyPIDFile(t, script, env)...)
 	out, err := cmd.CombinedOutput()
 	if err == nil {
 		if wantExit == 0 {
@@ -1050,7 +1087,7 @@ func runScriptExpectStatusTimeout(t *testing.T, timeout time.Duration, script st
 	// Do not hang in CombinedOutput waiting on an orphaned background child
 	// (such as fastfarm-ready.sh) if the parent script times out.
 	cmd.WaitDelay = time.Second
-	cmd.Env = append(os.Environ(), env...)
+	cmd.Env = append(os.Environ(), isolateReadyPIDFile(t, script, env)...)
 	start := time.Now()
 	out, err := cmd.CombinedOutput()
 	elapsed := time.Since(start)
@@ -1251,6 +1288,11 @@ func TestK8sAgentControlPlaneLaunchesK3sAndUploadsRewrittenKubeconfig(t *testing
 		}
 	}
 
+	// The test server deliberately answers node log POSTs with 404. Shipping
+	// must remain best effort and must not prevent a successful CP join.
+	if len(cs.nodeLogPosts()) == 0 {
+		t.Error("expected best-effort log posts against the old-server 404 endpoint")
+	}
 	uploads := cs.kubeconfigUploads()
 	if len(uploads) != 1 {
 		t.Fatalf("kubeconfig uploads = %d, want 1", len(uploads))
@@ -1270,6 +1312,7 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 		[]int{http.StatusOK},
 		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
 	)
+	cs.setLogStatus(http.StatusNoContent)
 	cs.scriptManifests(
 		[]int{http.StatusOK, http.StatusNotModified, http.StatusNoContent},
 		[]string{"manifest-v1\n", "", ""},
@@ -1294,6 +1337,10 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 		"fi\n" +
 		"args=\"$*\"\n" +
 		"case \"$args\" in\n" +
+		"    *\"logs job/\"*)\n" +
+		"        printf '%020000d\\n' 0\n" +
+		"        printf 'amd installer crash log\\n'\n" +
+		"        ;;\n" +
 		"    *\"get nodes\"*)\n" +
 		"        if [ -f \"" + addonFile + "\" ]; then\n" +
 		"            cat \"" + addonFile + "\" >> \"" + snapshots + "\"\n" +
@@ -1399,6 +1446,29 @@ func TestK8sAgentAddonReconcile(t *testing.T) {
 		}
 	}
 
+	addonLogCount := 0
+	for _, post := range cs.nodeLogPosts() {
+		if strings.Contains(post.Path, "source=k8s-addon") {
+			addonLogCount++
+			if len(post.Body) > 12*1024 {
+				t.Errorf("add-on log body = %d bytes, want at most 12 KiB", len(post.Body))
+			}
+			if !strings.Contains(string(post.Body), "amd installer crash log") {
+				t.Errorf("add-on log body = %q", post.Body)
+			}
+		}
+	}
+	if addonLogCount != 1 {
+		t.Errorf("degraded add-on log posts = %d, want 1 (deduped across ticks)", addonLogCount)
+	}
+	addonTempFiles, err := filepath.Glob(filepath.Join(tmp, "fastfarm-addon-log.*"))
+	if err != nil {
+		t.Fatalf("glob add-on temporary files: %v", err)
+	}
+	if len(addonTempFiles) != 0 {
+		t.Errorf("add-on log temporary files were not cleaned up: %v", addonTempFiles)
+	}
+
 	s := string(out)
 	for _, want := range []string{"add-on reconciler running", "add-on manifests applied", "removed " + addonFile} {
 		if !strings.Contains(s, want) {
@@ -1490,9 +1560,10 @@ func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 			[]int{http.StatusOK},
 			`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
 		)
+		cs.setLogStatus(http.StatusNoContent)
 		tmp := t.TempDir()
 		fakeK3s := filepath.Join(tmp, "fake-k3s")
-		writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\nexit 1\n")
+		writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\necho cp-server-boom >&2\nexit 1\n")
 		out, elapsed := runScriptExpectStatusTimeout(t, 5*time.Second, "k8s-agent.sh", 1,
 			"FF_SERVER="+cs.srv.URL,
 			"FF_MAC=52:54:00:aa:bb:31",
@@ -1513,6 +1584,16 @@ func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 		}
 		if !strings.Contains(string(out), "k3s server exited before creating") {
 			t.Errorf("output missing early-exit error: %s", out)
+		}
+		var serverTail *recordedPost
+		for i := range cs.nodeLogPosts() {
+			post := cs.nodeLogPosts()[i]
+			if strings.Contains(post.Path, "source=k3s-server") {
+				serverTail = &post
+			}
+		}
+		if serverTail == nil || !strings.Contains(string(serverTail.Body), "cp-server-boom") {
+			t.Errorf("missing shipped k3s-server tail: %+v", cs.nodeLogPosts())
 		}
 	})
 
@@ -1541,6 +1622,7 @@ func TestK8sAgentResolvesUsrLocalBinAndFailsFast(t *testing.T) {
 			"FF_K8S_POLL_BASE_SEC=0",
 			"FF_K8S_POLL_MAX_SEC=0",
 			"FF_K3S_BIN=",
+			"FF_K8S_JOIN_WAIT_SEC=0",
 			"FF_K3S_LOG_DIR="+tmp,
 			"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
 			"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
@@ -1762,6 +1844,137 @@ func TestK8sAgentCreatesMissingTmpDirForKubeconfigAndAddons(t *testing.T) {
 	if string(manifestData) != "manifest-from-missing-tmp\n" {
 		t.Errorf("manifest = %q, want %q", manifestData, "manifest-from-missing-tmp\n")
 	}
+}
+
+func TestK8sAgentWorkerEarlyExitShipsAgentTail(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"secret-token-123","cp_endpoint":"https://10.0.0.60:6443"}`,
+	)
+	cs.setLogStatus(http.StatusNoContent)
+	tmp := t.TempDir()
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\necho worker-agent-boom >&2\nexit 1\n")
+
+	runScriptExpectStatus(t, "k8s-agent.sh", 1,
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:90",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.90",
+		"FF_K8S_DRY_RUN=0",
+		"FF_K8S_JOIN_WAIT_SEC=5",
+		"FF_K8S_HEALTH_URL=http://127.0.0.1:1/healthz",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_READY_CMD=exit 0",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
+		"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+	)
+
+	for _, post := range cs.nodeLogPosts() {
+		if strings.Contains(post.Path, "source=k3s-agent") && strings.Contains(string(post.Body), "worker-agent-boom") {
+			return
+		}
+	}
+	t.Errorf("missing shipped k3s-agent tail: %+v", cs.nodeLogPosts())
+}
+
+func TestK8sAgentWorkerTimeoutShipsTailAndExitsZero(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"secret-token-123","cp_endpoint":"https://10.0.0.60:6443"}`,
+	)
+	cs.setLogStatus(http.StatusNoContent)
+	slowHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		time.Sleep(2 * time.Second)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(slowHealth.Close)
+	tmp := t.TempDir()
+	stopFile := filepath.Join(tmp, "stop-k3s")
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\necho worker-timeout-log >&2\nwhile [ ! -f \"$FF_TEST_STOP_FILE\" ]; do sleep 1; done\n")
+
+	out, elapsed := runScriptExpectStatusTimeout(t, 8*time.Second, "k8s-agent.sh", 0,
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:91",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.91",
+		"FF_K8S_DRY_RUN=0",
+		"FF_K8S_JOIN_WAIT_SEC=1",
+		"FF_K8S_HEALTH_URL="+slowHealth.URL,
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_READY_CMD=exit 0",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
+		"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+		"FF_TEST_STOP_FILE="+stopFile,
+	)
+	if elapsed > 5*time.Second {
+		t.Fatalf("worker join timeout took %s for a 1s limit (output: %s)", elapsed, out)
+	}
+	if err := os.WriteFile(stopFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, post := range cs.nodeLogPosts() {
+		if strings.Contains(post.Path, "source=k3s-agent") && strings.Contains(string(post.Body), "worker-timeout-log") {
+			return
+		}
+	}
+	t.Errorf("missing timeout k3s-agent tail: %+v", cs.nodeLogPosts())
+}
+
+func TestK8sAgentWorkerJoinShipsMilestone(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"worker","token":"secret-token-123","cp_endpoint":"https://10.0.0.60:6443"}`,
+	)
+	cs.setLogStatus(http.StatusNoContent)
+	health := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(health.Close)
+	tmp := t.TempDir()
+	stopFile := filepath.Join(tmp, "stop-k3s")
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	writeInitTestExecutable(t, fakeK3s, "#!/bin/sh\necho worker-join-log >&2\nwhile [ ! -f \"$FF_TEST_STOP_FILE\" ]; do sleep 1; done\n")
+
+	runScriptExpectStatus(t, "k8s-agent.sh", 0,
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:92",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.92",
+		"FF_K8S_DRY_RUN=0",
+		"FF_K8S_JOIN_WAIT_SEC=3",
+		"FF_K8S_HEALTH_URL="+health.URL,
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_READY_CMD=exit 0",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_KUBECONFIG_FILE="+filepath.Join(tmp, "k3s.yaml"),
+		"FF_K8S_STATE_FILE="+filepath.Join(tmp, "k8s-state"),
+		"FF_TEST_STOP_FILE="+stopFile,
+	)
+	if err := os.WriteFile(stopFile, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, post := range cs.nodeLogPosts() {
+		if strings.Contains(post.Path, "source=k8s-agent") && strings.Contains(string(post.Body), "k3s agent joined") {
+			return
+		}
+	}
+	t.Errorf("missing joined milestone: %+v", cs.nodeLogPosts())
 }
 
 func TestK8sAgentNoSingleQuotes(t *testing.T) {

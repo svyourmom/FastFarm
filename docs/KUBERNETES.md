@@ -87,6 +87,7 @@ There are **no cluster events in the Live Feed** (`core.EventType` is frozen); n
 | `GET /api/v1/clusters/{id}/kubeconfig` | Download (409 before CP upload) |
 | `POST /api/v1/clusters/{id}/kubeconfig?mac=` | *Node-facing* — CP agent upload (≤256 KB) |
 | `GET /api/v1/nodes/{mac}/cluster-config` | *Node-facing* — post-boot config fetch (D2) |
+| `POST /api/v1/nodes/{mac}/logs?source=<source>` | *Node-facing* — bounded plain-text agent/k3s/add-on log ingest; sources: `agent`, `k8s-agent`, `k3s-server`, `k3s-agent`, `k8s-addon`, `ready` |
 | `GET /api/v1/clusters/{id}/addons` | Add-on catalog state (bare `ClusterAddonDTO[]`; defaults synthesized for add-ons without a config row) |
 | `PUT /api/v1/clusters/{id}/addons/{addon_id}` | Optional patch (`enabled`, `driver_mode`, `chart_version`, `values_yaml`); nil fields unchanged, a real change re-arms status (400 on bad values YAML / >32 KB / invalid driver mode) |
 | `GET /api/v1/clusters/{id}/addons/manifests?mac=` | *Node-facing* — rendered HelmChart bundle with `ETag`; 200 body / 304 unchanged / 204 nothing enabled |
@@ -205,6 +206,8 @@ A per-row `chart_version` override (`PUT /api/v1/clusters/{id}/addons/{addon_id}
 | `FF_K8S_DRY_RUN` | `0` | `1` = skip launching k3s **and** the kubeconfig wait/upload (CI/tests) |
 | `FF_K8S_POLL_BASE_SEC` / `FF_K8S_POLL_MAX_SEC` | `2` / `30` | cluster-config poll backoff floor/cap (seconds) |
 | `FF_K8S_CP_WAIT_SEC` | `600` | worker: max seconds to wait for `cp_endpoint` |
+| `FF_K8S_JOIN_WAIT_SEC` | `300` | worker: max seconds to watch the k3s agent health endpoint; `0` skips the join watch |
+| `FF_NODE_LOG_STREAM` | `0` | `1` = foreground a live `k3s-agent.log` tail after a successful worker join |
 | `FF_CLUSTER_CONFIG_URL` | derived | full cluster-config URL override (tests) |
 | `FF_KUBECONFIG_FILE` | `/etc/rancher/k3s/k3s.yaml` | kubeconfig path the CP waits for |
 | `FF_K3S_BIN` | auto: `command -v k3s`, then `/usr/local/bin/k3s` | k3s binary override; missing binaries fail fast |

@@ -444,6 +444,37 @@ func TestProxyActionTransportErrorsAndTimeout(t *testing.T) {
 	}
 }
 
+func TestProxyActionRedactsCredentialsInReturnedErrorAndLog(t *testing.T) {
+	const password = "calvin"
+	st := newMemoryStore()
+	node := testNode()
+	node.BMCPassword = password
+	st.addNode(node)
+
+	var logs bytes.Buffer
+	svc := New(st,
+		WithActionClient(&http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return nil, fmt.Errorf("bmc.password=%s raw=%s", password, password)
+		})}),
+		WithLogger(log.New(&logs, "", 0)),
+	)
+	registerTestPlugin(t, svc, core.RegisterPluginRequest{
+		Name: "farmhand", Version: "1", CallbackURL: "http://plugin.test", NeedsBMCCreds: true,
+		Capabilities: []core.PluginCapabilityDTO{testCapability("node.action", core.PluginScopeNode)},
+	})
+
+	status, _, err := svc.ProxyAction(context.Background(), "farmhand", "node.action", core.PluginActionRequest{NodeID: node.ID})
+	if status != http.StatusBadGateway || !errors.Is(err, ErrBadGateway) {
+		t.Fatalf("ProxyAction() = %d, %v; want 502/ErrBadGateway", status, err)
+	}
+	if err == nil || strings.Contains(err.Error(), password) {
+		t.Fatalf("returned error contains credential: %v", err)
+	}
+	if got := logs.String(); strings.Contains(got, password) || !strings.Contains(got, "[redacted]") {
+		t.Fatalf("action log contains credentials or lacks redaction: %q", got)
+	}
+}
+
 func TestEmitNodeHookDeliversOnlyOnlineSubscribersAndScopesBMC(t *testing.T) {
 	authorizedServer, authorizedRequests := captureServer(t, http.StatusOK, `{}`)
 	unauthorizedServer, unauthorizedRequests := captureServer(t, http.StatusOK, `{}`)
@@ -566,9 +597,116 @@ func TestEmitImageHookPayload(t *testing.T) {
 }
 
 func TestRedactSecrets(t *testing.T) {
-	got := redactSecrets("bmc.password=calvin; raw=calvin; bmc_password=calvin", "calvin")
-	if strings.Contains(got, "calvin") || !strings.Contains(got, "[redacted]") {
-		t.Fatalf("redactSecrets() = %q", got)
+	tests := []struct {
+		name     string
+		message  string
+		password string
+	}{
+		{name: "unquoted", message: "bmc.password=calvin; raw=calvin; bmc_password=calvin", password: "calvin"},
+		{name: "double quoted spaces", message: `bmc_password="two words"`, password: "two words"},
+		{name: "single quoted spaces", message: "bmc_password='two words'", password: "two words"},
+		{name: "JSON quoted spaces", message: `{"bmc_password":"two words"}`, password: "two words"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := redactSecrets(tt.message, tt.password)
+			if strings.Contains(got, tt.password) || !strings.Contains(got, "[redacted]") {
+				t.Fatalf("redactSecrets() = %q", got)
+			}
+		})
+	}
+}
+
+func TestRegisterLogsOnlyPinnedManifestChanges(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutate  func(*core.RegisterPluginRequest)
+		wantLog bool
+	}{
+		{name: "identical heartbeat"},
+		{name: "version", mutate: func(req *core.RegisterPluginRequest) {
+			req.Version = "1.1.0"
+		}, wantLog: true},
+		{name: "callback", mutate: func(req *core.RegisterPluginRequest) {
+			req.CallbackURL = "http://127.0.0.1:8082"
+		}, wantLog: true},
+		{name: "capability count", mutate: func(req *core.RegisterPluginRequest) {
+			req.Capabilities = []core.PluginCapabilityDTO{}
+		}, wantLog: true},
+		{name: "hooks only", mutate: func(req *core.RegisterPluginRequest) {
+			req.Hooks = []string{HookNodeDeleted}
+		}},
+		{name: "BMC scope only", mutate: func(req *core.RegisterPluginRequest) {
+			req.NeedsBMCCreds = true
+		}},
+		{name: "same count capability parameter", mutate: func(req *core.RegisterPluginRequest) {
+			req.Capabilities[0].Params[0].Label = "Updated image"
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			st := newMemoryStore()
+			var logs bytes.Buffer
+			svc := New(st, WithLogger(log.New(&logs, "", 0)))
+			req := validRegisterRequest()
+			registerTestPlugin(t, svc, req)
+			if !strings.Contains(logs.String(), "plugins: registered") {
+				t.Fatalf("first registration did not log: %q", logs.String())
+			}
+			logs.Reset()
+
+			if tt.mutate != nil {
+				tt.mutate(&req)
+			}
+			registerTestPlugin(t, svc, req)
+			if got := strings.Contains(logs.String(), "plugins: registered"); got != tt.wantLog {
+				t.Fatalf("registration log = %t, want %t: %q", got, tt.wantLog, logs.String())
+			}
+		})
+	}
+}
+
+func TestRegisterLogsOfflineToOnlineTransition(t *testing.T) {
+	now := time.Now()
+	st := newMemoryStore()
+	var logs bytes.Buffer
+	svc := New(st,
+		WithNow(func() time.Time { return now }),
+		WithTTL(time.Minute),
+		WithLogger(log.New(&logs, "", 0)),
+	)
+	req := validRegisterRequest()
+	registerTestPlugin(t, svc, req)
+	logs.Reset()
+
+	// Simulate an expired heartbeat without changing the manifest. The next
+	// registration is offline -> online and must be logged by D4.
+	st.mu.Lock()
+	p := st.plugins[req.Name]
+	p.LastSeenAt = now.Add(-2 * time.Minute)
+	st.plugins[req.Name] = p
+	st.mu.Unlock()
+	registerTestPlugin(t, svc, req)
+	if !strings.Contains(logs.String(), "plugins: registered") {
+		t.Fatalf("offline-to-online transition did not log: %q", logs.String())
+	}
+}
+
+func TestRegisterLogSanitizesVersion(t *testing.T) {
+	st := newMemoryStore()
+	var logs bytes.Buffer
+	svc := New(st, WithLogger(log.New(&logs, "", 0)))
+	req := validRegisterRequest()
+	req.Version = "1.0.0\r\napi: forged-version"
+	registerTestPlugin(t, svc, req)
+	got := logs.String()
+	for _, injected := range []string{"\napi: forged-version", "\r"} {
+		if strings.Contains(got, injected) {
+			t.Errorf("plugin log contains injected version %q: %q", injected, got)
+		}
+	}
+	if !strings.Contains(got, "v1.0.0api: forged-version") {
+		t.Fatalf("plugin log missing sanitized version: %q", got)
 	}
 }
 

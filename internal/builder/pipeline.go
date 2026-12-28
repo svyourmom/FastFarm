@@ -41,6 +41,10 @@ type Builder struct {
 	runner  CommandRunner
 	dataDir string
 
+	// logOutputAlways controls whether successful subprocess output is teed
+	// to the server log immediately. The default remains failure-only replay.
+	logOutputAlways bool
+
 	// defaultSource configures the built-in starter image acquisition for
 	// EnsureDefault: a Containerfile path (built with buildah) or an OCI
 	// reference (pulled with skopeo). Empty → EnsureDefault reports that no
@@ -78,6 +82,12 @@ func WithDataDir(dir string) Option {
 // 2A exit gate).
 func WithCommandRunner(r CommandRunner) Option {
 	return func(b *Builder) { b.runner = r }
+}
+
+// WithLogOutputAlways opts into live server-log output for successful builds.
+// The default false value retains failure-only subprocess output replay.
+func WithLogOutputAlways(always bool) Option {
+	return func(b *Builder) { b.logOutputAlways = always }
 }
 
 // WithEventBus enables core.EventBuild publishing on bus (default: no
@@ -139,7 +149,7 @@ func New(store core.Store, opts ...Option) *Builder {
 // staging directory is removed, the store row is marked failed with the
 // accumulated log, and a build-failed event is published. Progress lines
 // are streamed via onLog (may be nil) and persisted at phase boundaries.
-func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line string)) error {
+func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line string)) (retErr error) {
 	if img.ID == "" {
 		return errors.New("builder: image ID is required")
 	}
@@ -149,7 +159,15 @@ func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line str
 	// multi-minute build must not flood the server log, but a failed one
 	// has to be diagnosable from the Logs page / docker logs. The Web UI
 	// build monitor keeps using onLog unchanged.
-	lg.tee = func(line string) { log.Printf("build %s: %s", img.ID, line) }
+	lg.tee = func(line string) { log.Printf("build %s: %s", sanitizeLogText(img.ID), sanitizeLogText(line)) }
+	lg.teeAlways = b.logOutputAlways
+	// Every error return, including store failures before or after the normal
+	// fail path, gets exactly one failed lifecycle log line.
+	defer func() {
+		if retErr != nil {
+			log.Printf("build %s: failed (%s): %s", sanitizeLogText(img.ID), sanitizeLogText(describeSource(img)), sanitizeLogText(retErr.Error()))
+		}
+	}()
 
 	// Mark the build as running before touching the filesystem so the UI
 	// reflects the transition immediately.
@@ -159,6 +177,7 @@ func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line str
 		return fmt.Errorf("builder: mark %s building: %w", img.ID, err)
 	}
 	b.publish(img, fmt.Sprintf("build started: %s", describeSource(img)))
+	log.Printf("build %s: started (%s)", sanitizeLogText(img.ID), sanitizeLogText(describeSource(img)))
 
 	staging, err := newStagingDir(b.dataDir, img.ID)
 	if err != nil {
@@ -228,9 +247,10 @@ func (b *Builder) Build(ctx context.Context, img core.Image, onLog func(line str
 		patch.BuiltCommit = strPtr(img.GitCommit)
 	}
 	if _, err := b.store.UpdateImageBuild(ctx, img.ID, patch); err != nil {
-		return fmt.Errorf("builder: record ready for %s: %w", img.ID, err)
+		return b.fail(ctx, img, lg, fmt.Errorf("builder: record ready for %s: %w", img.ID, err))
 	}
 	b.publish(img, fmt.Sprintf("build ready: %s", finalDir))
+	log.Printf("build %s: ready (%s)", sanitizeLogText(img.ID), sanitizeLogText(finalDir))
 	if b.onBuildComplete != nil {
 		b.onBuildComplete(img, core.BuildReady)
 	}

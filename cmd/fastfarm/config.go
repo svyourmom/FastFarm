@@ -6,7 +6,6 @@
 package main
 
 import (
-	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -14,6 +13,7 @@ import (
 	"time"
 
 	"github.com/svyourmom/fastfarm/internal/dhcp"
+	"github.com/svyourmom/fastfarm/internal/logring"
 )
 
 // Config is the resolved FastFarm runtime configuration (docs/DESIGN_SPEC.md
@@ -34,6 +34,11 @@ type Config struct {
 	// present on disk, else "" → builder.EnsureDefaults falls back to the
 	// host-arch build and the entrypoint falls back to Stage 3 discovery).
 	BundlesDir string
+
+	// LogRingLines is FF_LOG_RING_LINES, clamped to the supported 500..5000
+	// range. LogBuildOutput is FF_LOG_BUILD_OUTPUT: failure or always.
+	LogRingLines   int
+	LogBuildOutput string
 
 	// DHCP is the built-in DHCP/DNS/NAT gateway configuration (Head-Node
 	// Mode, docs/DHCP_GATEWAY.md). The gateway service is only constructed
@@ -73,6 +78,16 @@ const DefaultHTTPPort = "8080"
 // bundle tree (docs/PLANS/mixed-arch-pxe.md Track C).
 const DefaultBundlesDir = "/opt/fastfarm/bundles"
 
+const (
+	// DefaultLogRingLines and the supported bounds match the log API ceiling.
+	DefaultLogRingLines = logring.Capacity
+	MinLogRingLines     = 500
+	MaxLogRingLines     = 5000
+
+	DefaultLogBuildOutput = "failure"
+	LogBuildOutputAlways  = "always"
+)
+
 // LoadConfig reads the FastFarm environment variables and derives the data
 // layout paths. getenv is injectable for tests (nil → os.Getenv).
 func LoadConfig(getenv func(string) string) Config {
@@ -80,10 +95,12 @@ func LoadConfig(getenv func(string) string) Config {
 		getenv = os.Getenv
 	}
 	cfg := Config{
-		BindInterface: getenv("FF_BIND_INTERFACE"),
-		HTTPPort:      getenv("FF_HTTP_PORT"),
-		SSHPubkey:     getenv("FF_SSH_PUBKEY"),
-		DataDir:       getenv("FF_DATA_DIR"),
+		BindInterface:  getenv("FF_BIND_INTERFACE"),
+		HTTPPort:       getenv("FF_HTTP_PORT"),
+		SSHPubkey:      getenv("FF_SSH_PUBKEY"),
+		DataDir:        getenv("FF_DATA_DIR"),
+		LogRingLines:   parseLogRingLines(getenv("FF_LOG_RING_LINES")),
+		LogBuildOutput: parseLogBuildOutput(getenv("FF_LOG_BUILD_OUTPUT")),
 	}
 	if cfg.HTTPPort == "" {
 		cfg.HTTPPort = DefaultHTTPPort
@@ -101,6 +118,43 @@ func LoadConfig(getenv func(string) string) Config {
 	cfg.GitWorkDir = filepath.Join(cfg.DataDir, "gitsync")
 	cfg.DefaultImgDir = filepath.Join(cfg.ImageDir, "default")
 	return cfg
+}
+
+// parseLogRingLines resolves FF_LOG_RING_LINES. Malformed values retain the
+// default; integer values outside the API-supported range are clamped.
+func parseLogRingLines(value string) int {
+	if value == "" {
+		return DefaultLogRingLines
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(value))
+	if err != nil {
+		logf("fastfarm: warning: invalid FF_LOG_RING_LINES=%q; using %d", value, DefaultLogRingLines)
+		return DefaultLogRingLines
+	}
+	if n < MinLogRingLines {
+		logf("fastfarm: warning: FF_LOG_RING_LINES=%d below %d; clamping to %d", n, MinLogRingLines, MinLogRingLines)
+		return MinLogRingLines
+	}
+	if n > MaxLogRingLines {
+		logf("fastfarm: warning: FF_LOG_RING_LINES=%d above %d; clamping to %d", n, MaxLogRingLines, MaxLogRingLines)
+		return MaxLogRingLines
+	}
+	return n
+}
+
+// parseLogBuildOutput resolves FF_LOG_BUILD_OUTPUT without changing the
+// builder's failure-only default unless the operator explicitly opts in.
+func parseLogBuildOutput(value string) string {
+	mode := strings.ToLower(strings.TrimSpace(value))
+	switch mode {
+	case "", "failure":
+		return DefaultLogBuildOutput
+	case LogBuildOutputAlways:
+		return LogBuildOutputAlways
+	default:
+		logf("fastfarm: warning: invalid FF_LOG_BUILD_OUTPUT=%q; using %q", value, DefaultLogBuildOutput)
+		return DefaultLogBuildOutput
+	}
 }
 
 // statDir reports whether dir exists as a directory. Indirect so tests can
@@ -169,7 +223,7 @@ func parseDHCPConfig(getenv func(string) string, dataDir string) DHCPConfig {
 	if v := getenv("FF_DHCP_LEASE_TIME"); v != "" {
 		d, err := time.ParseDuration(v)
 		if err != nil || d <= 0 {
-			log.Printf("fastfarm: warning: invalid FF_DHCP_LEASE_TIME %q; using %s", v, dhcp.DefaultLeaseTime)
+			logf("fastfarm: warning: invalid FF_DHCP_LEASE_TIME %q; using %s", v, dhcp.DefaultLeaseTime)
 		} else {
 			gw.LeaseTime = d
 		}
@@ -198,7 +252,7 @@ func envBool(getenv func(string) string, key string, def bool) bool {
 	}
 	b, err := strconv.ParseBool(strings.TrimSpace(v))
 	if err != nil {
-		log.Printf("fastfarm: warning: invalid %s=%q; using %t", key, v, def)
+		logf("fastfarm: warning: invalid %s=%q; using %t", key, v, def)
 		return def
 	}
 	return b

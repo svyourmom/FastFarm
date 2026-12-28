@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -32,9 +35,51 @@ import (
 // transfers, git operations) after SIGINT/SIGTERM.
 const shutdownTimeout = 10 * time.Second
 
+// logPrefixWriter adapts dnsmasq's arbitrary byte writes to the stdlib
+// logger's line-oriented output. Complete lines are prefixed exactly once;
+// fragmented writes are reassembled and CRLF is normalized.
+type logPrefixWriter struct {
+	mu      sync.Mutex
+	partial []byte
+}
+
+// logf sanitizes complete command log messages, including errors returned by
+// subprocesses whose captured output may contain embedded newlines.
+func logf(format string, args ...any) {
+	log.Printf("%s", sanitizeDHCPLogLine(fmt.Sprintf(format, args...)))
+}
+
+// sanitizeDHCPLogLine removes terminal/control characters from dnsmasq output
+// before it enters the server log. Newlines are handled by Write as line
+// boundaries, so each resulting entry still has the dhcp: prefix.
+func sanitizeDHCPLogLine(value string) string {
+	return strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '\u0085' || r == '\u2028' || r == '\u2029' {
+			return -1
+		}
+		return r
+	}, value)
+}
+
+func (w *logPrefixWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.partial = append(w.partial, p...)
+	for {
+		i := bytes.IndexByte(w.partial, '\n')
+		if i < 0 {
+			break
+		}
+		line := strings.TrimSuffix(string(w.partial[:i]), "\r")
+		w.partial = append([]byte(nil), w.partial[i+1:]...)
+		logf("dhcp: %s", sanitizeDHCPLogLine(line))
+	}
+	return len(p), nil
+}
+
 func main() {
 	if err := run(); err != nil {
-		log.Fatalf("fastfarm: %v", err)
+		log.Fatalf("fastfarm: %s", sanitizeDHCPLogLine(err.Error()))
 	}
 }
 
@@ -48,6 +93,7 @@ func run() error {
 	log.SetOutput(io.MultiWriter(os.Stderr, logRing))
 
 	cfg := LoadConfig(nil)
+	logRing.SetCapacity(cfg.LogRingLines)
 	if !validPort(cfg.HTTPPort) {
 		return fmt.Errorf("invalid FF_HTTP_PORT %q", cfg.HTTPPort)
 	}
@@ -63,7 +109,7 @@ func run() error {
 	// payload still come up, and nodes simply fall back to their normal
 	// boot path.
 	if err := writeAutoexecScript(cfg.BootloaderDir, cfg.HTTPPort); err != nil {
-		log.Printf("fastfarm: warning: write %s: %v", pxe.AutoexecName, err)
+		logf("fastfarm: warning: write %s: %v", pxe.AutoexecName, err)
 	}
 
 	st, err := store.Open(cfg.DBPath)
@@ -82,7 +128,7 @@ func run() error {
 	}
 	defer func() {
 		if err := pluginsSvc.Close(); err != nil {
-			log.Printf("fastfarm: plugin shutdown: %v", err)
+			logf("fastfarm: plugin shutdown: %v", err)
 		}
 	}()
 
@@ -91,7 +137,7 @@ func run() error {
 	// the health payload reports what is known.
 	det, err := pxe.Detect(cfg.BindInterface)
 	if err != nil {
-		log.Printf("fastfarm: warning: interface auto-detection failed (%v); continuing degraded", err)
+		logf("fastfarm: warning: interface auto-detection failed (%v); continuing degraded", err)
 	}
 
 	// Built-in DHCP/DNS/NAT gateway (Head-Node Mode, docs/DHCP_GATEWAY.md):
@@ -108,13 +154,13 @@ func run() error {
 	// down on shutdown.
 	var dhcpSvc *dhcp.Service
 	if cfg.DHCP.Enabled {
-		dhcpSvc = dhcp.New(cfg.DHCP.Gateway, dhcp.Deps{Logs: logRing})
+		dhcpSvc = dhcp.New(cfg.DHCP.Gateway, dhcp.Deps{Logs: &logPrefixWriter{}})
 		if err := dhcpSvc.Start(ctx); err != nil {
 			return fmt.Errorf("dhcp gateway: %w", err)
 		}
 		defer func() {
 			if err := dhcpSvc.Close(); err != nil {
-				log.Printf("fastfarm: dhcp shutdown: %v", err)
+				logf("fastfarm: dhcp shutdown: %v", err)
 			}
 		}()
 	}
@@ -124,11 +170,11 @@ func run() error {
 	// instead of killing the appliance.
 	tftp := pxe.NewServer(pxe.Config{Addr: pxe.DefaultTFTPAddr, Root: cfg.BootloaderDir, EventBus: bus})
 	if err := tftp.Listen(); err != nil {
-		log.Printf("fastfarm: warning: TFTP not started: %v", err)
+		logf("fastfarm: warning: TFTP not started: %v", err)
 	} else {
 		go func() {
 			if err := tftp.Serve(); err != nil && !errors.Is(err, pxe.ErrServerClosed) {
-				log.Printf("fastfarm: tftp: %v", err)
+				logf("fastfarm: tftp: %v", err)
 			}
 		}()
 	}
@@ -198,6 +244,7 @@ func run() error {
 		builder.WithDataDir(cfg.ImageDir),
 		builder.WithDefaultSource(defaultImageSource),
 		builder.WithBundlesDir(cfg.BundlesDir),
+		builder.WithLogOutputAlways(cfg.LogBuildOutput == LogBuildOutputAlways),
 		builder.WithEventBus(bus),
 		builder.WithOnBuildComplete(func(img core.Image, status core.BuildStatus) {
 			switch status {
@@ -224,7 +271,7 @@ func run() error {
 		gitsync.WithOnSyncComplete(func(ctx context.Context, synced []core.Image) {
 			if srv != nil {
 				if err := srv.ResolvePendingPinsForImages(ctx, synced); err != nil {
-					log.Printf("api: resolve pending inventory pins after Git sync: %v", err)
+					logf("api: resolve pending inventory pins after Git sync: %v", err)
 				}
 				srv.ReconcilePendingBuilds(ctx)
 			}
@@ -267,10 +314,10 @@ func run() error {
 	if cfg.SSHPubkey != "" {
 		cur, err := st.GetSetting(ctx, core.SettingSSHPubkey)
 		if err != nil {
-			log.Printf("fastfarm: warning: read ssh_pubkey setting: %v", err)
+			logf("fastfarm: warning: read ssh_pubkey setting: %v", err)
 		} else if cur == "" {
 			if err := st.SetSetting(ctx, core.SettingSSHPubkey, cfg.SSHPubkey); err != nil {
-				log.Printf("fastfarm: warning: seed ssh_pubkey setting: %v", err)
+				logf("fastfarm: warning: seed ssh_pubkey setting: %v", err)
 			}
 		}
 	}
@@ -289,7 +336,7 @@ func run() error {
 	go func() {
 		imgs, err := imgBuilder.EnsureDefaults(ctx)
 		if err != nil {
-			log.Printf("fastfarm: warning: default images: %v", err)
+			logf("fastfarm: warning: default images: %v", err)
 			health.RecordError(fmt.Sprintf("default-image: %v", err))
 			return
 		}
@@ -302,26 +349,26 @@ func run() error {
 			case err == nil:
 				preExisted[img.ID] = true
 			case !errors.Is(err, sql.ErrNoRows):
-				log.Printf("fastfarm: warning: check existing default image %s: %v", img.ID, err)
+				logf("fastfarm: warning: check existing default image %s: %v", img.ID, err)
 			}
 		}
 		for _, img := range imgs {
 			if err := registerDefaultImage(ctx, st, img); err != nil {
-				log.Printf("fastfarm: warning: register default image: %v", err)
+				logf("fastfarm: warning: register default image: %v", err)
 				health.RecordError(fmt.Sprintf("default-image: %v", err))
 				continue
 			}
-			log.Printf("fastfarm: default image %q ready and registered (arch=%s)", img.Name, img.Arch)
+			logf("fastfarm: default image %q ready and registered (arch=%s)", img.Name, img.Arch)
 		}
 		if err := migrateLegacyDefaultImage(ctx, st, preExisted); err != nil {
-			log.Printf("fastfarm: warning: migrate legacy default image: %v", err)
+			logf("fastfarm: warning: migrate legacy default image: %v", err)
 			health.RecordError(fmt.Sprintf("default-image: %v", err))
 		}
 	}()
 
 	// Git sync poller + reconcile loop.
 	if err := git.Start(ctx); err != nil {
-		log.Printf("fastfarm: warning: git sync: %v", err)
+		logf("fastfarm: warning: git sync: %v", err)
 	}
 	defer git.Stop()
 
@@ -348,7 +395,7 @@ func run() error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutdownCtx); err != nil {
-			log.Printf("fastfarm: http shutdown: %v", err)
+			logf("fastfarm: http shutdown: %v", err)
 		}
 	}()
 
@@ -467,13 +514,13 @@ func migrateLegacyDefaultImage(ctx context.Context, st core.Store, preExisted ma
 	}
 	arch, ok := core.NormalizeArch(legacy.Arch)
 	if !ok {
-		log.Printf("fastfarm: warning: legacy default image arch %q is unsupported; leaving the row in place", legacy.Arch)
+		logf("fastfarm: warning: legacy default image arch %q is unsupported; leaving the row in place", legacy.Arch)
 		return nil
 	}
 	targetID := builder.DefaultImageIDForArch(arch)
 	if _, err := st.GetImageByID(ctx, targetID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			log.Printf("fastfarm: warning: legacy default image not migrated: %s is not registered", targetID)
+			logf("fastfarm: warning: legacy default image not migrated: %s is not registered", targetID)
 			return nil
 		}
 		return err
@@ -517,7 +564,7 @@ func migrateLegacyDefaultImage(ctx context.Context, st core.Store, preExisted ma
 	if err := st.DeleteImage(ctx, builder.DefaultImageID); err != nil {
 		return fmt.Errorf("store: delete legacy default row: %w", err)
 	}
-	log.Printf("fastfarm: migrated legacy default image %q to %q", builder.DefaultImageID, targetID)
+	logf("fastfarm: migrated legacy default image %q to %q", builder.DefaultImageID, targetID)
 	return nil
 }
 

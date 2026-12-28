@@ -4,7 +4,6 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"log"
 	"net/http"
 	"strings"
 
@@ -189,7 +188,7 @@ func (s *Server) handleRequestNodeReboot(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	msg := "in-band reboot requested for " + node.MAC + " (will execute on next heartbeat)"
-	log.Printf("boot: %s", msg)
+	logf("boot: %s", msg)
 	s.publish(core.Event{
 		Type:    core.EventBoot,
 		Time:    s.now(),
@@ -224,7 +223,7 @@ func (s *Server) handleCancelNodeReboot(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	if node.RebootRequested {
-		log.Printf("boot: canceled in-band reboot request for %s", node.MAC)
+		logf("boot: canceled in-band reboot request for %s", node.MAC)
 	}
 	dto, err := s.nodeDTO(ctx, *updated, true)
 	if err != nil {
@@ -263,6 +262,7 @@ func (s *Server) handleDeleteNode(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "%v", err)
 		return
 	}
+	s.clearNodeLogState(node.MAC)
 	if deletedTags != nil {
 		s.plugins.EmitNodeHookWithTags(plugins.HookNodeDeleted, *node, deletedTags)
 	} else {

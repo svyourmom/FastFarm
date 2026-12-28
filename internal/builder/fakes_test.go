@@ -119,15 +119,19 @@ type storePatch struct {
 type fakeStore struct {
 	core.Store
 
-	mu        sync.Mutex
-	patches   []storePatch
-	updateErr error
+	mu             sync.Mutex
+	patches        []storePatch
+	updateErr      error
+	readyUpdateErr error
 }
 
 // UpdateImageBuild implements core.Store.
 func (s *fakeStore) UpdateImageBuild(_ context.Context, id string, patch core.ImageBuildPatch) (*core.Image, error) {
 	if s.updateErr != nil {
 		return nil, s.updateErr
+	}
+	if s.readyUpdateErr != nil && patch.Status != nil && *patch.Status == core.BuildReady {
+		return nil, s.readyUpdateErr
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()

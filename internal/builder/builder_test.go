@@ -318,6 +318,59 @@ func TestBuildMissingRowSurfacesErrNoRows(t *testing.T) {
 	}
 }
 
+func TestBuildLogsFailureWhenInitialStatusUpdateFails(t *testing.T) {
+	logBuf := captureLog(t)
+	cause := errors.New("store unavailable")
+	b := newTestBuilder(t, &fakeStore{updateErr: cause}, &fakeRunner{})
+	err := b.Build(context.Background(), testImage(), nil)
+	if !errors.Is(err, cause) {
+		t.Fatalf("Build error = %v, want store cause", err)
+	}
+	if got := logBuf.String(); !strings.Contains(got, "build img1: failed") || !strings.Contains(got, cause.Error()) {
+		t.Fatalf("failed lifecycle log missing store error: %q", got)
+	}
+}
+
+func TestBuildFailureLogSanitizesMetadata(t *testing.T) {
+	logBuf := captureLog(t)
+	cause := errors.New("store unavailable\r\napi: forged")
+	img := testImage()
+	img.OCIRef = "alpine:latest\r\napi: forged-source"
+	b := newTestBuilder(t, &fakeStore{updateErr: cause}, &fakeRunner{})
+	if err := b.Build(context.Background(), img, nil); !errors.Is(err, cause) {
+		t.Fatalf("Build error = %v, want store cause", err)
+	}
+	got := logBuf.String()
+	for _, injected := range []string{"\napi: forged", "\r"} {
+		if strings.Contains(got, injected) {
+			t.Errorf("build log contains injected metadata %q: %q", injected, got)
+		}
+	}
+	if !strings.Contains(got, "build img1: failed") || !strings.Contains(got, "store unavailableapi: forged") {
+		t.Fatalf("failed lifecycle log missing sanitized error: %q", got)
+	}
+}
+
+func TestBuildFinalReadyUpdateFailureUsesFailedTransition(t *testing.T) {
+	cause := errors.New("ready bookkeeping unavailable")
+	store := &fakeStore{readyUpdateErr: cause}
+	var terminal []core.BuildStatus
+	b := newTestBuilder(t, store, &fakeRunner{fn: scriptOCIPull(t)},
+		WithOnBuildComplete(func(_ core.Image, status core.BuildStatus) {
+			terminal = append(terminal, status)
+		}),
+	)
+	if err := b.Build(context.Background(), testImage(), nil); !errors.Is(err, cause) {
+		t.Fatalf("Build error = %v, want ready bookkeeping cause", err)
+	}
+	if got := store.statuses(); len(got) != 2 || got[0] != core.BuildBuilding || got[1] != core.BuildFailed {
+		t.Fatalf("build statuses = %v, want [building failed]", got)
+	}
+	if len(terminal) != 1 || terminal[0] != core.BuildFailed {
+		t.Fatalf("terminal callbacks = %v, want [failed]", terminal)
+	}
+}
+
 func TestBuildCancellationBeforeSwap(t *testing.T) {
 	store := &fakeStore{}
 	ctx, cancel := context.WithCancel(context.Background())

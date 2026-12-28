@@ -101,6 +101,39 @@ func TestEviction(t *testing.T) {
 	}
 }
 
+func TestCapacityConfiguration(t *testing.T) {
+	r := NewWithCapacity(3)
+	writeLines(t, r, 4)
+	lines, _, evicted := r.After(0, 10)
+	if len(lines) != 3 || lines[0].Seq != 2 || evicted != 1 {
+		t.Fatalf("NewWithCapacity(3): lines=%+v evicted=%d, want seqs 2..4 and one eviction", lines, evicted)
+	}
+
+	r.SetCapacity(2)
+	lines, _, evicted = r.After(0, 10)
+	if len(lines) != 2 || lines[0].Seq != 3 || lines[1].Seq != 4 || evicted != 2 {
+		t.Fatalf("SetCapacity(2): lines=%+v evicted=%d, want seqs 3..4 and two evictions", lines, evicted)
+	}
+
+	r.SetCapacity(0)
+	writeLines(t, r, Capacity-1)
+	lines, _, evicted = r.After(0, Capacity+1)
+	if len(lines) != Capacity || evicted != 3 {
+		t.Fatalf("SetCapacity(0): retained=%d evicted=%d, want default capacity and three total evictions", len(lines), evicted)
+	}
+}
+
+func TestNewWithCapacityDefaults(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		r := NewWithCapacity(n)
+		writeLines(t, r, Capacity+1)
+		lines, _, evicted := r.After(0, Capacity+1)
+		if len(lines) != Capacity || evicted != 1 {
+			t.Errorf("NewWithCapacity(%d): retained=%d evicted=%d, want default capacity", n, len(lines), evicted)
+		}
+	}
+}
+
 func TestAfterNoCursorReturnsNewestWindow(t *testing.T) {
 	r := New()
 	writeLines(t, r, 10)

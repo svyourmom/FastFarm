@@ -43,8 +43,8 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 52 {
-		t.Fatalf("parsed %d server routes, want 52 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 53 {
+		t.Fatalf("parsed %d server routes, want 53 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {
@@ -81,6 +81,7 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 		"POST /api/v1/checkin":                     true,
 		"POST /api/v1/plugins/register":            true, // companion startup registration + heartbeat
 		"POST /api/v1/nodes/{}/ready":              true,
+		"POST /api/v1/nodes/{}/logs":               true, // node agent log ingest (unified container logging)
 		"GET /api/v1/nodes/{}/cluster-config":      true, // k8s agent post-boot fetch (clustering Slice A, D2)
 		"GET /api/v1/nodes/{}/time-config":         true, // node agent boot-time time config fetch (§9.8)
 		"POST /api/v1/clusters/{}/kubeconfig":      true, // CP agent kubeconfig upload (clustering Slice A, D7)

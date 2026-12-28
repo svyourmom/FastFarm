@@ -60,7 +60,7 @@ Fixed `220px` width on desktop. Items in exact order:
 3. **Inventory** (`/inventory`) — Detailed hardware inventory & node actions.
 4. **PXE** (`/pxe`) — PXE health, counters, Router DHCP Settings card, and the optional Head-Node Mode gateway panel (`FF_DHCP_ENABLED=true`, §4.4).
 5. **Clustering** (`/clustering`) — Kubernetes (k3s) cluster bootstrapping: create clusters, assign control-plane/worker nodes, watch formation, download kubeconfig (Slice A, [KUBERNETES.md](./KUBERNETES.md)).
-6. **Logs** (`/logs`) — Live server-log tail for lightweight troubleshooting & tuning: bounded in-memory ring buffer served via `GET /api/v1/logs`, polled auto-tail with pause/resume, substring filter, and copy/download of the visible lines.
+6. **Logs** (`/logs`) — Live server-log tail for lightweight troubleshooting & tuning: bounded in-memory ring buffer served via `GET /api/v1/logs`, polled auto-tail with pause/resume, source filter chips layered with substring filter, and copy/download of the visible lines.
 7. **Time** (`/time`) — Cluster time source of truth, per-node clock skew telemetry, stateless NTP settings, and an opt-in (off by default) control to sync bare-metal BIOS/UEFI RTCs (DESIGN_SPEC §9.5).
 - *(v2 Roadmap)*: **Log Export Setup** (on the Logs page) — export the server-log buffer as filtered downloads (NDJSON / CSV / plain text) and configure continuous shipping to an external destination (e.g. syslog or HTTP webhook endpoint).
 - **Footer Indicator**: Live SSE stream status (`SSE: Live` green dot, or `Reconnecting...` amber dot with auto-backoff).
@@ -279,11 +279,12 @@ Build status and queue badges (Image Management):
 
 ### 4.6 Logs (`/logs`)
 
-**Layout**: Full-width monospace server log console backed by `GET /api/v1/logs` (bounded in-memory ring buffer tee'd from Go's stdlib `log` output, capturing TFTP `RRQ`/`OACK`, HTTP boot/checkin/ready logs, and `buildah`/`skopeo`/`mksquashfs` build output).
+**Layout**: Full-width monospace server log console backed by `GET /api/v1/logs` (bounded in-memory ring buffer tee'd from Go's stdlib `log` output, capturing TFTP `RRQ`/`OACK`, HTTP boot/checkin/ready logs, build output, cluster/node agents, Git sync, DHCP, plugins, and API errors). The client buffer retains up to 5,000 lines.
 
 - **Toolbar Controls**:
   - Live poll indicator (`Tailing · 2s`) with `Pause / Resume` toggle
-  - Substring filter input (filters visible lines client-side and shows `N of M lines` count)
+  - Source chips: `All`, `boot`, `tftp`, `build`, `cluster`, `node`, `gitsync`, `dhcp`, `plugins`, and `api`. Matching ignores an optional leading Go timestamp; `build` also includes `builder:` and `default-image:`, and `node` includes `node[` lines.
+  - Substring filter input, ANDed with the selected source chip and showing `N of M lines` count
   - `Copy` and `Download (.log)` actions for the visible filtered output
 - **v2 Roadmap**: Filtered NDJSON/CSV export and continuous external log shipping (syslog / HTTP webhook).
 
