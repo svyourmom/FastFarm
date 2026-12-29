@@ -1,6 +1,6 @@
 # Plan: Unified Clustering Node Picker & Inventory Multi-Select Bulk Operations
 
-> **Status**: 📝 **Proposed (Live-Code Audited)** — awaiting review before implementation.
+> **Status**: ✅ **Implemented & Merged** (`cb27223` on `main`, Heavy CI + Playwright green) — `/clustering` multi-select picker and inline/bulk **Reboot OS** verified live on 5-VM Proxmox rig; `/inventory` bulk action bar + `disabled → discovering` fix covered by Playwright E2E.
 > **Related**: [docs/PLANS/kubernetes-clustering.md](./kubernetes-clustering.md), [docs/PLANS/kubernetes-gpu-operators.md](./kubernetes-gpu-operators.md), [docs/PLANS/in-band-reboot-and-ready-sync.md](./in-band-reboot-and-ready-sync.md), [docs/UI_LAYOUT.md §4.3 & §4.5](../UI_LAYOUT.md)
 > **Scope**:
 > - **FastFarm repo** (`e2e/cluster-picker-and-inventory-bulk`):

@@ -1,6 +1,6 @@
 # Plan: Unified Container Logging (Image Builds, Clustering, Node Agent Logs & Server Subsystems)
 
-> **Status**: 📝 **Proposed (Rev 2 — Live-Code Audited)** — awaiting external review before implementation.
+> **Status**: ✅ **Implemented & Live-Verified** (`29cee38` + hardening `47a13bf` on `main`; Track D synced in `svyourmom/fastfarm-images` `6916bbe`) — Heavy CI green and verified live during a 5-node k3s + NVIDIA GPU Operator bring-up (`cluster:`, `node[<mac>] k8s-agent:`, and deduplicated `gpu_capacity=0->1` logs visible in container logs and `/logs`).
 > **Related**: [docs/PLANS/logs-page.md](./logs-page.md), [docs/PLANS/k8s-readiness-and-path-fix.md](./k8s-readiness-and-path-fix.md), [docs/WORK_PLAN.md §5](../WORK_PLAN.md#5-how-to-execute-changes-modern-agent-workflow)
 > **Scope**:
 > - **FastFarm repo** (`e2e/unified-container-logging`):

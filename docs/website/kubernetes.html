@@ -226,6 +226,10 @@ kubectl logs rocm-smoke</code></pre>
     <td>The node has a Pascal/Volta GPU — the <code>580-open</code> driver only supports Turing and newer. Rebuild <code>k8s-nvidia-x86_64</code> with <code>--build-arg FF_NVIDIA_FLAVOR=580</code> (see the fastfarm-images README).</td>
   </tr>
   <tr>
+    <td><code>nvidia-cuda-validator</code> fails with <code>vectorAdd: CPU ISA level is lower than required</code> (exit <code>127</code>)</td>
+    <td>On KVM/Proxmox GPU-passthrough VMs, the default <code>kvm64</code> virtual CPU (x86-64-v1) lacks instructions required by modern CUDA binaries. Switch the VM CPU type to <code>host</code> (e.g., <code>qm set &lt;vmid&gt; --cpu host</code>) and stop/start the VM so QEMU relaunches with host CPU flags.</td>
+  </tr>
+  <tr>
     <td>AMD operator <code>degraded</code>, webhooks crashloop</td>
     <td><code>cert-manager</code> is still installing — FastFarm auto-renders it as a prerequisite; wait for <code>fastfarm-cert-manager</code> to be ready, then AMD reconciles.</td>
   </tr>
@@ -287,7 +291,7 @@ ARG FF_K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec
   <tr><td><code>POST /api/v1/clusters/{id}/addons/status?mac=</code></td><td><em>Node-facing</em> — CP agent report (per-add-on status, message, allocatable GPU capacity)</td></tr>
 </table>
 
-<p class="meta">Adapted for this site from the project's <code>docs/KUBERNETES.md</code> (Slice A + Slice B GPU operators). Live-hardware verification for these slices is still in progress; the execution plans live in <code>docs/PLANS/kubernetes-clustering.md</code> and <code>docs/PLANS/kubernetes-gpu-operators.md</code> in the repository.</p>
+<p class="meta">Adapted for this site from the project's <code>docs/KUBERNETES.md</code> (Slice A + Slice B GPU operators). Slice A k3s cluster formation and the Slice B NVIDIA CUDA path are live-verified on a 5-node Proxmox + RTX 3070 cluster; AMD ROCm live-hardware verification remains open. Execution plans live in <code>docs/PLANS/kubernetes-clustering.md</code> and <code>docs/PLANS/kubernetes-gpu-operators.md</code> in the repository.</p>
 
 </main>
 
