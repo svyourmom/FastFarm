@@ -60,24 +60,25 @@ import { relTime } from '../lib/format';
 
 /** §3-style cluster status tokens (D6 statuses; UI renders, never computes). */
 const CLUSTER_COLORS: Record<ClusterStatus, string> = {
-  provisioning: '#D97706', // amber-600 — no members or CP not online
-  forming: '#2563EB', // blue-600 — CP online, workers still joining
-  ready: '#16A34A', // green-600 — CP online + every worker online
+  provisioning: 'var(--status-provisioning)', // no members or CP not online
+  forming: 'var(--status-info)', // CP online, workers still joining
+  ready: 'var(--status-online)', // CP online + every worker online
 };
 
 function ClusterStatusBadge({ status }: { status: ClusterStatus }) {
+  const color = CLUSTER_COLORS[status];
   return (
     <span
       className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
       style={{
-        color: CLUSTER_COLORS[status],
-        borderColor: `${CLUSTER_COLORS[status]}55`,
-        background: `${CLUSTER_COLORS[status]}14`,
+        color,
+        borderColor: `color-mix(in srgb, ${color} 35%, transparent)`,
+        background: `color-mix(in srgb, ${color} 12%, transparent)`,
       }}
     >
       <span
         className={`inline-block size-1.5 rounded-full ${status === 'forming' ? 'ff-pulse' : ''}`}
-        style={{ background: CLUSTER_COLORS[status] }}
+        style={{ background: color }}
       />
       {status}
     </span>
@@ -103,26 +104,27 @@ function RoleBadge({ role }: { role: ClusterRole }) {
 
 /** Add-on status tokens (core.AddonStatus; the CP agent reports, UI renders). */
 const ADDON_STATUS_COLORS: Record<AddonStatus, string> = {
-  disabled: '#64748B', // slate-500 — off
-  pending: '#D97706', // amber-600 — config changed, agent has not synced yet
-  installing: '#2563EB', // blue-600 — HelmChart released but not Available
-  ready: '#16A34A', // green-600 — operator Available + GPUs allocatable
-  degraded: '#DC2626', // red-600 — install/reconcile failure (message explains)
+  disabled: 'var(--status-offline)', // off
+  pending: 'var(--status-provisioning)', // config changed, agent has not synced yet
+  installing: 'var(--status-info)', // HelmChart released but not Available
+  ready: 'var(--status-online)', // operator Available + GPUs allocatable
+  degraded: 'var(--status-danger)', // install/reconcile failure (message explains)
 };
 
 function AddonStatusPill({ status }: { status: AddonStatus }) {
+  const color = ADDON_STATUS_COLORS[status];
   return (
     <span
       className="inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[11px] font-semibold"
       style={{
-        color: ADDON_STATUS_COLORS[status],
-        borderColor: `${ADDON_STATUS_COLORS[status]}55`,
-        background: `${ADDON_STATUS_COLORS[status]}14`,
+        color,
+        borderColor: `color-mix(in srgb, ${color} 35%, transparent)`,
+        background: `color-mix(in srgb, ${color} 12%, transparent)`,
       }}
     >
       <span
         className={`inline-block size-1.5 rounded-full ${status === 'installing' || status === 'pending' ? 'ff-pulse' : ''}`}
-        style={{ background: ADDON_STATUS_COLORS[status] }}
+        style={{ background: color }}
       />
       {status}
     </span>

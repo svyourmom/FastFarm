@@ -68,11 +68,11 @@ function NavItems({ onNavigate }: { onNavigate?: () => void }) {
 function Brand() {
   return (
     <div className="flex h-14 items-center gap-2.5 border-b border-slate-800 px-4">
-      <span className="flex size-7 items-center justify-center rounded-lg bg-green-600/15 text-green-400 ring-1 ring-green-600/40">
+      <span className="flex size-7 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-400 ring-1 ring-cyan-500/30">
         <IconServer />
       </span>
       <div className="leading-tight">
-        <div className="text-sm font-bold tracking-tight text-slate-100">FastFarm</div>
+        <div className="font-heading text-base font-bold tracking-tight text-slate-100">FastFarm</div>
         <div className="text-[10px] text-slate-500">PXE · Images · Inventory</div>
       </div>
     </div>
@@ -107,7 +107,7 @@ export function Sidebar() {
   return (
     <>
       {/* Desktop column */}
-      <aside className="hidden w-[220px] shrink-0 flex-col border-r border-slate-800 bg-slate-950 md:flex">
+      <aside className="hidden w-[220px] shrink-0 flex-col border-r border-slate-800 bg-slate-900 md:flex">
         <Brand />
         <NavItems />
         <StreamFooter />
@@ -127,7 +127,7 @@ export function Sidebar() {
       {open && (
         <div className="fixed inset-0 z-50 md:hidden" role="dialog" aria-modal="true">
           <div className="absolute inset-0 bg-black/60" onClick={() => setOpen(false)} />
-          <aside className="absolute inset-y-0 left-0 flex w-64 flex-col border-r border-slate-800 bg-slate-950 shadow-2xl">
+          <aside className="absolute inset-y-0 left-0 flex w-64 flex-col border-r border-slate-800 bg-slate-900 shadow-2xl">
             <div className="flex items-center justify-between pr-2">
               <Brand />
               <button

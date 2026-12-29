@@ -1212,4 +1212,29 @@ nodes:
       for (const id of nodeIDs) await request.delete(`/api/v1/nodes/${id}`).catch(() => undefined);
     }
   });
+
+  test('Theme toggle switches University Workbench light and dark modes and persists', async ({ page }) => {
+    const errs = trackErrors(page);
+    await page.goto('/');
+
+    const toggle = page.getByRole('button', { name: /Switch to (dark|light) mode/ });
+    await expect(toggle).toBeVisible();
+
+    const firstLabel = (await toggle.textContent())?.trim();
+    const expectedNextMode = firstLabel === 'Dark' ? 'dark' : 'light';
+
+    await toggle.click();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mode)).toBe(expectedNextMode);
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('ff-theme'))).toBe(expectedNextMode);
+
+    await page.reload();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mode)).toBe(expectedNextMode);
+
+    const expectedSecondMode = expectedNextMode === 'dark' ? 'light' : 'dark';
+    await page.getByRole('button', { name: /Switch to (dark|light) mode/ }).click();
+    await expect.poll(() => page.evaluate(() => document.documentElement.dataset.mode)).toBe(expectedSecondMode);
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('ff-theme'))).toBe(expectedSecondMode);
+
+    errs.assertClean();
+  });
 });

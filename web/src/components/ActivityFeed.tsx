@@ -14,14 +14,14 @@ import { clockTime, relTime } from '../lib/format';
 import { IconPause, IconPlay } from './Icons';
 
 const TYPE_COLORS: Record<EventType, string> = {
-  tftp: '#38bdf8',
-  discovery: '#2563EB',
-  checkin: '#a78bfa',
-  boot: '#D97706',
-  online: '#16A34A',
-  offline: '#6B7280',
-  build: '#06b6d4',
-  error: '#DC2626',
+  tftp: 'var(--accent)',
+  discovery: 'var(--status-info)',
+  checkin: 'var(--color-violet-300)',
+  boot: 'var(--status-provisioning)',
+  online: 'var(--status-online)',
+  offline: 'var(--status-offline)',
+  build: 'var(--accent)',
+  error: 'var(--status-danger)',
 };
 
 /** Cap rendered rows for DOM performance (ring still holds 200). */
@@ -37,9 +37,9 @@ const FILTERS: Array<{ id: LevelFilter; label: string }> = [
 const PXE_TYPES: ReadonlySet<EventType> = new Set(['tftp', 'discovery', 'checkin', 'boot', 'online', 'offline']);
 
 const STATUS_DOT: Record<string, string> = {
-  open: '#16A34A',
-  connecting: '#D97706',
-  reconnecting: '#DC2626',
+  open: 'var(--status-online)',
+  connecting: 'var(--status-provisioning)',
+  reconnecting: 'var(--status-danger)',
 };
 
 export function ActivityFeed({ compact = false }: { compact?: boolean }) {
@@ -78,7 +78,7 @@ export function ActivityFeed({ compact = false }: { compact?: boolean }) {
       <header className="flex items-center gap-2 border-b border-slate-800 px-3 py-2">
         <span
           className="inline-block size-2 rounded-full ff-pulse"
-          style={{ backgroundColor: STATUS_DOT[status] ?? '#6B7280' }}
+          style={{ backgroundColor: STATUS_DOT[status] ?? 'var(--status-offline)' }}
           aria-hidden
         />
         <h2 className="text-xs font-semibold tracking-wide text-slate-300 uppercase">

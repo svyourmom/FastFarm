@@ -83,14 +83,14 @@ export function DashboardPage() {
       <div className="flex min-w-0 flex-col gap-4">
         {/* Stat tiles */}
         <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-          <Stat label="Nodes Online" value={String(online)} sub={`of ${nodes.length} known`} tone={online > 0 ? '#16A34A' : undefined} />
-          <Stat label="Provisioning" value={String(booting)} sub="booting / discovering" tone={booting > 0 ? '#D97706' : undefined} />
+          <Stat label="Nodes Online" value={String(online)} sub={`of ${nodes.length} known`} tone={online > 0 ? 'var(--status-online)' : undefined} />
+          <Stat label="Provisioning" value={String(booting)} sub="booting / discovering" tone={booting > 0 ? 'var(--status-provisioning)' : undefined} />
           <Stat label="Images Ready" value={`${readyImages}/${images.length}`} sub="build statuses on /images" />
           <Stat
             label="PXE Server"
             value={health?.ip_address ?? '…'}
             sub={health ? `${health.interface} · TFTP ${health.tftp.state}` : 'checking'}
-            tone={health?.tftp.state === 'listening' ? '#16A34A' : health ? '#DC2626' : undefined}
+            tone={health?.tftp.state === 'listening' ? 'var(--status-online)' : health ? 'var(--status-danger)' : undefined}
           />
         </div>
 

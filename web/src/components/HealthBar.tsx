@@ -11,6 +11,7 @@ import { Link, useNavigate } from 'react-router-dom';
 import { getSettings, pxeHealth, updateSettings } from '../api/client';
 import { useQuery } from '../hooks/useQuery';
 import { keyLabel } from '../lib/format';
+import { useTheme } from '../lib/theme';
 import { ServiceStatusBadge } from './StatusBadge';
 import { toast } from './Toast';
 
@@ -22,7 +23,7 @@ function Ok({ ok, label }: { ok: boolean; label: string }) {
     <span className="inline-flex items-center gap-1">
       <span
         className="inline-block size-1.5 rounded-full"
-        style={{ backgroundColor: ok ? '#16A34A' : '#DC2626' }}
+        style={{ backgroundColor: ok ? 'var(--status-online)' : 'var(--status-danger)' }}
         aria-hidden
       />
       {label}
@@ -114,13 +115,27 @@ function SshKeyControl({ pubkey, onSaved }: { pubkey: string; onSaved: (k: strin
 
 export function HealthBar() {
   const navigate = useNavigate();
+  const { mode, toggle: toggleTheme } = useTheme();
   const { data: health } = useQuery(pxeHealth, [], { pollMs: 15_000 });
   const { data: settings, refresh: refreshSettings } = useQuery(getSettings, [], { pollMs: 15_000 });
 
+  const themeToggle = (
+    <button
+      type="button"
+      onClick={toggleTheme}
+      aria-pressed={mode === 'dark'}
+      aria-label={mode === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+      className="rounded-md border border-slate-700 bg-slate-800 px-2 py-1 text-[11px] font-medium text-slate-300 transition-colors hover:border-cyan-500 hover:text-cyan-300"
+    >
+      {mode === 'dark' ? 'Light' : 'Dark'}
+    </button>
+  );
+
   if (!health) {
     return (
-      <div className="flex h-10 shrink-0 items-center border-b border-slate-800 bg-slate-950 px-4">
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-slate-800 bg-slate-900 px-4">
         <span className="text-xs text-slate-500">Checking PXE services…</span>
+        {themeToggle}
       </div>
     );
   }
@@ -128,7 +143,7 @@ export function HealthBar() {
   const goPxe = () => navigate('/pxe');
 
   return (
-    <header className="flex h-10 shrink-0 items-center gap-2 border-b border-slate-800 bg-slate-950 px-3 whitespace-nowrap">
+    <header className="flex h-10 shrink-0 items-center gap-2 border-b border-slate-800 bg-slate-900 px-3 whitespace-nowrap">
       {/* Only the pills scroll on narrow screens. The overflow container must not
           wrap the SSH control: an overflow-x-auto ancestor computes overflow-y to
           auto and clips the popover's absolutely-positioned box away (it rendered
@@ -169,6 +184,7 @@ export function HealthBar() {
         >
           PXE Details →
         </Link>
+        {themeToggle}
       </div>
     </header>
   );

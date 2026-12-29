@@ -1,6 +1,221 @@
 @import "tailwindcss";
 
-/* FastFarm ops-dashboard dark theme (docs/UI_LAYOUT.md §1: high signal-to-noise). */
+/* FastFarm Shared Design Tokens — University Workbench
+   Mirrors docs/website/css/style.css verbatim; follows OS prefers-color-scheme
+   by default and respects explicit [data-mode="light"|"dark"] overrides. */
+
+:root {
+  color-scheme: light;
+  --bg-page: #FBF8F3;
+  --bg-surface: #FFFFFF;
+  --bg-subtle: #F3EDE2;
+  --text-primary: #1C1F22;
+  --text-secondary: #57534E;
+  --border: #DFD7C8;
+  --accent: #0F766E;
+  --accent-soft: #CCFBF1;
+  --status-online: #15803D;
+  --status-provisioning: #B45309;
+  --status-offline: #57534E;
+  --status-info: #1D4ED8;
+  --status-danger: #B91C1C;
+  --font-heading: 'Newsreader', Georgia, serif;
+  --font-body: 'Inter', system-ui, sans-serif;
+  --font-mono: 'JetBrains Mono', ui-monospace, monospace;
+  --radius: 6px;
+
+  /* Tailwind v4 semantic palette remap (Light — Warm Paper) */
+  --font-sans: var(--font-body);
+  --color-slate-950: #FBF8F3;
+  --color-slate-900: #FFFFFF;
+  --color-slate-800: #ECE5D8;
+  --color-slate-700: #D8CEBC;
+  --color-slate-600: #78716C;
+  --color-slate-500: #57534E;
+  --color-slate-400: #57534E;
+  --color-slate-300: #3A3734;
+  --color-slate-200: #1C1F22;
+  --color-slate-100: #1C1F22;
+
+  --color-cyan-950: #CCFBF1;
+  --color-cyan-900: #99F6E4;
+  --color-cyan-700: #0F766E;
+  --color-cyan-600: #0F766E;
+  --color-cyan-500: #115E59;
+  --color-cyan-400: #0F766E;
+  --color-cyan-300: #0F766E;
+  --color-cyan-200: #115E59;
+
+  --color-green-950: #DCFCE7;
+  --color-green-900: #BBF7D0;
+  --color-green-700: #15803D;
+  --color-green-600: #15803D;
+  --color-green-500: #16A34A;
+  --color-green-400: #15803D;
+  --color-green-300: #15803D;
+  --color-green-200: #14532D;
+
+  --color-amber-950: #FEF3C7;
+  --color-amber-900: #FDE68A;
+  --color-amber-700: #B45309;
+  --color-amber-600: #B45309;
+  --color-amber-500: #D97706;
+  --color-amber-400: #B45309;
+  --color-amber-300: #92400E;
+  --color-amber-200: #92400E;
+
+  --color-red-950: #FEE2E2;
+  --color-red-900: #FECACA;
+  --color-red-700: #B91C1C;
+  --color-red-600: #DC2626;
+  --color-red-500: #B91C1C;
+  --color-red-400: #B91C1C;
+  --color-red-300: #991B1B;
+  --color-red-200: #7F1D1D;
+
+  --color-blue-400: #1D4ED8;
+  --color-blue-300: #1D4ED8;
+  --color-violet-300: #6D28D9;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-mode="light"]):not([data-theme="light"]) {
+    color-scheme: dark;
+    --bg-page: #1C1F22;
+    --bg-surface: #24282C;
+    --bg-subtle: #2C3136;
+    --text-primary: #F5F2EB;
+    --text-secondary: #A8A29E;
+    --border: #383E44;
+    --accent: #14B8A6;
+    --accent-soft: rgba(20, 184, 166, 0.15);
+    --status-online: #4ADE80;
+    --status-provisioning: #FBBF24;
+    --status-offline: #A8A29E;
+    --status-info: #60A5FA;
+    --status-danger: #F87171;
+
+    --color-slate-950: #1C1F22;
+    --color-slate-900: #24282C;
+    --color-slate-800: #2C3136;
+    --color-slate-700: #383E44;
+    --color-slate-600: #6B6661;
+    --color-slate-500: #8D8781;
+    --color-slate-400: #A8A29E;
+    --color-slate-300: #D6D2CA;
+    --color-slate-200: #ECE8E1;
+    --color-slate-100: #F5F2EB;
+
+    --color-cyan-950: #132C2B;
+    --color-cyan-900: #15403E;
+    --color-cyan-700: #0F766E;
+    --color-cyan-600: #0F766E;
+    --color-cyan-500: #14B8A6;
+    --color-cyan-400: #14B8A6;
+    --color-cyan-300: #2DD4BF;
+    --color-cyan-200: #99F6E4;
+
+    --color-green-950: #132A1C;
+    --color-green-900: #164026;
+    --color-green-700: #15803D;
+    --color-green-600: #16A34A;
+    --color-green-500: #22C55E;
+    --color-green-400: #4ADE80;
+    --color-green-300: #86EFAC;
+    --color-green-200: #BBF7D0;
+
+    --color-amber-950: #2E2312;
+    --color-amber-900: #473415;
+    --color-amber-700: #B45309;
+    --color-amber-600: #D97706;
+    --color-amber-500: #F59E0B;
+    --color-amber-400: #FBBF24;
+    --color-amber-300: #FCD34D;
+    --color-amber-200: #FDE68A;
+
+    --color-red-950: #331719;
+    --color-red-900: #4F1F23;
+    --color-red-700: #B91C1C;
+    --color-red-600: #DC2626;
+    --color-red-500: #EF4444;
+    --color-red-400: #F87171;
+    --color-red-300: #FCA5A5;
+    --color-red-200: #FECACA;
+
+    --color-blue-400: #60A5FA;
+    --color-blue-300: #93C5FD;
+    --color-violet-300: #C4B5FD;
+  }
+}
+
+[data-mode="dark"],
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg-page: #1C1F22;
+  --bg-surface: #24282C;
+  --bg-subtle: #2C3136;
+  --text-primary: #F5F2EB;
+  --text-secondary: #A8A29E;
+  --border: #383E44;
+  --accent: #14B8A6;
+  --accent-soft: rgba(20, 184, 166, 0.15);
+  --status-online: #4ADE80;
+  --status-provisioning: #FBBF24;
+  --status-offline: #A8A29E;
+  --status-info: #60A5FA;
+  --status-danger: #F87171;
+
+  --color-slate-950: #1C1F22;
+  --color-slate-900: #24282C;
+  --color-slate-800: #2C3136;
+  --color-slate-700: #383E44;
+  --color-slate-600: #6B6661;
+  --color-slate-500: #8D8781;
+  --color-slate-400: #A8A29E;
+  --color-slate-300: #D6D2CA;
+  --color-slate-200: #ECE8E1;
+  --color-slate-100: #F5F2EB;
+
+  --color-cyan-950: #132C2B;
+  --color-cyan-900: #15403E;
+  --color-cyan-700: #0F766E;
+  --color-cyan-600: #0F766E;
+  --color-cyan-500: #14B8A6;
+  --color-cyan-400: #14B8A6;
+  --color-cyan-300: #2DD4BF;
+  --color-cyan-200: #99F6E4;
+
+  --color-green-950: #132A1C;
+  --color-green-900: #164026;
+  --color-green-700: #15803D;
+  --color-green-600: #16A34A;
+  --color-green-500: #22C55E;
+  --color-green-400: #4ADE80;
+  --color-green-300: #86EFAC;
+  --color-green-200: #BBF7D0;
+
+  --color-amber-950: #2E2312;
+  --color-amber-900: #473415;
+  --color-amber-700: #B45309;
+  --color-amber-600: #D97706;
+  --color-amber-500: #F59E0B;
+  --color-amber-400: #FBBF24;
+  --color-amber-300: #FCD34D;
+  --color-amber-200: #FDE68A;
+
+  --color-red-950: #331719;
+  --color-red-900: #4F1F23;
+  --color-red-700: #B91C1C;
+  --color-red-600: #DC2626;
+  --color-red-500: #EF4444;
+  --color-red-400: #F87171;
+  --color-red-300: #FCA5A5;
+  --color-red-200: #FECACA;
+
+  --color-blue-400: #60A5FA;
+  --color-blue-300: #93C5FD;
+  --color-violet-300: #C4B5FD;
+}
 
 html,
 body,
@@ -9,30 +224,34 @@ body,
 }
 
 body {
-  background-color: #020617; /* slate-950 */
-  color: #e2e8f0; /* slate-200 */
+  background-color: var(--bg-page);
+  color: var(--text-primary);
   -webkit-font-smoothing: antialiased;
-  font-family:
-    ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-family: var(--font-body);
+}
+
+h1,
+.font-heading {
+  font-family: var(--font-heading);
 }
 
 code,
 pre,
 .font-mono {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
+  font-family: var(--font-mono);
 }
 
 /* Slim scrollbars for feed/log/drawer panels. */
 * {
   scrollbar-width: thin;
-  scrollbar-color: #334155 transparent;
+  scrollbar-color: var(--border) transparent;
 }
 *::-webkit-scrollbar {
   width: 8px;
   height: 8px;
 }
 *::-webkit-scrollbar-thumb {
-  background: #334155;
+  background: var(--border);
   border-radius: 4px;
 }
 *::-webkit-scrollbar-track {

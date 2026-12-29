@@ -1,33 +1,41 @@
 /**
  * StatusBadge — the single source of truth for status colors
- * (docs/UI_LAYOUT.md §3 token table; exact hexes rendered inline).
+ * (docs/UI_LAYOUT.md §3 token table; backed by University Workbench CSS tokens).
  */
 
 import type { BuildStatus, NodeStatus, ServiceState } from '../api/types';
 
-/** §3 node status hexes. */
+/** §3 node status colors (theme-aware CSS custom properties). */
 export const NODE_COLORS: Record<NodeStatus, string> = {
-  discovering: '#2563EB', // blue-600
-  booting: '#D97706', // amber-600
-  online: '#16A34A', // green-600
-  offline: '#6B7280', // gray-500
-  disabled: '#475569', // slate-600
-  warning: '#DC2626', // red-600 (v2 diagnostics boot)
+  discovering: 'var(--status-info)',
+  booting: 'var(--status-provisioning)',
+  online: 'var(--status-online)',
+  offline: 'var(--status-offline)',
+  disabled: 'var(--status-offline)',
+  warning: 'var(--status-danger)',
 };
 
 const BUILD_COLORS: Record<BuildStatus, string> = {
-  pending: '#6B7280',
-  building: '#2563EB',
-  ready: '#16A34A',
-  failed: '#DC2626',
+  pending: 'var(--status-offline)',
+  building: 'var(--status-info)',
+  ready: 'var(--status-online)',
+  failed: 'var(--status-danger)',
 };
 
 const SERVICE_COLORS: Record<ServiceState, string> = {
-  listening: '#16A34A',
-  reachable: '#16A34A',
-  conflict: '#DC2626',
-  stopped: '#6B7280',
+  listening: 'var(--status-online)',
+  reachable: 'var(--status-online)',
+  conflict: 'var(--status-danger)',
+  stopped: 'var(--status-offline)',
 };
+
+function badgeStyle(color: string) {
+  return {
+    color,
+    borderColor: `color-mix(in srgb, ${color} 35%, transparent)`,
+    backgroundColor: `color-mix(in srgb, ${color} 12%, transparent)`,
+  };
+}
 
 function Dot({ color, pulse }: { color: string; pulse?: boolean }) {
   return (
@@ -45,10 +53,7 @@ const shell =
 export function NodeStatusBadge({ status }: { status: NodeStatus }) {
   const color = NODE_COLORS[status];
   return (
-    <span
-      className={shell}
-      style={{ color, borderColor: `${color}55`, backgroundColor: `${color}1a` }}
-    >
+    <span className={shell} style={badgeStyle(color)}>
       <Dot color={color} pulse={status === 'booting' || status === 'discovering'} />
       {status}
     </span>
@@ -58,10 +63,7 @@ export function NodeStatusBadge({ status }: { status: NodeStatus }) {
 export function BuildStatusBadge({ status, label }: { status: BuildStatus; label?: string }) {
   const color = BUILD_COLORS[status];
   return (
-    <span
-      className={shell}
-      style={{ color, borderColor: `${color}55`, backgroundColor: `${color}1a` }}
-    >
+    <span className={shell} style={badgeStyle(color)}>
       {status === 'building' ? (
         <span
           className="inline-block size-2.5 shrink-0 animate-spin rounded-full border-[1.5px] border-transparent"
@@ -78,11 +80,11 @@ export function BuildStatusBadge({ status, label }: { status: BuildStatus; label
 
 /** Queued is an in-memory FIFO state, not a fifth persisted build status. */
 export function BuildQueuedBadge() {
-  const color = '#D97706'; // amber-600
+  const color = 'var(--status-provisioning)';
   return (
     <span
       className={shell}
-      style={{ color, borderColor: `${color}55`, backgroundColor: `${color}1a` }}
+      style={badgeStyle(color)}
       title="Waiting behind the active build in the single-worker FIFO queue"
     >
       <Dot color={color} />
@@ -94,10 +96,7 @@ export function BuildQueuedBadge() {
 export function ServiceStatusBadge({ state, label }: { state: ServiceState; label: string }) {
   const color = SERVICE_COLORS[state];
   return (
-    <span
-      className={shell}
-      style={{ color, borderColor: `${color}55`, backgroundColor: `${color}1a` }}
-    >
+    <span className={shell} style={badgeStyle(color)}>
       <Dot color={color} pulse={state === 'conflict'} />
       {label}
     </span>

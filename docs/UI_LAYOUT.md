@@ -52,6 +52,7 @@ Every view shares a persistent two-part chrome: the **System Health & Preflight 
   - If unset: compact button `+ Set Default SSH Key` that expands an inline popover (`<textarea>` for `ssh-ed25519 ...` + **Save** → `PATCH /api/v1/settings`).
   - If set: green badge `SSH Key: Configured (Edit)` showing key fingerprint/comment.
 - **Quick Link**: Clicking any health pill or `PXE Details →` navigates to the **PXE** view.
+- **Color Mode Toggle (`Light` / `Dark`)**: Follows the OS `prefers-color-scheme` by default and persists explicit overrides in `localStorage` (`ff-theme`) using `[data-mode="light"|"dark"]`, matching the static documentation website (`docs/website/`).
 
 ### 2.2 Left Navigation Rail
 Fixed `220px` width on desktop. Items in exact order:
@@ -69,15 +70,17 @@ Fixed `220px` width on desktop. Items in exact order:
 
 ## 3. Shared Status Tokens & Badges
 
+The embedded Web UI and static documentation website share the **University Workbench** design token set (`--bg-page`, `--bg-surface`, `--bg-subtle`, `--text-primary`, `--text-secondary`, `--border`, `--accent`, `--accent-soft`, `--status-online`, `--status-provisioning`, `--status-offline`, plus self-hosted `Newsreader`, `Inter`, and `JetBrains Mono` fonts bundled offline for airgapped LANs).
+
 Used consistently across all views so operators can scan cluster state at a glance:
 
-| State | Badge Color | Label | Meaning |
+| State | Light / Dark Token | Label | Meaning |
 | :--- | :--- | :--- | :--- |
-| `discovering` | Blue (`#2563EB`) | `Discovering` | Running Discovery OS hardware scan |
-| `booting` | Amber (`#D97706`) | `Booting` | Fetching kernel/initrd/squashfs or booting into RAM |
-| `online` | Green (`#16A34A`) | `Online` | Called `/ready` and sending 30s heartbeats |
-| `offline` | Gray (`#6B7280`) | `Offline` | Missed heartbeats > 90s |
-| `disabled` | Slate (`#475569`) | `Disabled` | Exits iPXE to local disk on boot |
+| `discovering` | Blue (`#1D4ED8` / `#60A5FA`) | `Discovering` | Running Discovery OS hardware scan |
+| `booting` | Amber (`#B45309` / `#FBBF24`) | `Booting` | Fetching kernel/initrd/squashfs or booting into RAM |
+| `online` | Green (`#15803D` / `#4ADE80`) | `Online` | Called `/ready` and sending 30s heartbeats |
+| `offline` | Warm Gray (`#57534E` / `#A8A29E`) | `Offline` | Missed heartbeats > 90s |
+| `disabled` | Warm Gray (`#57534E` / `#A8A29E`) | `Disabled` | Exits iPXE to local disk on boot |
 
 Build status and queue badges (Image Management):
 - `pending` (Gray), `building` (Blue + spinner), `ready` (Green), `failed` (Red), plus a separate `queued` (Amber) badge while waiting behind the active FIFO build.
