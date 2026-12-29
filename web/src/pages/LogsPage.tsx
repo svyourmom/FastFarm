@@ -152,7 +152,7 @@ export function LogsPage() {
         <div>
           <h1 className="text-lg font-bold text-slate-100">Server Logs</h1>
           <p className="text-xs text-slate-500">
-            Live tail of the in-memory log ring — newest {MAX_BUFFERED.toLocaleString()} lines, cleared on restart.
+            Live tail of the in-memory log ring — up to {MAX_BUFFERED.toLocaleString()} buffered lines, cleared on restart.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">

@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -1889,9 +1890,13 @@ func TestK8sAgentWorkerTimeoutShipsTailAndExitsZero(t *testing.T) {
 		`{"id":"c1","name":"prod","role":"worker","token":"secret-token-123","cp_endpoint":"https://10.0.0.60:6443"}`,
 	)
 	cs.setLogStatus(http.StatusNoContent)
-	slowHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(2 * time.Second)
-		w.WriteHeader(http.StatusOK)
+	slowHealth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(1500 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(slowHealth.Close)
 	tmp := t.TempDir()
@@ -1975,6 +1980,36 @@ func TestK8sAgentWorkerJoinShipsMilestone(t *testing.T) {
 		}
 	}
 	t.Errorf("missing joined milestone: %+v", cs.nodeLogPosts())
+}
+
+func TestK8sAgentReadyPIDGuardSkipsDuplicate(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"prod","role":"control-plane","token":"secret-token-123"}`,
+	)
+	tmp := t.TempDir()
+	pidFile := filepath.Join(tmp, "ready.pid")
+	if err := os.WriteFile(pidFile, []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, out := runScript(t, "k8s-agent.sh",
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:93",
+		"FF_IMAGE=k8s",
+		"FF_IP=10.0.0.93",
+		"FF_K8S_DRY_RUN=1",
+		"FF_READY_PID_FILE="+pidFile,
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+	)
+	if !strings.Contains(string(out), "heartbeat agent already running") {
+		t.Fatalf("expected PID guard skip message, got:\n%s", out)
+	}
+	if got := cs.readyPostCount(); got != 0 {
+		t.Fatalf("ready posts = %d, want 0 when heartbeat PID is already alive", got)
+	}
 }
 
 func TestK8sAgentNoSingleQuotes(t *testing.T) {

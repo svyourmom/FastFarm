@@ -380,6 +380,8 @@ var apiGitSCPURLCredentialsPattern = regexp.MustCompile(`(?i)(^|[\s("'])([^/@]+@
 // centralized 5xx logs while leaving ordinary internal errors unchanged. The
 // response body is formatted separately and therefore retains its original text.
 func redactAPIErrorSecrets(message string) string {
+	message = apiGitURLCredentialsPattern.ReplaceAllString(message, "${1}redacted@")
+	message = apiGitSCPURLCredentialsPattern.ReplaceAllString(message, "${1}redacted@${3}:")
 	message = sanitizeLogText(message)
 	message = apiSecretKeyPattern.ReplaceAllString(message, "${1}[redacted]")
 	message = apiGitURLCredentialsPattern.ReplaceAllString(message, "${1}redacted@")

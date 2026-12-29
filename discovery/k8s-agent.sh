@@ -127,6 +127,22 @@ num_or() {
     esac
 }
 
+monotonic_sec() {
+    if [ -r /proc/uptime ]; then
+        uptime_raw=$(read_first_line /proc/uptime)
+        uptime_sec=${uptime_raw%%.*}
+        uptime_sec=${uptime_sec%% *}
+        case "$uptime_sec" in
+            "" | *[!0-9]*) ;;
+            *)
+                printf "%s\n" "$uptime_sec"
+                return 0
+                ;;
+        esac
+    fi
+    date +%s 2>/dev/null
+}
+
 # ------------------------------------------------------------- parameters
 
 server="${FF_SERVER:-$(cmdline_arg FF_SERVER)}"
@@ -770,19 +786,19 @@ worker)
     if [ "$join_wait" -gt 0 ]; then
         waited=0
         progress_shipped=0
-        join_started=$(date +%s 2>/dev/null)
+        join_started=$(monotonic_sec)
         case "$join_started" in
-            "" | *[!0-9]*) join_started=0 ;;
+            "" | *[!0-9]*) join_started="" ;;
         esac
         while :; do
-            # Count actual elapsed seconds rather than loop iterations: a
-            # health request can take two seconds and must not multiply the
-            # configured join timeout.
-            join_now=$(date +%s 2>/dev/null)
+            # Count actual elapsed monotonic seconds rather than loop
+            # iterations or wall-clock time: a slow health request must not
+            # multiply join_wait, and a background clock step must not trip it.
+            join_now=$(monotonic_sec)
             case "$join_now" in
-                "" | *[!0-9]*) join_now=0 ;;
+                "" | *[!0-9]*) join_now="" ;;
             esac
-            if [ "$join_started" -gt 0 ] && [ "$join_now" -gt 0 ]; then
+            if [ -n "$join_started" ] && [ -n "$join_now" ] && [ "$join_now" -ge "$join_started" ]; then
                 waited=$((join_now - join_started))
             else
                 waited=$((waited + 1))

@@ -24,7 +24,7 @@ func TestRedactAPIErrorSecretsQuotedPassword(t *testing.T) {
 }
 
 func TestRedactAPIErrorSecretsGitURL(t *testing.T) {
-	got := redactAPIErrorSecrets("clone https://user:sec\nret@example/repo.git and user:token@example.com:repo.git failed")
+	got := redactAPIErrorSecrets("clone https://user:sec\nret@example/repo.git and /tmp/dir\nuser:token@example.com:repo.git failed")
 	for _, secret := range []string{"token", "secret", "sec\nret"} {
 		if strings.Contains(got, secret) {
 			t.Errorf("redactAPIErrorSecrets() disclosed %q: %q", secret, got)
