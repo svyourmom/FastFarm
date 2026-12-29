@@ -4,9 +4,14 @@
   var mq = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)');
 
   function currentTheme() {
-    var explicit = root.dataset.theme;
+    var explicit = root.dataset.mode || root.dataset.theme;
     if (explicit === 'dark' || explicit === 'light') return explicit;
     return mq && mq.matches ? 'dark' : 'light';
+  }
+
+  function applyTheme(mode) {
+    root.dataset.mode = mode;
+    root.dataset.theme = mode;
   }
 
   function syncButton(btn) {
@@ -22,13 +27,13 @@
     syncButton(btn);
     btn.addEventListener('click', function () {
       var next = currentTheme() === 'dark' ? 'light' : 'dark';
-      root.dataset.theme = next;
+      applyTheme(next);
       try { localStorage.setItem(STORAGE_KEY, next); } catch (e) {}
       syncButton(btn);
     });
     if (mq && mq.addEventListener) {
       mq.addEventListener('change', function () {
-        if (!root.dataset.theme) syncButton(btn);
+        if (!root.dataset.mode && !root.dataset.theme) syncButton(btn);
       });
     }
   }
