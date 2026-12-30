@@ -82,7 +82,7 @@ function trackErrors(page: Page) {
 }
 
 test.describe('FastFarm Web UI smoke suite', () => {
-  test('all 7 top-level routes render cleanly with live SSE', async ({ page }) => {
+  test('all 7 top-level routes render cleanly with live SSE', async ({ page, request }) => {
     const errs = trackErrors(page);
 
     await page.goto('/');
@@ -103,6 +103,15 @@ test.describe('FastFarm Web UI smoke suite', () => {
       await page.getByRole('link', { name: r.label, exact: true }).click();
       await expect(page).toHaveURL(new RegExp(`${r.path === '/' ? '/$' : r.path}`));
       await expect(page.getByRole('heading', { name: r.heading }).first()).toBeVisible();
+    }
+
+    const health = (await (await request.get('/api/v1/pxe/health')).json()) as {
+      option_66?: string;
+      ip_address?: string;
+    };
+    const expectedOpt66 = health.option_66 || health.ip_address;
+    if (expectedOpt66) {
+      await expect(page.getByText(`set DHCP option 66 to ${expectedOpt66}`)).toBeVisible();
     }
 
     errs.assertClean();

@@ -36,7 +36,15 @@ function Stat({ label, value, sub, tone }: { label: string; value: string; sub?:
   );
 }
 
-function EmptyState({ tftpOk, httpOk }: { tftpOk: boolean; httpOk: boolean }) {
+function EmptyState({
+  tftpOk,
+  httpOk,
+  option66,
+}: {
+  tftpOk: boolean;
+  httpOk: boolean;
+  option66?: string;
+}) {
   return (
     <div className="flex flex-col items-center justify-center rounded-xl border border-dashed border-slate-700 bg-slate-900/30 px-6 py-16 text-center">
       <span className="text-slate-600">
@@ -45,8 +53,12 @@ function EmptyState({ tftpOk, httpOk }: { tftpOk: boolean; httpOk: boolean }) {
       <h2 className="mt-4 text-lg font-semibold text-slate-200">Waiting for your first PXE boot</h2>
       <p className="mt-2 max-w-md text-sm text-slate-400">
         Point a machine's PXE boot at this server (or set DHCP option 66 to{' '}
-        <span className="font-mono text-slate-300">192.168.1.50</span>) and it will appear here
-        automatically after its Discovery OS scan.
+        {option66 ? (
+          <span className="font-mono text-slate-300">{option66}</span>
+        ) : (
+          "this server's IP"
+        )}
+        ) and it will appear here automatically after its Discovery OS scan.
       </p>
       <div className="mt-4 flex items-center gap-4 text-xs">
         <span className={tftpOk ? 'text-green-400' : 'text-red-400'}>
@@ -103,6 +115,7 @@ export function DashboardPage() {
           <EmptyState
             tftpOk={health?.tftp.state === 'listening'}
             httpOk={health?.http.state === 'reachable'}
+            option66={health?.option_66 || health?.ip_address}
           />
         ) : (
           <div className="overflow-hidden rounded-xl border border-slate-800 bg-slate-900/50">
