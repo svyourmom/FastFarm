@@ -119,6 +119,7 @@ hwclock_bin="${FF_HWCLOCK_BIN:-hwclock}"
 console_tty="${FF_CONSOLE_TTY-/dev/tty0}"
 k8s_state_file="${FF_K8S_STATE_FILE:-/run/fastfarm/k8s-state}"
 k8s_ready_cmd="${FF_K8S_READY_CMD:-}"
+nv_unlock_state_file="${FF_NV_UNLOCK_STATE_FILE:-/run/fastfarm/nv-unlock-state}"
 
 # ------------------------------------------------------- wait for IPv4
 
@@ -423,6 +424,19 @@ check_k8s_ready() {
     fi
 }
 
+read_nv_unlock_state() {
+    nv_unlock_status=""
+    nv_unlock_detail=""
+    [ -r "$nv_unlock_state_file" ] || return 1
+    while IFS="=" read -r k v; do
+        case "$k" in
+            NV_UNLOCK_STATUS) nv_unlock_status=$v ;;
+            NV_UNLOCK_DETAIL) nv_unlock_detail=$v ;;
+        esac
+    done <"$nv_unlock_state_file"
+    [ -n "$nv_unlock_status" ]
+}
+
 post_ready() {
     [ -n "$base" ] || return 1
     body="{\"ip\":\"$(json_escape "$ip_addr")\",\"image\":\"$(json_escape "$image")\",\"uptime_sec\":$(uptime_sec),\"node_time_ms\":$(now_ms)"
@@ -433,6 +447,10 @@ post_ready() {
     if read_k8s_state; then
         k8s_ready_json=$(check_k8s_ready)
         body="$body,\"k8s_node\":\"$(json_escape "$k8s_node")\",\"k8s_ready\":$k8s_ready_json"
+    fi
+    if read_nv_unlock_state; then
+        body="$body,\"nv_unlock_status\":\"$(json_escape "$nv_unlock_status")\""
+        [ -n "$nv_unlock_detail" ] && body="$body,\"nv_unlock_detail\":\"$(json_escape "$nv_unlock_detail")\""
     fi
     body="$body}"
     resp=$(wget -q -T 10 -O - \

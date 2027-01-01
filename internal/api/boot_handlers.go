@@ -14,6 +14,7 @@ import (
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/plugins"
 	"github.com/svyourmom/fastfarm/internal/pxe"
+	"github.com/svyourmom/fastfarm/internal/unlocker"
 )
 
 // Discovery asset paths served under /assets/discovery/ (legacy flat
@@ -67,6 +68,7 @@ func (s *Server) handleCheckin(w http.ResponseWriter, r *http.Request) {
 	// the rest of the check-in flow changes status.
 	s.clearStaleRebootRequest(ctx, node)
 	s.clearStaleK8sState(ctx, node)
+	s.clearStaleNvUnlockState(ctx, node)
 	if node.Status == core.StatusDisabled {
 		writeError(w, http.StatusConflict, "node %s is disabled", node.MAC)
 		return
@@ -219,6 +221,20 @@ func (s *Server) clearStaleK8sState(ctx context.Context, node *core.Node) {
 	node.K8sReady = false
 }
 
+// clearStaleNvUnlockState removes volatile per-boot UEFI unlocker verdicts
+// when a node returns through PXE or Discovery.
+func (s *Server) clearStaleNvUnlockState(ctx context.Context, node *core.Node) {
+	if node == nil || (node.NvUnlockStatus == "" && node.NvUnlockDetail == "") {
+		return
+	}
+	if err := s.st.MarkNvUnlockState(ctx, node.MAC, "", ""); err != nil {
+		logf("boot: clear stale nv-unlock state for %s: %v", node.MAC, err)
+		return
+	}
+	node.NvUnlockStatus = ""
+	node.NvUnlockDetail = ""
+}
+
 // handleReady answers POST /api/v1/nodes/{mac}/ready (boot-completion
 // callback + 30s heartbeat): records the live IP, flips the node online when
 // the lifecycle allows it, records the booted image, and publishes an online
@@ -289,6 +305,23 @@ func (s *Server) handleReady(w http.ResponseWriter, r *http.Request) {
 	// pre-time-management behavior. Best effort, same posture as the k8s
 	// state above.
 	s.captureClock(ctx, mac, req.NodeTimeMS, req.ClockTZ, req.RTCUtc)
+
+	// NVIDIA UEFI unlocker verdict (docs/PLANS/nv-uefi-unlocker.md): additive
+	// optional ReadyRequest fields; best effort.
+	if req.NvUnlockStatus != "" || req.NvUnlockDetail != "" {
+		if normStatus, ok := unlocker.NormalizeUnlockStatus(req.NvUnlockStatus); ok && normStatus != "" {
+			detail := unlocker.SanitizeUnlockDetail(req.NvUnlockDetail)
+			if err := s.st.MarkNvUnlockState(ctx, mac, normStatus, detail); err != nil {
+				logf("boot: mark nv-unlock state for %s: %s", sanitizeLogText(mac), sanitizeLogText(err.Error()))
+			} else {
+				node.NvUnlockStatus = normStatus
+				node.NvUnlockDetail = detail
+				if prev.NvUnlockStatus != node.NvUnlockStatus || prev.NvUnlockDetail != node.NvUnlockDetail {
+					logf("unlocker: node %s verdict=%s (%s)", sanitizeLogText(mac), sanitizeLogText(node.NvUnlockStatus), sanitizeLogText(node.NvUnlockDetail))
+				}
+			}
+		}
+	}
 
 	// Deliver the one-shot in-band reboot request on this heartbeat. The store
 	// clears the persisted flag atomically; assigning consumed to the response
@@ -401,6 +434,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 		}
 		s.clearStaleRebootRequest(ctx, node)
 		s.clearStaleK8sState(ctx, node)
+		s.clearStaleNvUnlockState(ctx, node)
 		logf("boot: GET /boot/%s -> discovery (pre-seeded MAC %s arch=%q remote=%s)", file, mac, requestedArch, r.RemoteAddr)
 		s.publish(core.Event{
 			Type:    core.EventDiscovery,
@@ -461,11 +495,17 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 	}
 	var imgParams pxe.ImageParams
 	if kind == pxe.ScriptImage && selected {
+		kargs := joinKernelArgs(sel.KernelArgs, "FF_SERVER="+base, "FF_IMAGE="+sel.Name, "FF_MAC="+mac)
+		unlockerParams := s.resolveNodeUnlocker(ctx, node, base)
+		if unlockerParams != nil {
+			kargs = joinKernelArgs(kargs, "FF_NV_UNLOCK=1")
+		}
 		imgParams = pxe.ImageParams{
 			KernelURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/vmlinuz"),
 			InitrdURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/initrd.img"),
 			RootfsURL:  pxe.JoinURL(base, "/assets/"+sel.ID+"/rootfs.squashfs"),
-			KernelArgs: joinKernelArgs(sel.KernelArgs, "FF_SERVER="+base, "FF_IMAGE="+sel.Name, "FF_MAC="+mac),
+			KernelArgs: kargs,
+			Unlocker:   unlockerParams,
 		}
 		// offline/discovering → booting on PXE (lifecycle-legal moves only).
 		if node.Status != core.StatusBooting && core.CanTransition(node.Status, core.StatusBooting) {
@@ -491,6 +531,7 @@ func (s *Server) handleIPXEScript(w http.ResponseWriter, r *http.Request) {
 	if kind == pxe.ScriptDiscovery || kind == pxe.ScriptImage || kind == pxe.ScriptExit || kind == pxe.ScriptBuildWait {
 		s.clearStaleRebootRequest(ctx, node)
 		s.clearStaleK8sState(ctx, node)
+		s.clearStaleNvUnlockState(ctx, node)
 	}
 
 	eventImage := selectedImageName(sel, selected)
@@ -705,27 +746,41 @@ func (s *Server) handleSSHPubkey(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAsset(w http.ResponseWriter, r *http.Request) {
 	imageID := r.PathValue("image_id")
 	file := r.PathValue("file")
-	if !assetFiles[file] {
-		writeError(w, http.StatusNotFound, "not found")
-		return
-	}
 
 	var filePath string
 	var root string
-	switch imageID {
-	case "discovery":
-		filePath = filepath.Join(s.discoveryDir, file)
-		root = s.discoveryDir
-	case "discovery-" + core.ArchX86_64, "discovery-" + core.ArchARM64:
-		filePath = filepath.Join(s.discoveryDir, strings.TrimPrefix(imageID, "discovery-"), file)
-		root = s.discoveryDir
-	default:
-		img, err := s.st.GetImageByID(r.Context(), imageID)
-		if notFound(w, err) {
+	if imageID == "unlocker" {
+		if s.unlocker == nil {
+			writeError(w, http.StatusNotFound, "not found")
 			return
 		}
-		filePath = s.imagePath(img, file)
-		root = s.imageDir
+		p, ok := s.unlocker.AssetPath(file)
+		if !ok {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		filePath = p
+		root = s.unlocker.AssetsDir()
+	} else {
+		if !assetFiles[file] {
+			writeError(w, http.StatusNotFound, "not found")
+			return
+		}
+		switch imageID {
+		case "discovery":
+			filePath = filepath.Join(s.discoveryDir, file)
+			root = s.discoveryDir
+		case "discovery-" + core.ArchX86_64, "discovery-" + core.ArchARM64:
+			filePath = filepath.Join(s.discoveryDir, strings.TrimPrefix(imageID, "discovery-"), file)
+			root = s.discoveryDir
+		default:
+			img, err := s.st.GetImageByID(r.Context(), imageID)
+			if notFound(w, err) {
+				return
+			}
+			filePath = s.imagePath(img, file)
+			root = s.imageDir
+		}
 	}
 
 	// Traversal guard: the cleaned target must stay under its expected root.

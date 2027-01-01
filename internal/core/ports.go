@@ -193,6 +193,11 @@ type Store interface {
 	// clears the field. An unknown MAC yields sql.ErrNoRows.
 	MarkK8sState(ctx context.Context, mac, k8sNode string, k8sReady bool) error
 
+	// MarkNvUnlockState records the volatile per-boot nv-uefi-unlocker verdict
+	// reported by a node's ready heartbeat (migration 009). Empty strings clear
+	// the fields. An unknown MAC yields sql.ErrNoRows.
+	MarkNvUnlockState(ctx context.Context, mac, status, detail string) error
+
 	// MarkClockState records the clock telemetry a node reported via its
 	// Discovery checkin or ready heartbeat (docs/DESIGN_SPEC.md §9.8): the
 	// server-computed node−server clock offset in milliseconds (nil when the
@@ -288,6 +293,7 @@ type NodePatch struct {
 	PinnedImageID      *string // "" clears the pin
 	PendingPinnedImage *string // "" clears a pending pin
 	LastBootedID       *string
+	UnlockerTxINI      *string // "" clears per-node tx.ini override
 }
 
 // InventoryNodeUpsert is one validated portable-inventory node entry. The API

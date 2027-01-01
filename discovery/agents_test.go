@@ -2021,3 +2021,84 @@ func TestK8sAgentNoSingleQuotes(t *testing.T) {
 		t.Error("discovery/k8s-agent.sh contains a single quote; Containerfile embedding requires zero")
 	}
 }
+
+func TestReadyShReportsNvUnlockState(t *testing.T) {
+	ps := newPostServer(t, http.StatusOK)
+	tmp := t.TempDir()
+	stateFile := filepath.Join(tmp, "nv-unlock-state")
+	if err := os.WriteFile(stateFile, []byte("NV_UNLOCK_STATUS=unlocked\nNV_UNLOCK_DETAIL=1/1 GPUs unlocked (10de:2206)\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runScript(t, "fastfarm-ready.sh",
+		"FF_SERVER="+ps.srv.URL,
+		"FF_IP=10.0.0.88",
+		"FF_MAC=52:54:00:aa:bb:88",
+		"FF_IMAGE=k8s-nvdriver-x86_64",
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_SSH_DIR="+filepath.Join(tmp, ".ssh"),
+		"FF_NV_UNLOCK_STATE_FILE="+stateFile,
+		"FF_CONSOLE_TTY=",
+	)
+	ps.mu.Lock()
+	posts := append([]recordedPost(nil), ps.posts...)
+	ps.mu.Unlock()
+	if len(posts) != 1 {
+		t.Fatalf("posts = %d, want 1", len(posts))
+	}
+	var req core.ReadyRequest
+	if err := json.Unmarshal(posts[0].Body, &req); err != nil {
+		t.Fatalf("unmarshal ReadyRequest: %v (body=%s)", err, posts[0].Body)
+	}
+	if req.NvUnlockStatus != "unlocked" || req.NvUnlockDetail != "1/1 GPUs unlocked (10de:2206)" {
+		t.Fatalf("got nv_unlock=(%q, %q), want unlocked + detail", req.NvUnlockStatus, req.NvUnlockDetail)
+	}
+}
+
+func TestK8sAgentForwardsNodeLabelsFile(t *testing.T) {
+	cs := newClusterTestServer(t,
+		[]int{http.StatusOK},
+		`{"id":"c1","name":"gpu","role":"worker","token":"tok-123","cp_endpoint":"https://10.0.0.1:6443"}`,
+	)
+	tmp := t.TempDir()
+	argsOut := filepath.Join(tmp, "k3s-args.txt")
+	fakeK3s := filepath.Join(tmp, "fake-k3s")
+	if err := os.WriteFile(fakeK3s, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > "+argsOut+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	labelsFile := filepath.Join(tmp, "k3s-node-labels")
+	if err := os.WriteFile(labelsFile, []byte("# comment\nfastfarm.dev/nv-unlocked=true\ninvalid label=bad!\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runScript(t, "k8s-agent.sh",
+		"FF_SERVER="+cs.srv.URL,
+		"FF_MAC=52:54:00:aa:bb:89",
+		"FF_IMAGE=k8s-nvdriver-x86_64",
+		"FF_IP=10.0.0.89",
+		"FF_K3S_BIN="+fakeK3s,
+		"FF_K3S_LOG_DIR="+tmp,
+		"FF_K3S_NODE_LABELS_FILE="+labelsFile,
+		"FF_K8S_JOIN_WAIT_SEC=0",
+		"FF_READY_PID_FILE="+filepath.Join(tmp, "ready.pid"),
+		"FF_HEARTBEAT_SEC=0",
+		"FF_RUNS=1",
+		"FF_K8S_POLL_BASE_SEC=0",
+		"FF_K8S_POLL_MAX_SEC=0",
+		"FF_CONSOLE_TTY=",
+	)
+	// Give the backgrounded fake-k3s a brief beat to flush argsOut.
+	var got string
+	for i := 0; i < 40; i++ {
+		if raw, err := os.ReadFile(argsOut); err == nil && len(raw) > 0 {
+			got = string(raw)
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !strings.Contains(got, "--node-label\nfastfarm.dev/nv-unlocked=true\n") {
+		t.Fatalf("expected --node-label fastfarm.dev/nv-unlocked=true in k3s args, got:\n%s", got)
+	}
+	if strings.Contains(got, "invalid") {
+		t.Fatalf("malformed label should have been ignored, got:\n%s", got)
+	}
+}

@@ -63,6 +63,11 @@ type ReadyRequest struct {
 	NodeTimeMS int64  `json:"node_time_ms,omitempty"`
 	ClockTZ    string `json:"clock_tz,omitempty"`
 	RTCUtc     *bool  `json:"rtc_utc,omitempty"`
+
+	// NVIDIA UEFI unlocker verdict reported by nodes that ran
+	// nv-unlock-verify.service (additive + omitempty; migration 009).
+	NvUnlockStatus string `json:"nv_unlock_status,omitempty"`
+	NvUnlockDetail string `json:"nv_unlock_detail,omitempty"`
 }
 
 // --- Nodes (management API) -------------------------------------------------
@@ -113,6 +118,12 @@ type NodeDTO struct {
 	ClockTZ       string `json:"clock_tz,omitempty"`
 	RTCUtc        *bool  `json:"rtc_utc,omitempty"`
 
+	// NVIDIA UEFI unlocker metadata & live verdict (docs/PLANS/nv-uefi-unlocker.md).
+	UnlockerFamilies []string `json:"unlocker_families,omitempty"`
+	UnlockerTxINI    string   `json:"unlocker_tx_ini,omitempty"`
+	NvUnlockStatus   string   `json:"nv_unlock_status,omitempty"`
+	NvUnlockDetail   string   `json:"nv_unlock_detail,omitempty"`
+
 	LastSeenAt *time.Time      `json:"last_seen_at,omitempty"`
 	CreatedAt  time.Time       `json:"created_at"`
 	Hardware   *HardwareReport `json:"hardware,omitempty"`
@@ -129,6 +140,7 @@ type PatchNodeRequest struct {
 	BMCIP              *string     `json:"bmc_ip,omitempty"`
 	BMCUser            *string     `json:"bmc_user,omitempty"`
 	BMCPassword        *string     `json:"bmc_password,omitempty"`
+	UnlockerTxINI      *string     `json:"unlocker_tx_ini,omitempty"`
 }
 
 // InventoryImportIssueDTO describes one import validation error or warning.
@@ -700,6 +712,58 @@ type LogsResponse struct {
 	Lines   []LogLine `json:"lines"`
 	NextSeq uint64    `json:"next_seq"`
 	Evicted uint64    `json:"evicted"`
+}
+
+// --- NVIDIA UEFI Unlocker (docs/PLANS/nv-uefi-unlocker.md) -----------------------------
+
+// UnlockerConfigDTO is the global nv-uefi-unlocker configuration persisted in
+// SQLite settings.
+type UnlockerConfigDTO struct {
+	Mode         string `json:"mode"`          // off | tagged | all
+	CountdownSec int    `json:"countdown_sec"` // 0..30
+	Reconnect    string `json:"reconnect"`     // on | off
+	Quadro       bool   `json:"quadro"`
+	FailPolicy   string `json:"fail_policy"`   // continue | halt
+	Tu10xPayload string `json:"tu10x_payload"` // all-gates | ss
+	ExtraTxINI   string `json:"extra_tx_ini"`
+}
+
+// UpdateUnlockerConfigRequest is the PATCH /api/v1/unlocker body. Nil fields
+// are left unchanged.
+type UpdateUnlockerConfigRequest struct {
+	Mode         *string `json:"mode,omitempty"`
+	CountdownSec *int    `json:"countdown_sec,omitempty"`
+	Reconnect    *string `json:"reconnect,omitempty"`
+	Quadro       *bool   `json:"quadro,omitempty"`
+	FailPolicy   *string `json:"fail_policy,omitempty"`
+	Tu10xPayload *string `json:"tu10x_payload,omitempty"`
+	ExtraTxINI   *string `json:"extra_tx_ini,omitempty"`
+}
+
+// UnlockerFamilyStatusDTO reports staging readiness for one GPU asset family.
+type UnlockerFamilyStatusDTO struct {
+	Family       string   `json:"family"` // tu10x | tu11x | ga102 | ad102
+	Ready        bool     `json:"ready"`
+	MissingFiles []string `json:"missing_files,omitempty"`
+	TotalBytes   int64    `json:"total_bytes"`
+}
+
+// UnlockerPrepareRequest is the POST /api/v1/unlocker/prepare body.
+type UnlockerPrepareRequest struct {
+	Families    []string `json:"families,omitempty"`
+	UtilsSource string   `json:"utils_source,omitempty"` // auto | arch | run
+}
+
+// UnlockerStatusDTO is the GET /api/v1/unlocker payload.
+type UnlockerStatusDTO struct {
+	Available     bool                      `json:"available"`
+	Version       string                    `json:"version"`
+	Preparing     bool                      `json:"preparing"`
+	LastError     string                    `json:"last_error,omitempty"`
+	BootEFIReady  bool                      `json:"boot_efi_ready"`
+	Families      []UnlockerFamilyStatusDTO `json:"families"`
+	Config        UnlockerConfigDTO         `json:"config"`
+	EligibleNodes int                       `json:"eligible_nodes"`
 }
 
 // --- Shared -------------------------------------------------------------------------------

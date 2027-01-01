@@ -144,6 +144,19 @@ if [ -n "$flat_src" ]; then
     stage_file "$flat_src/initrd.img" "$FF_DATA_DIR/discovery/initrd.img"
 fi
 
+# NVIDIA UEFI Unlocker (docs/PLANS/nv-uefi-unlocker.md): stage BOOTX64.EFI and
+# the 1-byte tx-no-early-reconnect.txt sentinel idempotently when the toolchain
+# layer is present. Per-family NVIDIA firmware .bin files are staged on-demand
+# at runtime into $FF_DATA_DIR/unlocker/assets/ and are never touched here.
+if [ -f "$FF_SRC_DIR/unlocker/BOOTX64.EFI" ]; then
+    mkdir -p "$FF_DATA_DIR/unlocker/assets"
+    stage_file "$FF_SRC_DIR/unlocker/BOOTX64.EFI" \
+        "$FF_DATA_DIR/unlocker/assets/BOOTX64.EFI"
+    if [ ! -s "$FF_DATA_DIR/unlocker/assets/tx-no-early-reconnect.txt" ]; then
+        printf '\n' > "$FF_DATA_DIR/unlocker/assets/tx-no-early-reconnect.txt"
+    fi
+fi
+
 log "data directory ready at $FF_DATA_DIR (bootloaders + Discovery OS staged; per-arch:${staged_arch:- none})"
 
 exec "$@"

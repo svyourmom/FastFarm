@@ -38,11 +38,14 @@ import type {
   SettingsDTO,
   TimeDTO,
   TimeSettingsDTO,
+  UnlockerPrepareRequest,
+  UnlockerStatusDTO,
   UpdateClusterAddonRequest,
   UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
   UpdateTimeSettingsRequest,
+  UpdateUnlockerConfigRequest,
 } from './types';
 
 const API_BASE = '/api/v1';
@@ -366,4 +369,25 @@ export async function updateTime(req: UpdateTimeSettingsRequest): Promise<TimeSe
  */
 export async function listLogs(after: number, limit: number): Promise<LogsResponse> {
   return USE_MOCKS ? mockApi.listLogs(after, limit) : request<LogsResponse>(`/logs?after=${after}&limit=${limit}`);
+}
+
+// --- NVIDIA UEFI Unlocker -------------------------------------------------------
+
+/** GET /api/v1/unlocker — toolchain availability, staged families, and global config. */
+export async function getUnlockerStatus(): Promise<UnlockerStatusDTO> {
+  return USE_MOCKS ? mockApi.getUnlockerStatus() : request<UnlockerStatusDTO>('/unlocker');
+}
+
+/** PATCH /api/v1/unlocker — update global nv-uefi-unlocker settings. */
+export async function updateUnlockerConfig(req: UpdateUnlockerConfigRequest): Promise<UnlockerStatusDTO> {
+  return USE_MOCKS
+    ? mockApi.updateUnlockerConfig(req)
+    : request<UnlockerStatusDTO>('/unlocker', jsonPatch(req));
+}
+
+/** POST /api/v1/unlocker/prepare — stage NVIDIA firmware assets for selected families. */
+export async function prepareUnlockerAssets(req?: UnlockerPrepareRequest): Promise<UnlockerStatusDTO> {
+  return USE_MOCKS
+    ? mockApi.prepareUnlockerAssets(req)
+    : request<UnlockerStatusDTO>('/unlocker/prepare', jsonPost(req ?? {}));
 }

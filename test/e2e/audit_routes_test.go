@@ -35,16 +35,17 @@ func TestWebClientRoutesExistOnServer(t *testing.T) {
 
 	// Sanity: the parsers must actually find the known routes; a silently
 	// empty parse would make the audit vacuous.
-	// Counts re-audited 2026-12-24 (in-band reboot Track D): server
-	// 50 → 52 and client 36 → 38 for POST/DELETE /nodes/{id}/reboot.
-	if len(clientRoutes) != 38 {
-		t.Fatalf("parsed %d client request() routes, want 38 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
+	// Counts re-audited 2027-01-01 (nv-uefi-unlocker Track B/D): server
+	// 53 → 57 (GET /boot/{mac}/unlocker.ini + GET/PATCH /api/v1/unlocker +
+	// POST /api/v1/unlocker/prepare) and client 38 → 41.
+	if len(clientRoutes) != 41 {
+		t.Fatalf("parsed %d client request() routes, want 41 — client.ts changed or parser drifted; re-audit", len(clientRoutes))
 	}
 	if len(eventRoutes) != 1 {
 		t.Fatalf("parsed %d EventSource routes, want 1 (GET /api/v1/events)", len(eventRoutes))
 	}
-	if len(serverRoutes) != 53 {
-		t.Fatalf("parsed %d server routes, want 53 — server.go route table changed; re-audit client coverage", len(serverRoutes))
+	if len(serverRoutes) != 57 {
+		t.Fatalf("parsed %d server routes, want 57 — server.go route table changed; re-audit client coverage", len(serverRoutes))
 	}
 
 	for _, r := range append(clientRoutes, eventRoutes...) {

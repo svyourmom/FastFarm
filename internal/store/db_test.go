@@ -134,13 +134,13 @@ func TestMigrationsIdempotentAcrossSequentialOpens(t *testing.T) {
 	}
 	defer s2.Close()
 
-	if n := queryInt(t, s2, `SELECT COUNT(*) FROM schema_migrations`); n != 8 {
-		t.Errorf("schema_migrations rows = %d, want 8", n)
+	if n := queryInt(t, s2, `SELECT COUNT(*) FROM schema_migrations`); n != 9 {
+		t.Errorf("schema_migrations rows = %d, want 9", n)
 	}
 	for _, want := range []struct {
 		version  int
 		filename string
-	}{{1, "001_init.sql"}, {2, "002_clusters.sql"}, {3, "003_time.sql"}, {4, "004_cluster_addons.sql"}, {5, "005_plugins.sql"}, {6, "006_on_demand_builds.sql"}, {7, "007_inventory_yaml.sql"}, {8, "008_reboot_requested.sql"}} {
+	}{{1, "001_init.sql"}, {2, "002_clusters.sql"}, {3, "003_time.sql"}, {4, "004_cluster_addons.sql"}, {5, "005_plugins.sql"}, {6, "006_on_demand_builds.sql"}, {7, "007_inventory_yaml.sql"}, {8, "008_reboot_requested.sql"}, {9, "009_nv_unlocker.sql"}} {
 		var filename string
 		if err := s2.db.QueryRow(`SELECT filename FROM schema_migrations WHERE version = ?`, want.version).Scan(&filename); err != nil {
 			t.Fatalf("read schema_migrations version %d: %v", want.version, err)
@@ -222,8 +222,8 @@ func TestMigration008RebootRequestedFromV7(t *testing.T) {
 	if n.RebootRequested {
 		t.Error("existing v7 node reboot_requested = true, want default false")
 	}
-	if got := queryInt(t, s, `SELECT COUNT(*) FROM schema_migrations`); got != 8 {
-		t.Errorf("schema_migrations rows = %d, want 8", got)
+	if got := queryInt(t, s, `SELECT COUNT(*) FROM schema_migrations`); got != 9 {
+		t.Errorf("schema_migrations rows = %d, want 9", got)
 	}
 }
 
@@ -263,8 +263,8 @@ func TestConcurrentOpensOnFreshDatabase(t *testing.T) {
 		}
 	}()
 
-	if n := queryInt(t, stores[0], `SELECT COUNT(*) FROM schema_migrations`); n != 8 {
-		t.Errorf("schema_migrations rows = %d, want 8", n)
+	if n := queryInt(t, stores[0], `SELECT COUNT(*) FROM schema_migrations`); n != 9 {
+		t.Errorf("schema_migrations rows = %d, want 9", n)
 	}
 }
 

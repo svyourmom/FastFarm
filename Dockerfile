@@ -211,6 +211,38 @@ RUN size=$(stat -c %s /initrd.img); \
 RUN cp /boot/vmlinuz-lts /vmlinuz
 
 # ---------------------------------------------------------------------------
+# Stage 3.5: NVIDIA UEFI Unlocker toolchain (assets CLI + BOOTX64.EFI)
+# ---------------------------------------------------------------------------
+# Compiles physicsdolphin/nv-uefi-unlocker's host-side `assets` extractor for
+# the container's native target arch (linux/amd64 or linux/arm64, musl) and
+# cross-compiles BOOTX64.EFI (x86_64-unknown-uefi --features tx).
+# Constitution §6: ZERO proprietary NVIDIA firmware blobs are downloaded or
+# baked into the image — operators trigger on-demand SHA-256-verified staging
+# into /data/unlocker/ at runtime (docs/PLANS/nv-uefi-unlocker.md).
+FROM mirror.gcr.io/library/rust:1-alpine AS unlocker-builder
+
+ARG FF_NVUU_REPO=https://github.com/physicsdolphin/nv-uefi-unlocker.git
+ARG FF_NVUU_REF=v2.3.0-rc7
+
+RUN apk add --no-cache git musl-dev gcc && \
+    rustup target add x86_64-unknown-uefi
+
+WORKDIR /src/nvuu
+RUN set -eux; \
+    git init .; \
+    git remote add origin "${FF_NVUU_REPO}"; \
+    git fetch --depth 1 origin "${FF_NVUU_REF}"; \
+    git checkout --detach FETCH_HEAD; \
+    cargo build --release -p assets; \
+    cargo build --release -p loader --target x86_64-unknown-uefi --features tx; \
+    mkdir -p /out; \
+    cp target/release/assets /out/nvuu-assets; \
+    cp target/x86_64-unknown-uefi/release/loader.efi /out/BOOTX64.EFI; \
+    chmod 755 /out/nvuu-assets; \
+    chmod 644 /out/BOOTX64.EFI; \
+    printf '%s (%s)\n' "${FF_NVUU_REF}" "$(git rev-parse --short=12 HEAD)" > /out/VERSION
+
+# ---------------------------------------------------------------------------
 # Stage 4: runtime
 # ---------------------------------------------------------------------------
 FROM mirror.gcr.io/library/alpine:3.20
@@ -317,6 +349,10 @@ COPY bundles/ /opt/fastfarm/bundles/
 # directory, so it must stay self-contained (Containerfile + ready agent
 # embedded in it).
 COPY packaging/default-image/Containerfile /opt/fastfarm/default-image/Containerfile
+
+# NVIDIA UEFI Unlocker toolchain (nvuu-assets CLI + BOOTX64.EFI + VERSION);
+# placed before server binary so Go/UI commits reuse this cached layer.
+COPY --from=unlocker-builder /out/ /opt/fastfarm/unlocker/
 
 # Server binary + entrypoint LAST: they change on every Go/UI commit, so
 # every layer above stays cache-warm for code-only changes.

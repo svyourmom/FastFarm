@@ -109,6 +109,10 @@ export interface ReadyRequest {
   clock_tz?: string;
   /** rtc_utc,omitempty — hardware RTC kept in UTC (nil = unknown; additive, §9.8) */
   rtc_utc?: boolean;
+  /** nv_unlock_status,omitempty — unlocked | partial | locked | error */
+  nv_unlock_status?: string;
+  /** nv_unlock_detail,omitempty — short summary of unlock verification */
+  nv_unlock_detail?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -236,6 +240,14 @@ export interface NodeDTO {
   clock_tz?: string;
   /** rtc_utc,omitempty — hardware RTC kept in UTC (nil = unknown; §9.8) */
   rtc_utc?: boolean;
+  /** unlocker_families,omitempty — in-scope NVIDIA unlocker families detected from hardware report */
+  unlocker_families?: string[];
+  /** unlocker_tx_ini,omitempty — per-node extra tx.ini lines */
+  unlocker_tx_ini?: string;
+  /** nv_unlock_status,omitempty — volatile per-boot verdict: unlocked | partial | locked | error */
+  nv_unlock_status?: string;
+  /** nv_unlock_detail,omitempty — short per-boot unlock verification summary */
+  nv_unlock_detail?: string;
   /** last_seen_at,omitempty (*time.Time) */
   last_seen_at?: string;
   created_at: string;
@@ -259,6 +271,8 @@ export interface PatchNodeRequest {
   bmc_user?: string;
   /** Write-only password: omitted keeps the stored value; "" clears it. */
   bmc_password?: string;
+  /** Per-node extra tx.ini lines; "" clears the override. */
+  unlocker_tx_ini?: string;
 }
 
 /** InventoryImportIssueDTO — one import validation error or warning. */
@@ -908,6 +922,58 @@ export interface LogsResponse {
   lines: LogLine[];
   next_seq: number;
   evicted: number;
+}
+
+// ---------------------------------------------------------------------------
+// NVIDIA UEFI Unlocker — dto.go (docs/PLANS/nv-uefi-unlocker.md)
+// ---------------------------------------------------------------------------
+
+/** UnlockerConfigDTO — global nv-uefi-unlocker configuration. */
+export interface UnlockerConfigDTO {
+  mode: string;
+  countdown_sec: number;
+  reconnect: string;
+  quadro: boolean;
+  fail_policy: string;
+  tu10x_payload: string;
+  extra_tx_ini: string;
+}
+
+/** UpdateUnlockerConfigRequest — PATCH /api/v1/unlocker body. */
+export interface UpdateUnlockerConfigRequest {
+  mode?: string;
+  countdown_sec?: number;
+  reconnect?: string;
+  quadro?: boolean;
+  fail_policy?: string;
+  tu10x_payload?: string;
+  extra_tx_ini?: string;
+}
+
+/** UnlockerFamilyStatusDTO — staging readiness for one GPU asset family. */
+export interface UnlockerFamilyStatusDTO {
+  family: string;
+  ready: boolean;
+  missing_files?: string[];
+  total_bytes: number;
+}
+
+/** UnlockerPrepareRequest — POST /api/v1/unlocker/prepare body. */
+export interface UnlockerPrepareRequest {
+  families?: string[];
+  utils_source?: string;
+}
+
+/** UnlockerStatusDTO — GET /api/v1/unlocker payload. */
+export interface UnlockerStatusDTO {
+  available: boolean;
+  version: string;
+  preparing: boolean;
+  last_error?: string;
+  boot_efi_ready: boolean;
+  families: UnlockerFamilyStatusDTO[];
+  config: UnlockerConfigDTO;
+  eligible_nodes: number;
 }
 
 // ---------------------------------------------------------------------------

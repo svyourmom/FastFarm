@@ -18,6 +18,7 @@ const nodeColumns = `id, mac, system_uuid, hostname, arch, status, reboot_reques
 	bmc_ip, bmc_user, bmc_password,
 	pinned_image_id, pending_pinned_image, last_booted_image_id, cluster_id, cluster_role, cluster_image_id, k8s_node, k8s_ready,
 	clock_offset_ms, clock_tz, rtc_utc,
+	unlocker_tx_ini, nv_unlock_status, nv_unlock_detail,
 	last_seen_at, created_at`
 
 // UpsertDiscoveredNode registers an unknown MAC seen PXE-booting into the
@@ -123,9 +124,9 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 		add("reboot_requested", 0)
 	}
 	if patch.Status != nil && *patch.Status != core.StatusOnline {
-		// Kubernetes telemetry belongs to the online boot. Never carry a stale
-		// node name or readiness bit into PXE, Discovery, offline, or disabled.
-		sets = append(sets, "k8s_node = NULL", "k8s_ready = 0")
+		// Kubernetes and volatile UEFI unlocker telemetry belong to the online
+		// boot. Never carry stale values into PXE, Discovery, offline, or disabled.
+		sets = append(sets, "k8s_node = NULL", "k8s_ready = 0", "nv_unlock_status = ''", "nv_unlock_detail = ''")
 	}
 	if patch.IPAddress != nil {
 		add("ip_address", nullString(*patch.IPAddress))
@@ -153,6 +154,9 @@ func (s *Store) UpdateNode(ctx context.Context, id string, patch core.NodePatch)
 	}
 	if patch.LastBootedID != nil {
 		add("last_booted_image_id", nullString(*patch.LastBootedID))
+	}
+	if patch.UnlockerTxINI != nil {
+		add("unlocker_tx_ini", *patch.UnlockerTxINI)
 	}
 	if len(sets) > 0 {
 		q := `UPDATE nodes SET ` + strings.Join(sets, ", ") + ` WHERE id = ?`
@@ -239,7 +243,8 @@ func (s *Store) MarkHeartbeat(ctx context.Context, mac, ipAddress string) (*core
 // last_seen_at, are untouched.
 func (s *Store) MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, error) {
 	res, err := s.db.ExecContext(ctx, `
-		UPDATE nodes SET status = ?, reboot_requested = 0, k8s_node = NULL, k8s_ready = 0
+		UPDATE nodes SET status = ?, reboot_requested = 0, k8s_node = NULL, k8s_ready = 0,
+			nv_unlock_status = '', nv_unlock_detail = ''
 		WHERE status IN (?, ?)
 		  AND last_seen_at IS NOT NULL
 		  AND last_seen_at < ?`,
@@ -254,6 +259,31 @@ func (s *Store) MarkOfflineBefore(ctx context.Context, cutoff time.Time) (int, e
 		return 0, err
 	}
 	return int(n), nil
+}
+
+// MarkNvUnlockState records the volatile per-boot nv-uefi-unlocker verdict
+// reported by a node's ready heartbeat (migration 009). Empty strings clear
+// the stored verdict. An unknown MAC yields sql.ErrNoRows.
+func (s *Store) MarkNvUnlockState(ctx context.Context, mac, status, detail string) error {
+	nmac, err := normalizeMAC(mac)
+	if err != nil {
+		return err
+	}
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE nodes SET nv_unlock_status = ?, nv_unlock_detail = ?
+		WHERE mac = ?`,
+		status, detail, nmac)
+	if err != nil {
+		return fmt.Errorf("store: mark nv unlock state %s: %w", nmac, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // scanNode scans one nodes row (see nodeColumns) into a core.Node.
@@ -274,7 +304,9 @@ func scanNode(row rowScanner) (*core.Node, error) {
 	if err := row.Scan(&n.ID, &n.MAC, &systemUUID, &hostname, &n.Arch, &status, &rebootRequested,
 		&ipAddress, &n.BMCIP, &n.BMCUser, &n.BMCPassword, &pinned, &pendingPin, &lastBooted,
 		&clusterID, &clusterRole, &clusterImageID, &k8sNode, &k8sReady,
-		&clockOffset, &clockTZ, &rtcUTC, &lastSeen, &createdAt); err != nil {
+		&clockOffset, &clockTZ, &rtcUTC,
+		&n.UnlockerTxINI, &n.NvUnlockStatus, &n.NvUnlockDetail,
+		&lastSeen, &createdAt); err != nil {
 		return nil, err
 	}
 	n.Status = core.NodeStatus(status)

@@ -132,6 +132,16 @@ const (
 	// Nodes carrying the #rtc-sync tag opt in individually even while the
 	// global setting is off (tag scope, see RtcSyncTag).
 	SettingTimeRtcSync = "time_rtc_sync"
+
+	// NVIDIA UEFI unlocker settings (docs/PLANS/nv-uefi-unlocker.md).
+	// Disabled by default (nv_unlocker_mode = "off").
+	SettingNvUnlockerMode         = "nv_unlocker_mode"
+	SettingNvUnlockerCountdownSec = "nv_unlocker_countdown_sec"
+	SettingNvUnlockerReconnect    = "nv_unlocker_reconnect"
+	SettingNvUnlockerQuadro       = "nv_unlocker_quadro"
+	SettingNvUnlockerFailPolicy   = "nv_unlocker_fail_policy"
+	SettingNvUnlockerTu10xPayload = "nv_unlocker_tu10x_payload"
+	SettingNvUnlockerExtraTxINI   = "nv_unlocker_extra_tx_ini"
 )
 
 // RtcSyncTag opts an individual node into hardware RTC sync while the global
@@ -139,6 +149,14 @@ const (
 // node/#tag"). Operators attach it as a manual tag on the node; the
 // node-facing time-config endpoint resolves global-OR-tag per MAC.
 const RtcSyncTag = "#rtc-sync"
+
+// NvUnlockTag opts an individual node into the pre-boot nv-uefi-unlocker step
+// when nv_unlocker_mode == "tagged"; NoNvUnlockTag suppresses it unconditionally
+// (even when nv_unlocker_mode == "all").
+const (
+	NvUnlockTag   = "#nv-unlock"
+	NoNvUnlockTag = "#no-nv-unlock"
+)
 
 // --- Clustering (docs/PLANS/kubernetes-clustering.md, migration 002) ----------------
 
@@ -484,6 +502,14 @@ type Node struct {
 	ClockOffsetMS *int64 `json:"clock_offset_ms,omitempty"`
 	ClockTZ       string `json:"clock_tz,omitempty"`
 	RTCUtc        *bool  `json:"rtc_utc,omitempty"`
+
+	// NVIDIA UEFI unlocker per-node tx.ini override and per-boot live unlock
+	// verdict telemetry (migration 009, docs/PLANS/nv-uefi-unlocker.md).
+	// NvUnlockStatus is volatile per boot ("unlocked"|"partial"|"locked"|"error")
+	// and cleared on PXE/Discovery re-entry and offline transitions.
+	UnlockerTxINI  string `json:"unlocker_tx_ini,omitempty"`
+	NvUnlockStatus string `json:"nv_unlock_status,omitempty"`
+	NvUnlockDetail string `json:"nv_unlock_detail,omitempty"`
 
 	LastSeenAt *time.Time `json:"last_seen_at,omitempty"`
 	CreatedAt  time.Time  `json:"created_at"`

@@ -1,6 +1,6 @@
 # Plan: Diskless NVIDIA UEFI Unlocker (`nv-uefi-unlocker`) & `k8s-nvdriver` Integration
 
-> **Status**: 📋 **Planned** — Design decisions resolved; ready for Track 0 contract freeze.
+> **Status**: 🚧 **Implemented in FastFarm** (`e2e/nv-uefi-unlocker` branch: Tracks 0–E complete; Track F companion PR in `svyourmom/fastfarm-images` and bare-metal silicon verification open).
 > **Scope**: [docs/DESIGN_SPEC.md §4 & §7](../DESIGN_SPEC.md) · [docs/CUSTOM_IMAGES.md](../CUSTOM_IMAGES.md) · [docs/KUBERNETES.md](../KUBERNETES.md) · [docs/UI_LAYOUT.md §4.3–§4.4](../UI_LAYOUT.md) · [physicsdolphin/nv-uefi-unlocker](https://github.com/physicsdolphin/nv-uefi-unlocker) · [svyourmom/fastfarm-images (`x86_64/k8s-nvdriver`)](https://github.com/svyourmom/fastfarm-images/tree/main/x86_64/k8s-nvdriver).
 
 ---

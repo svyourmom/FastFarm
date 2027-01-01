@@ -213,6 +213,8 @@ if [ -z "$k3s_bin" ]; then
     fi
 fi
 default_runtime="${FF_K3S_DEFAULT_RUNTIME:-$(cmdline_arg FF_K3S_DEFAULT_RUNTIME)}"
+node_labels_file="${FF_K3S_NODE_LABELS_FILE:-$(cmdline_arg FF_K3S_NODE_LABELS_FILE)}"
+[ -n "$node_labels_file" ] || node_labels_file=/run/fastfarm/k3s-node-labels
 addon_sync_sec=$(num_or 30 "${FF_K8S_ADDON_SYNC_SEC:-$(cmdline_arg FF_K8S_ADDON_SYNC_SEC)}")
 addon_runs=$(num_or 0 "${FF_K8S_ADDON_RUNS:-$(cmdline_arg FF_K8S_ADDON_RUNS)}")
 manifest_dir="${FF_K3S_MANIFEST_DIR:-$(cmdline_arg FF_K3S_MANIFEST_DIR)}"
@@ -725,6 +727,18 @@ control-plane)
     if [ -n "$ip_addr" ]; then
         set -- "$@" --tls-san "$ip_addr" --node-ip "$ip_addr"
     fi
+    if [ -r "$node_labels_file" ]; then
+        while IFS= read -r lbl || [ -n "$lbl" ]; do
+            case "$lbl" in
+                "" | \#* | *[!A-Za-z0-9._/=-]*) continue ;;
+                *=*)
+                    lbl_k=${lbl%%=*}
+                    lbl_v=${lbl#*=}
+                    [ -n "$lbl_k" ] && [ -n "$lbl_v" ] && set -- "$@" --node-label "$lbl"
+                    ;;
+            esac
+        done <"$node_labels_file"
+    fi
     "$k3s_bin" "$@" >>"$log_dir/k3s-server.log" 2>&1 &
     k3s_pid=$!
     waited=0
@@ -779,6 +793,18 @@ worker)
     fi
     if [ -n "$ip_addr" ]; then
         set -- "$@" --node-ip "$ip_addr"
+    fi
+    if [ -r "$node_labels_file" ]; then
+        while IFS= read -r lbl || [ -n "$lbl" ]; do
+            case "$lbl" in
+                "" | \#* | *[!A-Za-z0-9._/=-]*) continue ;;
+                *=*)
+                    lbl_k=${lbl%%=*}
+                    lbl_v=${lbl#*=}
+                    [ -n "$lbl_k" ] && [ -n "$lbl_v" ] && set -- "$@" --node-label "$lbl"
+                    ;;
+            esac
+        done <"$node_labels_file"
     fi
     "$k3s_bin" "$@" >>"$log_dir/k3s-agent.log" 2>&1 &
     k3s_pid=$!

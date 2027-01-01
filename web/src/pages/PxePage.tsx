@@ -13,15 +13,17 @@
  * checkin→checkins, online→ready_callbacks).
  */
 
-import { useRef, type ReactNode } from 'react';
-import { pxeHealth } from '../api/client';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Link } from 'react-router-dom';
+import { getUnlockerStatus, prepareUnlockerAssets, pxeHealth, updateUnlockerConfig } from '../api/client';
 import { useEventStream } from '../api/events';
-import type { AssetReadiness, PXECounters, ServiceState } from '../api/types';
+import type { AssetReadiness, PXECounters, ServiceState, UnlockerConfigDTO } from '../api/types';
 import { useQuery } from '../hooks/useQuery';
-import { relTime } from '../lib/format';
+import { bytes, relTime } from '../lib/format';
 import { CopyButton } from '../components/CopyButton';
 import { IconAlert } from '../components/Icons';
 import { ServiceStatusBadge } from '../components/StatusBadge';
+import { toast } from '../components/Toast';
 
 const card = 'rounded-xl border border-slate-800 bg-slate-900/50';
 const cardHeader = 'border-b border-slate-800 px-4 py-2.5 text-xs font-semibold tracking-wide text-slate-300 uppercase';
@@ -116,6 +118,371 @@ function networkAddress(cidr?: string): string {
   const mask = bits === 0 ? 0 : (~0 << (32 - bits)) >>> 0;
   const net = (ip & mask) >>> 0;
   return `${net >>> 24}.${(net >>> 16) & 255}.${(net >>> 8) & 255}.${net & 255}/${bits}`;
+}
+
+const FAMILY_LABELS: Record<string, string> = {
+  tu10x: 'tu10x (RTX 20 / Turing)',
+  tu11x: 'tu11x (GTX 16)',
+  ga102: 'ga102 (RTX 30 / Ampere)',
+  ad102: 'ad102 (RTX 40 / Ada)',
+};
+
+const inputCls =
+  'rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 text-xs text-slate-200 focus:border-cyan-500 focus:outline-none';
+
+function UnlockerCard() {
+  const { data: status, loading, refresh } = useQuery(getUnlockerStatus, [], { pollMs: 5_000 });
+  const [draft, setDraft] = useState<UnlockerConfigDTO | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [saveErr, setSaveErr] = useState<string | null>(null);
+  const [stageFamily, setStageFamily] = useState('all');
+  const [stagingReq, setStagingReq] = useState(false);
+
+  // Sync draft from server whenever the user has no unsaved edits.
+  useEffect(() => {
+    if (status && !dirty) {
+      setDraft(status.config);
+    }
+  }, [status, dirty]);
+
+  const updateDraft = (patch: Partial<UnlockerConfigDTO>) => {
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+    setDirty(true);
+    setSaveErr(null);
+  };
+
+  const saveConfig = async () => {
+    if (!draft || saving) return;
+    setSaving(true);
+    setSaveErr(null);
+    try {
+      const updated = await updateUnlockerConfig(draft);
+      setDraft(updated.config);
+      setDirty(false);
+      toast('NVIDIA UEFI Unlocker configuration saved', 'success');
+      refresh();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to save unlocker configuration';
+      setSaveErr(msg);
+      toast(msg, 'error');
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const triggerStage = async () => {
+    if (stagingReq) return;
+    setStagingReq(true);
+    try {
+      await prepareUnlockerAssets({ families: [stageFamily] });
+      toast(`Started staging unlocker assets (${stageFamily})`, 'success');
+      refresh();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : 'Failed to start asset staging', 'error');
+    } finally {
+      setStagingReq(false);
+    }
+  };
+
+  if (loading && !status) {
+    return (
+      <section className={card}>
+        <header className={cardHeader}>NVIDIA UEFI Unlocker</header>
+        <div className="px-4 py-3 text-xs text-slate-500">Loading unlocker status…</div>
+      </section>
+    );
+  }
+  if (!status || !draft) return null;
+
+  const isPreparing = status.preparing || stagingReq;
+
+  return (
+    <section className={card} aria-label="NVIDIA UEFI Unlocker">
+      <header className={`${cardHeader} flex flex-wrap items-center justify-between gap-2`}>
+        <div className="flex flex-wrap items-center gap-2">
+          <span>NVIDIA UEFI Unlocker</span>
+          {status.version && (
+            <span className="rounded-full border border-slate-700 bg-slate-800/80 px-2 py-0.5 font-mono text-[10px] font-normal text-slate-300 normal-case">
+              {status.version}
+            </span>
+          )}
+          <span
+            className={`rounded-full border px-2 py-0.5 text-[10px] font-medium normal-case ${
+              status.boot_efi_ready
+                ? 'border-green-500/40 bg-green-500/10 text-green-400'
+                : 'border-red-500/40 bg-red-500/10 text-red-400'
+            }`}
+          >
+            BOOTX64.EFI {status.boot_efi_ready ? '● Ready' : '✗ Missing'}
+          </span>
+        </div>
+        <div className="flex items-center gap-3 text-[11px] font-normal normal-case">
+          <span className="text-slate-400">
+            Eligible nodes: <strong className="font-mono text-slate-200">{status.eligible_nodes}</strong>
+          </span>
+          <Link to="/logs" className="text-cyan-400 hover:underline">
+            View logs
+          </Link>
+        </div>
+      </header>
+
+      <div className="px-4 py-3">
+        {!status.available && (
+          <div className="mb-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-200/90">
+            Unlocker toolchain (<code className="text-amber-300">nvuu-assets</code> /{' '}
+            <code className="text-amber-300">BOOTX64.EFI</code>) is not installed on this server.
+            Run the FastFarm container image or set{' '}
+            <code className="text-amber-300">FF_UNLOCKER_BIN_DIR</code>.
+          </div>
+        )}
+
+        {status.last_error && (
+          <div className="mb-3 rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+            Last staging error: {status.last_error}
+          </div>
+        )}
+
+        <div className="grid gap-6 lg:grid-cols-2">
+          {/* Left: Firmware family staging */}
+          <div className="flex flex-col gap-3">
+            <div>
+              <div className="mb-2 text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
+                Firmware Asset Families
+              </div>
+              <div className="flex flex-col gap-1.5">
+                {status.families.map((fam) => (
+                  <div
+                    key={fam.family}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs"
+                  >
+                    <span className="font-mono text-slate-300">
+                      {FAMILY_LABELS[fam.family] ?? fam.family}
+                    </span>
+                    <div className="flex items-center gap-2">
+                      {fam.total_bytes > 0 && (
+                        <span className="font-mono text-[11px] text-slate-500">
+                          {bytes(fam.total_bytes)}
+                        </span>
+                      )}
+                      <span
+                        title={
+                          fam.missing_files?.length
+                            ? `Missing: ${fam.missing_files.join(', ')}`
+                            : 'All family assets staged'
+                        }
+                        className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+                          fam.ready
+                            ? 'border-green-500/40 bg-green-500/10 text-green-400'
+                            : isPreparing
+                              ? 'border-amber-500/40 bg-amber-500/10 text-amber-400'
+                              : 'border-slate-700 bg-slate-900 text-slate-400'
+                        }`}
+                      >
+                        {fam.ready ? '● Staged' : isPreparing ? '◌ Staging…' : 'Not staged'}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <select
+                aria-label="Unlocker family to stage"
+                className={inputCls}
+                value={stageFamily}
+                onChange={(e) => setStageFamily(e.target.value)}
+                disabled={isPreparing || !status.available}
+              >
+                <option value="all">All families</option>
+                {status.families.map((fam) => (
+                  <option key={fam.family} value={fam.family}>
+                    {fam.family} only
+                  </option>
+                ))}
+              </select>
+              <button
+                type="button"
+                disabled={isPreparing || !status.available}
+                onClick={() => void triggerStage()}
+                className="rounded-lg border border-cyan-600/60 bg-cyan-600/20 px-3 py-1.5 text-xs font-medium text-cyan-200 hover:bg-cyan-600/30 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {isPreparing ? 'Staging assets…' : 'Stage Assets'}
+              </button>
+            </div>
+
+            <p className="text-[11px] leading-relaxed text-slate-500">
+              Proprietary NVIDIA firmware blobs are never bundled in FastFarm; staging downloads
+              and SHA-256 verifies them on demand into{' '}
+              <code className="text-slate-400">/data/unlocker/assets/</code>. Air-gapped sites can
+              drop pre-staged files directly into that directory.
+            </p>
+          </div>
+
+          {/* Right: Global boot policy */}
+          <div className="flex flex-col gap-2.5">
+            <div className="text-[11px] font-semibold tracking-wide text-slate-500 uppercase">
+              Global Boot Policy
+            </div>
+
+            <div className="grid grid-cols-[130px_minmax(0,1fr)] items-center gap-x-3 gap-y-2 text-xs">
+              <label htmlFor="unlocker-mode" className="text-slate-500">
+                Mode
+              </label>
+              <select
+                id="unlocker-mode"
+                className={inputCls}
+                value={draft.mode}
+                onChange={(e) => updateDraft({ mode: e.target.value })}
+              >
+                <option value="off">Off (disabled)</option>
+                <option value="tagged">Tagged (#nv-unlock nodes only)</option>
+                <option value="all">All supported GPUs (except #no-nv-unlock)</option>
+              </select>
+
+              <label htmlFor="unlocker-countdown" className="text-slate-500">
+                Countdown (sec)
+              </label>
+              <input
+                id="unlocker-countdown"
+                type="number"
+                min={0}
+                max={30}
+                className={`${inputCls} w-28 font-mono`}
+                value={draft.countdown_sec}
+                onChange={(e) =>
+                  updateDraft({ countdown_sec: Math.max(0, Math.min(30, Number(e.target.value) || 0)) })
+                }
+              />
+
+              <label htmlFor="unlocker-reconnect" className="text-slate-500">
+                GOP Reconnect
+              </label>
+              <select
+                id="unlocker-reconnect"
+                className={inputCls}
+                value={draft.reconnect}
+                onChange={(e) => updateDraft({ reconnect: e.target.value })}
+              >
+                <option value="on">On (default)</option>
+                <option value="off">Off (use if BIOS hangs on video reconnect)</option>
+              </select>
+
+              <label htmlFor="unlocker-fail" className="text-slate-500">
+                Failure Policy
+              </label>
+              <select
+                id="unlocker-fail"
+                className={inputCls}
+                value={draft.fail_policy}
+                onChange={(e) => updateDraft({ fail_policy: e.target.value })}
+              >
+                <option value="continue">Continue boot (verify logs LOCKED)</option>
+                <option value="halt">Halt in iPXE shell</option>
+              </select>
+
+              <span className="text-slate-500">Quadro Override</span>
+              <label className="inline-flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={draft.quadro}
+                  onChange={(e) => updateDraft({ quadro: e.target.checked })}
+                  className="size-3.5 rounded border-slate-600 bg-slate-900 text-cyan-500 focus:ring-cyan-500"
+                />
+                <span>
+                  Enable <code className="text-slate-400">quadro = on</code>
+                </span>
+              </label>
+            </div>
+
+            <details className="mt-1 rounded-lg border border-slate-800 bg-slate-950/60">
+              <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200">
+                Advanced (TU10x Payload &amp; Extra tx.ini)
+              </summary>
+              <div className="flex flex-col gap-3 border-t border-slate-800 px-3 py-3 text-xs">
+                <div className="grid grid-cols-[120px_minmax(0,1fr)] items-center gap-2">
+                  <label htmlFor="unlocker-tu10x-payload" className="text-slate-500">
+                    TU10x Payload
+                  </label>
+                  <select
+                    id="unlocker-tu10x-payload"
+                    className={inputCls}
+                    value={draft.tu10x_payload}
+                    onChange={(e) => updateDraft({ tu10x_payload: e.target.value })}
+                  >
+                    <option value="all-gates">all-gates (default — required for TPC/GPC unlock)</option>
+                    <option value="ss">ss (conservative 2-write, skips all-gates)</option>
+                  </select>
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Changing <code className="text-slate-400">tu10x_payload</code> updates how{' '}
+                  <code className="text-slate-400">tu10x</code> assets are generated — re-stage{' '}
+                  <code className="text-slate-400">tu10x</code> after changing it.
+                </p>
+
+                <div>
+                  <label htmlFor="unlocker-extra-ini" className="mb-1 block text-slate-500">
+                    Global Extra <code className="text-slate-400">tx.ini</code> Lines
+                  </label>
+                  <textarea
+                    id="unlocker-extra-ini"
+                    rows={4}
+                    spellCheck={false}
+                    className={`${inputCls} w-full font-mono text-[11px] leading-relaxed`}
+                    placeholder={'# e.g.\n# rebar = auto\n# tpc_unlock = all-off'}
+                    value={draft.extra_tx_ini}
+                    onChange={(e) => updateDraft({ extra_tx_ini: e.target.value })}
+                  />
+                  <p className="mt-1 text-[11px] text-slate-500">
+                    Validated on save against known <code className="text-slate-400">tx.ini</code>{' '}
+                    keys. Per-node overrides can also be set in the Inventory Node Inspector.
+                  </p>
+                </div>
+              </div>
+            </details>
+
+            {saveErr && (
+              <div className="rounded-lg border border-red-500/50 bg-red-500/10 px-3 py-2 text-xs text-red-300">
+                {saveErr}
+              </div>
+            )}
+
+            <div className="mt-1 flex items-center justify-end gap-2">
+              {dirty && (
+                <button
+                  type="button"
+                  disabled={saving}
+                  onClick={() => {
+                    setDraft(status.config);
+                    setDirty(false);
+                    setSaveErr(null);
+                  }}
+                  className="rounded-lg border border-slate-700 px-3 py-1.5 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                >
+                  Reset
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={saving || !dirty}
+                onClick={() => void saveConfig()}
+                className="rounded-lg bg-cyan-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-40"
+              >
+                {saving ? 'Saving…' : 'Save Policy'}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <p className="mt-3 border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-500">
+          Volatile pre-boot UEFI replay only (no GPU VBIOS/EEPROM writes). Requires UEFI x86_64
+          with Secure Boot disabled; cold power-cycling a node clears all unlocked state. See{' '}
+          <code className="text-slate-400">docs/UEFI_UNLOCKER.md</code>.
+        </p>
+      </div>
+    </section>
+  );
 }
 
 export function PxePage() {
@@ -596,6 +963,9 @@ export function PxePage() {
           </div>
         </section>
       </div>
+
+      {/* NVIDIA UEFI Unlocker (docs/UEFI_UNLOCKER.md) */}
+      <UnlockerCard />
 
       {/* Head-Node Mode discoverability footnote (rendered only with the
           gateway off; the enabled page already carries the full panel). */}

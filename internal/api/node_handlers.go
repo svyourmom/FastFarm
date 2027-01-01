@@ -9,6 +9,7 @@ import (
 
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/plugins"
+	"github.com/svyourmom/fastfarm/internal/unlocker"
 )
 
 // handleListNodes answers GET /api/v1/nodes: node summaries (no hardware
@@ -89,6 +90,13 @@ func (s *Server) handlePatchNode(w http.ResponseWriter, r *http.Request) {
 		BMCIP:              req.BMCIP,
 		BMCUser:            req.BMCUser,
 		BMCPassword:        req.BMCPassword,
+		UnlockerTxINI:      req.UnlockerTxINI,
+	}
+	if req.UnlockerTxINI != nil {
+		if err := unlocker.ValidateExtraTxINI(*req.UnlockerTxINI, true); err != nil {
+			writeError(w, http.StatusBadRequest, "%v", err)
+			return
+		}
 	}
 	if req.PinnedImageID != nil && req.PendingPinnedImage == nil {
 		clearPending := ""
@@ -292,8 +300,11 @@ func (s *Server) nodeDTO(ctx context.Context, n core.Node, withHardware bool) (c
 	}
 	dto := renderNodeDTO(n, tags, imageNames)
 	if withHardware {
-		if report, err := s.st.LatestHardwareReport(ctx, n.ID); err == nil {
+		if report, err := s.st.LatestHardwareReport(ctx, n.ID); err == nil && report != nil {
 			dto.Hardware = report
+			if n.Arch == core.ArchX86_64 {
+				dto.UnlockerFamilies = unlocker.DetectFamilies(*report)
+			}
 		}
 	}
 	return dto, nil
@@ -326,6 +337,9 @@ func renderNodeDTO(n core.Node, tags []core.NodeTag, imageNames map[string]strin
 		ClockOffsetMS:      n.ClockOffsetMS,
 		ClockTZ:            n.ClockTZ,
 		RTCUtc:             n.RTCUtc,
+		UnlockerTxINI:      n.UnlockerTxINI,
+		NvUnlockStatus:     n.NvUnlockStatus,
+		NvUnlockDetail:     n.NvUnlockDetail,
 		LastSeenAt:         n.LastSeenAt,
 		CreatedAt:          n.CreatedAt,
 		Tags:               []string{},

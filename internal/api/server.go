@@ -34,6 +34,7 @@ import (
 	"github.com/svyourmom/fastfarm/internal/builder"
 	"github.com/svyourmom/fastfarm/internal/core"
 	"github.com/svyourmom/fastfarm/internal/plugins"
+	"github.com/svyourmom/fastfarm/internal/unlocker"
 )
 
 // maxRequestBody bounds JSON request bodies (hardware reports are small;
@@ -58,6 +59,7 @@ type Server struct {
 	gitSync    GitSyncer
 	logRing    core.LogRing
 	plugins    *plugins.Service
+	unlocker   *unlocker.Manager
 
 	webFS        fs.FS  // embedded SPA (nil → static serving disabled)
 	baseURL      string // fixed base for absolute asset URLs ("" → derive from request Host)
@@ -124,6 +126,10 @@ func WithGitSync(g GitSyncer) Option { return func(s *Server) { s.gitSync = g } 
 // WithPlugins wires the companion-plugin registry, action proxy, and lifecycle
 // hook dispatcher. Without it every /api/v1/plugins route answers 501.
 func WithPlugins(p *plugins.Service) Option { return func(s *Server) { s.plugins = p } }
+
+// WithUnlocker wires the diskless NVIDIA UEFI unlocker asset manager
+// (docs/PLANS/nv-uefi-unlocker.md).
+func WithUnlocker(u *unlocker.Manager) Option { return func(s *Server) { s.unlocker = u } }
 
 // WithWebFS wires the embedded SPA bundle (web.FS()). Without it, non-API
 // paths answer 404 instead of serving the UI.
@@ -197,6 +203,7 @@ func (s *Server) Handler() http.Handler {
 	// ssh_pubkey route wins over the /boot/{file...} catch-all (Go's mux
 	// prefers more specific patterns).
 	mux.HandleFunc("GET /boot/ssh_pubkey", s.handleSSHPubkey)
+	mux.HandleFunc("GET /boot/{mac}/unlocker.ini", s.handleUnlockerINI)
 	mux.HandleFunc("GET /boot/{file...}", s.handleIPXEScript)
 	mux.HandleFunc("POST /api/v1/checkin", s.handleCheckin)
 	mux.HandleFunc("POST /api/v1/nodes/{mac}/ready", s.handleReady)
@@ -228,6 +235,11 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/v1/selection/preview", s.handleSelectionPreview)
 	mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
 	mux.HandleFunc("PATCH /api/v1/settings", s.handleUpdateSettings)
+
+	// NVIDIA UEFI Unlocker (docs/PLANS/nv-uefi-unlocker.md).
+	mux.HandleFunc("GET /api/v1/unlocker", s.handleGetUnlocker)
+	mux.HandleFunc("PATCH /api/v1/unlocker", s.handleUpdateUnlocker)
+	mux.HandleFunc("POST /api/v1/unlocker/prepare", s.handlePrepareUnlocker)
 
 	// Companion plugins (docs/PLUGINS.md §4).
 	mux.HandleFunc("POST /api/v1/plugins/register", s.handleRegisterPlugin)

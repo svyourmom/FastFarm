@@ -53,6 +53,33 @@ function PreseededDash() {
   return <span title={preseededTitle}>—</span>;
 }
 
+/** Lightweight per-boot NVIDIA UEFI Unlocker verdict badge (docs/UEFI_UNLOCKER.md). */
+function NvUnlockVerdictBadge({ status, detail }: { status?: string; detail?: string }) {
+  if (!status) return null;
+  const styles: Record<string, string> = {
+    unlocked: 'border-green-500/40 bg-green-500/10 text-green-300',
+    partial: 'border-amber-500/40 bg-amber-500/10 text-amber-300',
+    locked: 'border-red-500/40 bg-red-500/10 text-red-300',
+    error: 'border-red-500/40 bg-red-500/10 text-red-300',
+  };
+  const labels: Record<string, string> = {
+    unlocked: 'Unlocked',
+    partial: 'Partial unlock',
+    locked: 'Locked',
+    error: 'Unlock error',
+  };
+  return (
+    <span
+      title={detail || `nv-unlock: ${status}`}
+      className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[10px] font-medium ${
+        styles[status] ?? 'border-slate-700 bg-slate-800/60 text-slate-300'
+      }`}
+    >
+      {labels[status] ?? `nv-unlock: ${status}`}
+    </span>
+  );
+}
+
 // --- Node Inspector Drawer ------------------------------------------------------
 
 function NodeDrawer({
@@ -81,12 +108,25 @@ function NodeDrawer({
   const [bmcPassword, setBmcPassword] = useState('');
   const [bmcConfigured, setBmcConfigured] = useState(false);
   const [bmcSaving, setBmcSaving] = useState(false);
+  const [unlockerIni, setUnlockerIni] = useState('');
+  const [unlockerIniSaving, setUnlockerIniSaving] = useState(false);
+  const [unlockerIniErr, setUnlockerIniErr] = useState<string | null>(null);
 
   const hasBmcPlugin = plugins.some((p) => p.needs_bmc_creds);
   const hasExistingBmcData = Boolean(
     node && (node.bmc_ip || node.bmc_user || node.has_bmc_password),
   );
   const showBmcSection = hasBmcPlugin || hasExistingBmcData;
+
+  const showUnlockerSection = Boolean(
+    node &&
+      node.arch === 'x86_64' &&
+      ((node.unlocker_families?.length ?? 0) > 0 ||
+        node.nv_unlock_status ||
+        node.unlocker_tx_ini ||
+        node.tags.includes('#nv-unlock') ||
+        node.tags.includes('#no-nv-unlock')),
+  );
 
   const selectableImages = (imgData?.images ?? []).filter(
     (i) => i.enabled && (i.build_status === 'ready' || i.build_status === 'pending' || i.build_status === 'building'),
@@ -116,6 +156,41 @@ function NodeDrawer({
     setBmcPassword('');
     setBmcConfigured(node.has_bmc_password);
   }, [node?.id, node?.has_bmc_password]);
+
+  useEffect(() => {
+    setUnlockerIni(node?.unlocker_tx_ini ?? '');
+    setUnlockerIniErr(null);
+  }, [node?.id, node?.unlocker_tx_ini]);
+
+  const saveUnlockerIni = async (value: string) => {
+    if (!node || unlockerIniSaving) return;
+    setUnlockerIniSaving(true);
+    setUnlockerIniErr(null);
+    try {
+      await patchNode(nodeId, { unlocker_tx_ini: value });
+      toast(value.trim() ? 'Per-node tx.ini override saved' : 'Per-node tx.ini override cleared', 'success');
+      refresh();
+      onNodeChanged();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Failed to save tx.ini override';
+      setUnlockerIniErr(msg);
+      toast(msg, 'error');
+    } finally {
+      setUnlockerIniSaving(false);
+    }
+  };
+
+  const toggleNvUnlockTag = () => {
+    if (!node) return;
+    const hasTag = node.manual_tags.includes('#nv-unlock');
+    const next = hasTag
+      ? node.manual_tags.filter((t) => t !== '#nv-unlock')
+      : [...node.manual_tags.filter((t) => t !== '#no-nv-unlock'), '#nv-unlock'];
+    void apply(
+      { manual_tags: next },
+      hasTag ? 'Removed #nv-unlock tag' : 'Added #nv-unlock tag (takes effect on next PXE boot)',
+    );
+  };
 
   const saveBmc = async () => {
     if (!node || bmcSaving) return;
@@ -275,6 +350,7 @@ function NodeDrawer({
                 <div className="flex flex-wrap items-center gap-2">
                   <span className="text-xs text-slate-500">Status:</span>
                   <NodeStatusBadge status={node.status} />
+                  <NvUnlockVerdictBadge status={node.nv_unlock_status} detail={node.nv_unlock_detail} />
                 </div>
                 {node.arch === '' && (
                   <p className="mt-2 text-xs text-slate-500" title={preseededTitle}>
@@ -507,6 +583,122 @@ function NodeDrawer({
               )}
 
               <NodePluginActions node={node} plugins={plugins} onCompleted={onPluginsChanged} />
+
+              {/* NVIDIA UEFI Unlocker */}
+              {showUnlockerSection && (
+                <section className={section} aria-label="NVIDIA UEFI Unlocker">
+                  <h3 className={sectionTitle}>NVIDIA UEFI Unlocker</h3>
+                  <div className="flex flex-col gap-2.5 text-xs">
+                    <div className="flex items-center gap-2">
+                      <span className="w-24 shrink-0 text-slate-500">GPU Families</span>
+                      <div className="flex flex-wrap gap-1">
+                        {node.unlocker_families && node.unlocker_families.length > 0 ? (
+                          node.unlocker_families.map((fam) => (
+                            <span
+                              key={fam}
+                              className="rounded-full border border-cyan-500/40 bg-cyan-500/10 px-2 py-0.5 font-mono text-[10px] text-cyan-300"
+                            >
+                              {fam}
+                            </span>
+                          ))
+                        ) : (
+                          <span className="text-slate-500">none detected</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-start gap-2">
+                      <span className="w-24 shrink-0 pt-0.5 text-slate-500">Last Verdict</span>
+                      <div className="min-w-0 flex-1">
+                        {node.nv_unlock_status ? (
+                          <div className="flex flex-col items-start gap-1">
+                            <NvUnlockVerdictBadge
+                              status={node.nv_unlock_status}
+                              detail={node.nv_unlock_detail}
+                            />
+                            {node.nv_unlock_detail && (
+                              <span className="font-mono text-[11px] break-all text-slate-400">
+                                {node.nv_unlock_detail}
+                              </span>
+                            )}
+                          </div>
+                        ) : (
+                          <span className="text-slate-500">Not reported this boot</span>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <span className="w-24 shrink-0 text-slate-500">Opt-in Tag</span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={toggleNvUnlockTag}
+                          className={`rounded-lg border px-2.5 py-1 text-xs font-medium ${
+                            node.manual_tags.includes('#nv-unlock')
+                              ? 'border-cyan-500/50 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25'
+                              : 'border-slate-700 text-slate-300 hover:bg-slate-800'
+                          }`}
+                        >
+                          {node.manual_tags.includes('#nv-unlock') ? 'Remove #nv-unlock' : 'Add #nv-unlock'}
+                        </button>
+                        {node.tags.includes('#no-nv-unlock') && (
+                          <span className="text-[11px] text-amber-300">
+                            #no-nv-unlock active (opted out)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    <details
+                      open={Boolean(node.unlocker_tx_ini)}
+                      className="rounded-lg border border-slate-800 bg-slate-950/60"
+                    >
+                      <summary className="cursor-pointer select-none px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200">
+                        Per-Node <code className="text-slate-300">tx.ini</code> Override
+                        {node.unlocker_tx_ini ? ' (configured)' : ''}
+                      </summary>
+                      <div className="flex flex-col gap-2 border-t border-slate-800 px-3 py-2.5">
+                        <textarea
+                          rows={4}
+                          spellCheck={false}
+                          aria-label="Per-node tx.ini override"
+                          className={`${input} w-full font-mono text-[11px] leading-relaxed`}
+                          placeholder={'# Merged after global Extra tx.ini\n# select_bdf = 01:00.0\n# rebar = auto'}
+                          value={unlockerIni}
+                          onChange={(e) => {
+                            setUnlockerIni(e.target.value);
+                            setUnlockerIniErr(null);
+                          }}
+                        />
+                        {unlockerIniErr && (
+                          <p className="text-[11px] text-red-400">{unlockerIniErr}</p>
+                        )}
+                        <div className="flex items-center justify-end gap-2">
+                          {node.unlocker_tx_ini && (
+                            <button
+                              type="button"
+                              disabled={unlockerIniSaving}
+                              onClick={() => void saveUnlockerIni('')}
+                              className="rounded-lg border border-slate-700 px-2.5 py-1 text-xs text-slate-300 hover:bg-slate-800 disabled:opacity-50"
+                            >
+                              Clear
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            disabled={unlockerIniSaving || unlockerIni === (node.unlocker_tx_ini ?? '')}
+                            onClick={() => void saveUnlockerIni(unlockerIni)}
+                            className="rounded-lg bg-cyan-600 px-2.5 py-1 text-xs font-medium text-white hover:bg-cyan-500 disabled:cursor-not-allowed disabled:opacity-40"
+                          >
+                            {unlockerIniSaving ? 'Saving…' : 'Save Override'}
+                          </button>
+                        </div>
+                      </div>
+                    </details>
+                  </div>
+                </section>
+              )}
 
               {/* Tags */}
               <div className={section}>
@@ -1257,7 +1449,10 @@ export function InventoryPage() {
                         <div className="font-mono text-[10px] text-slate-500">{n.mac}</div>
                       </td>
                       <td className="px-4 py-2.5">
-                        <NodeStatusBadge status={n.status} />
+                        <div className="flex flex-col items-start gap-1">
+                          <NodeStatusBadge status={n.status} />
+                          <NvUnlockVerdictBadge status={n.nv_unlock_status} detail={n.nv_unlock_detail} />
+                        </div>
                       </td>
                       <td className="px-4 py-2.5 font-mono text-xs text-slate-400">
                         {n.arch === '' ? <PreseededDash /> : n.arch}
@@ -1329,7 +1524,10 @@ export function InventoryPage() {
                           {n.hostname ?? n.id}
                         </span>
                       </span>
-                      <NodeStatusBadge status={n.status} />
+                      <span className="flex shrink-0 items-center gap-1.5">
+                        <NvUnlockVerdictBadge status={n.nv_unlock_status} detail={n.nv_unlock_detail} />
+                        <NodeStatusBadge status={n.status} />
+                      </span>
                     </div>
                     <div className="mt-1 font-mono text-[10px] text-slate-500" title={n.arch === '' ? preseededTitle : undefined}>
                       {n.mac} · {n.arch === '' ? '—' : n.arch}

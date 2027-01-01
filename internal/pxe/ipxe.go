@@ -71,6 +71,25 @@ type DiscoveryParams struct {
 	KernelArgs string
 }
 
+// UnlockerParams describes the optional pre-boot nv-uefi-unlocker UEFI step
+// injected before booting an assigned x86_64 image (docs/PLANS/nv-uefi-unlocker.md).
+// When nil on ImageParams, RenderImage produces the exact pre-unlocker script.
+type UnlockerParams struct {
+	// BaseURL is the FastFarm HTTP root (e.g. "http://192.168.1.50:8080").
+	BaseURL string
+	// TxINIPath is the per-MAC tx.ini path (e.g. "/boot/aa:bb:cc:dd:ee:01/unlocker.ini").
+	TxINIPath string
+	// AssetPrefix is the HTTP path prefix for staged assets (default "/assets/unlocker").
+	AssetPrefix string
+	// Families lists the matched GPU families (for console echo diagnostics).
+	Families []string
+	// AssetFiles lists the .bin files to imgfetch into iPXE's virtual FS.
+	AssetFiles []string
+	// FailHalt, when true, exits iPXE with status 1 on unlocker failure instead
+	// of falling through to OS boot (fail_policy = "halt").
+	FailHalt bool
+}
+
 // ImageParams describes one assigned image's boot artifacts as absolute URLs
 // (rooted at the FastFarm HTTP server). RootfsURL is handed to the image's
 // boot hook (initramfs) via the "rootfs=" kernel parameter so it can fetch
@@ -82,6 +101,8 @@ type ImageParams struct {
 	// KernelArgs is the image's kernel_args (images.kernel_args), appended
 	// after the rootfs parameter (may be empty).
 	KernelArgs string
+	// Unlocker optionally prepends a UEFI-only nv-uefi-unlocker chain step.
+	Unlocker *UnlockerParams
 }
 
 // RenderDiscovery renders the Discovery OS boot script.
@@ -98,11 +119,58 @@ func RenderDiscovery(p DiscoveryParams) string {
 }
 
 // RenderImage renders the boot script for an assigned image. The rootfs URL
-// is passed to the image's boot hook as a kernel parameter.
+// is passed to the image's boot hook as a kernel parameter. When p.Unlocker is
+// non-nil, an EFI-guarded nv-uefi-unlocker pre-boot chain step is prepended.
 func RenderImage(p ImageParams) string {
 	var b strings.Builder
 	b.WriteString(ipxeHeader)
 	b.WriteByte('\n')
+	if u := p.Unlocker; u != nil {
+		prefix := u.AssetPrefix
+		if prefix == "" {
+			prefix = "/assets/unlocker"
+		}
+		prefix = strings.TrimRight(prefix, "/")
+		writeLine(&b, "iseq ${platform} efi || goto ff_boot")
+		b.WriteByte('\n')
+		fams := strings.Join(u.Families, ",")
+		if fams == "" {
+			fams = "auto"
+		}
+		writeLine(&b, "echo FastFarm: running nv-uefi-unlocker (families: "+sanitizeArchForEcho(fams)+")...")
+		b.WriteByte('\n')
+		writeLine(&b, "imgfetch --name tx.ini "+JoinURL(u.BaseURL, u.TxINIPath)+" || goto ff_unlock_fail")
+		b.WriteByte('\n')
+		writeLine(&b, "imgfetch --name tx-no-early-reconnect.txt "+JoinURL(u.BaseURL, prefix+"/tx-no-early-reconnect.txt")+" || goto ff_unlock_fail")
+		b.WriteByte('\n')
+		for _, f := range u.AssetFiles {
+			writeLine(&b, "imgfetch --name "+f+" "+JoinURL(u.BaseURL, prefix+"/"+f)+" || goto ff_unlock_fail")
+			b.WriteByte('\n')
+		}
+		writeLine(&b, "chain "+JoinURL(u.BaseURL, prefix+"/BOOTX64.EFI")+" || goto ff_unlock_fail")
+		b.WriteByte('\n')
+		writeLine(&b, "imgfree")
+		b.WriteByte('\n')
+		writeLine(&b, "goto ff_boot")
+		b.WriteByte('\n')
+		writeLine(&b, ":ff_unlock_fail")
+		b.WriteByte('\n')
+		if u.FailHalt {
+			writeLine(&b, "echo FastFarm: ERROR nv-uefi-unlocker failed -- halting boot (fail_policy=halt)")
+			b.WriteByte('\n')
+			writeLine(&b, "imgfree")
+			b.WriteByte('\n')
+			writeLine(&b, "exit 1")
+			b.WriteByte('\n')
+		} else {
+			writeLine(&b, "echo FastFarm: WARNING nv-uefi-unlocker failed -- continuing OS boot")
+			b.WriteByte('\n')
+			writeLine(&b, "imgfree")
+			b.WriteByte('\n')
+		}
+		writeLine(&b, ":ff_boot")
+		b.WriteByte('\n')
+	}
 	args := p.KernelArgs
 	if p.RootfsURL != "" {
 		if args != "" {

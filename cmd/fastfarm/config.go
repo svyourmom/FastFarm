@@ -47,13 +47,15 @@ type Config struct {
 	DHCP DHCPConfig
 
 	// Derived paths (docs/DESIGN_SPEC.md §8).
-	DBPath        string // <data>/db/fastfarm.db
-	DiscoveryDir  string // <data>/discovery
-	ImageDir      string // <data>/images
-	SourcesDir    string // <data>/sources
-	BootloaderDir string // <data>/bootloaders
-	GitWorkDir    string // <data>/gitsync
-	DefaultImgDir string // <data>/images/default
+	DBPath         string // <data>/db/fastfarm.db
+	DiscoveryDir   string // <data>/discovery
+	ImageDir       string // <data>/images
+	SourcesDir     string // <data>/sources
+	BootloaderDir  string // <data>/bootloaders
+	GitWorkDir     string // <data>/gitsync
+	DefaultImgDir  string // <data>/images/default
+	UnlockerDir    string // <data>/unlocker
+	UnlockerBinDir string // FF_UNLOCKER_BIN_DIR (default /opt/fastfarm/unlocker when present)
 }
 
 // DHCPConfig is the FF_DHCP_* environment block (docs/DHCP_GATEWAY.md §4):
@@ -117,7 +119,20 @@ func LoadConfig(getenv func(string) string) Config {
 	cfg.BootloaderDir = filepath.Join(cfg.DataDir, "bootloaders")
 	cfg.GitWorkDir = filepath.Join(cfg.DataDir, "gitsync")
 	cfg.DefaultImgDir = filepath.Join(cfg.ImageDir, "default")
+	cfg.UnlockerDir = filepath.Join(cfg.DataDir, "unlocker")
+	cfg.UnlockerBinDir = resolveUnlockerBinDir(getenv("FF_UNLOCKER_BIN_DIR"))
 	return cfg
+}
+
+func resolveUnlockerBinDir(env string) string {
+	if s := strings.TrimSpace(env); s != "" {
+		return s
+	}
+	const def = "/opt/fastfarm/unlocker"
+	if st, err := os.Stat(def); err == nil && st.IsDir() {
+		return def
+	}
+	return ""
 }
 
 // parseLogRingLines resolves FF_LOG_RING_LINES. Malformed values retain the

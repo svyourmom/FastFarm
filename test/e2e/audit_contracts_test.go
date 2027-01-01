@@ -31,10 +31,10 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		tsName     string
 		wantFields int // sanity: catches vacuous parses
 	}{
-		{core.NodeDTO{}, "NodeDTO", 31},
+		{core.NodeDTO{}, "NodeDTO", 35},
 		{core.ImageDTO{}, "ImageDTO", 18},
 		{core.PreviewRowDTO{}, "PreviewRowDTO", 12},
-		{core.PatchNodeRequest{}, "PatchNodeRequest", 8},
+		{core.PatchNodeRequest{}, "PatchNodeRequest", 9},
 		{core.InventoryImportResultDTO{}, "InventoryImportResultDTO", 8},
 		{core.InventoryImportItemDTO{}, "InventoryImportItemDTO", 5},
 		{core.InventoryImportIssueDTO{}, "InventoryImportIssueDTO", 3},
@@ -76,6 +76,12 @@ func TestGoDTOsMatchTypeScript(t *testing.T) {
 		{core.NodeClockDTO{}, "NodeClockDTO", 12},
 		{core.TimeDTO{}, "TimeDTO", 5},
 		{core.TimeConfigDTO{}, "TimeConfigDTO", 4},
+		// NVIDIA UEFI Unlocker (docs/PLANS/nv-uefi-unlocker.md, migration 009).
+		{core.UnlockerConfigDTO{}, "UnlockerConfigDTO", 7},
+		{core.UpdateUnlockerConfigRequest{}, "UpdateUnlockerConfigRequest", 7},
+		{core.UnlockerFamilyStatusDTO{}, "UnlockerFamilyStatusDTO", 4},
+		{core.UnlockerPrepareRequest{}, "UnlockerPrepareRequest", 2},
+		{core.UnlockerStatusDTO{}, "UnlockerStatusDTO", 8},
 	}
 	for _, c := range cases {
 		goFields := goJSONFields(c.goValue)

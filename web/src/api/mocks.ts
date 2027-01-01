@@ -55,11 +55,14 @@ import type {
   SettingsDTO,
   TimeDTO,
   TimeSettingsDTO,
+  UnlockerPrepareRequest,
+  UnlockerStatusDTO,
   UpdateClusterAddonRequest,
   UpdateClusterRequest,
   UpdateImageRequest,
   UpdateSettingsRequest,
   UpdateTimeSettingsRequest,
+  UpdateUnlockerConfigRequest,
   UpstreamNTPDTO,
   NodeClockDTO,
 } from './types';
@@ -664,6 +667,29 @@ const seedTimeSettings: TimeSettingsDTO = {
   rtc_sync: false,
 };
 
+const seedUnlockerStatus: UnlockerStatusDTO = {
+  available: true,
+  version: 'v2.3.0-rc7',
+  preparing: false,
+  boot_efi_ready: true,
+  families: [
+    { family: 'tu10x', ready: false, missing_files: ['tu10x-fsp.bin', 'tu10x-payload.bin'], total_bytes: 0 },
+    { family: 'tu11x', ready: false, missing_files: ['tu11x-fsp.bin'], total_bytes: 0 },
+    { family: 'ga102', ready: true, total_bytes: 4_194_304 },
+    { family: 'ad102', ready: false, missing_files: ['ad102-fsp.bin'], total_bytes: 0 },
+  ],
+  config: {
+    mode: 'off',
+    countdown_sec: 3,
+    reconnect: 'on',
+    quadro: false,
+    fail_policy: 'continue',
+    tu10x_payload: 'all-gates',
+    extra_tx_ini: '',
+  },
+  eligible_nodes: 0,
+};
+
 // Seeded kubeconfig blobs: only clusters whose control-plane has uploaded one
 // have an entry (the UI download button stays disabled until then, mirroring
 // the server's 409). cluster-alpha's CP is up, so it has one.
@@ -1057,6 +1083,7 @@ const state = {
   health: mkHealth(),
   settings: seedSettings,
   time: seedTimeSettings,
+  unlocker: seedUnlockerStatus,
 };
 
 /** Write-only mock BMC secrets; never included in a NodeDTO response. */
@@ -1701,6 +1728,9 @@ export const mockApi = {
     }
     if (patch.bmc_ip !== undefined) n.bmc_ip = patch.bmc_ip;
     if (patch.bmc_user !== undefined) n.bmc_user = patch.bmc_user;
+    if (patch.unlocker_tx_ini !== undefined) {
+      n.unlocker_tx_ini = patch.unlocker_tx_ini.trim() || undefined;
+    }
     if (patch.bmc_password !== undefined) {
       if (patch.bmc_password === '') {
         bmcPasswords.delete(id);
@@ -2223,5 +2253,40 @@ export const mockApi = {
     }
     const nextSeq = window.length > 0 ? window[window.length - 1].seq : after;
     return clone({ lines: window, next_seq: nextSeq, evicted: logEvicted });
+  },
+
+  // --- NVIDIA UEFI Unlocker ---------------------------------------------------
+  async getUnlockerStatus(): Promise<UnlockerStatusDTO> {
+    await delay(60);
+    return clone(state.unlocker);
+  },
+
+  async updateUnlockerConfig(req: UpdateUnlockerConfigRequest): Promise<UnlockerStatusDTO> {
+    await delay();
+    const cfg = state.unlocker.config;
+    if (req.mode !== undefined) cfg.mode = req.mode;
+    if (req.countdown_sec !== undefined) cfg.countdown_sec = req.countdown_sec;
+    if (req.reconnect !== undefined) cfg.reconnect = req.reconnect;
+    if (req.quadro !== undefined) cfg.quadro = req.quadro;
+    if (req.fail_policy !== undefined) cfg.fail_policy = req.fail_policy;
+    if (req.tu10x_payload !== undefined) cfg.tu10x_payload = req.tu10x_payload;
+    if (req.extra_tx_ini !== undefined) cfg.extra_tx_ini = req.extra_tx_ini;
+    return clone(state.unlocker);
+  },
+
+  async prepareUnlockerAssets(req?: UnlockerPrepareRequest): Promise<UnlockerStatusDTO> {
+    await delay();
+    const requested = req?.families && req.families.length > 0 ? req.families : ['all'];
+    const wantAll = requested.includes('all');
+    for (const f of state.unlocker.families) {
+      if (wantAll || requested.includes(f.family)) {
+        f.ready = true;
+        f.missing_files = undefined;
+        if (f.total_bytes === 0) f.total_bytes = 3_670_016;
+      }
+    }
+    state.unlocker.preparing = false;
+    state.unlocker.last_error = undefined;
+    return clone(state.unlocker);
   },
 };

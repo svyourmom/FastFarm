@@ -28,6 +28,7 @@ import (
 	"github.com/svyourmom/fastfarm/internal/plugins"
 	"github.com/svyourmom/fastfarm/internal/pxe"
 	"github.com/svyourmom/fastfarm/internal/store"
+	"github.com/svyourmom/fastfarm/internal/unlocker"
 	"github.com/svyourmom/fastfarm/web"
 )
 
@@ -278,6 +279,14 @@ func run() error {
 		}),
 	)
 
+	unlockerMgr := unlocker.NewManager(cfg.UnlockerDir,
+		unlocker.WithBinDir(cfg.UnlockerBinDir),
+		unlocker.WithEventBus(bus),
+	)
+	if err := unlockerMgr.EnsureBaseAssets(); err != nil {
+		logf("fastfarm: warning: unlocker base assets: %v", err)
+	}
+
 	opts := []api.Option{
 		api.WithBuilder(imgBuilder),
 		api.WithBuildQueue(buildQueue),
@@ -290,6 +299,7 @@ func run() error {
 		api.WithDiscoveryDir(cfg.DiscoveryDir),
 		api.WithGitSync(git),
 		api.WithPlugins(pluginsSvc),
+		api.WithUnlocker(unlockerMgr),
 	}
 	// Decision D4 (docs/PLANS/builtin-dhcp-gateway.md): with the built-in
 	// gateway active, node-facing asset URLs (iPXE scripts, checkin replies,
