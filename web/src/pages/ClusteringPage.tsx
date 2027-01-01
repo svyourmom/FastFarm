@@ -430,19 +430,20 @@ type ClusterRebootTarget =
   | { mode: 'pending'; targets: Array<{ nodeId: string; mac: string }> };
 
 function gpuImageForNode(n: NodeDTO, k8sImgs: ImageDTO[]): string {
-  const gpuTag = n.tags.includes('#nvidia')
-    ? '#nvidia'
-    : n.tags.includes('#amd')
-      ? '#amd'
-      : undefined;
-  if (!gpuTag) return '';
-  const match = k8sImgs.find(
-    (i) =>
-      i.tags.some((t) => t.tag === '#k8s') &&
-      i.tags.some((t) => t.tag === gpuTag) &&
-      (!n.arch || !i.arch || i.arch === n.arch),
-  );
-  return match?.id ?? '';
+  const desiredTags: string[] = [];
+  if (n.tags.includes('#nvdriver')) desiredTags.push('#nvdriver');
+  if (n.tags.includes('#nvidia')) desiredTags.push('#nvidia');
+  if (n.tags.includes('#amd')) desiredTags.push('#amd');
+  for (const gpuTag of desiredTags) {
+    const match = k8sImgs.find(
+      (i) =>
+        i.tags.some((t) => t.tag === '#k8s') &&
+        i.tags.some((t) => t.tag === gpuTag) &&
+        (!n.arch || !i.arch || i.arch === n.arch),
+    );
+    if (match) return match.id;
+  }
+  return '';
 }
 
 function ClusterDetail({
@@ -874,15 +875,22 @@ function ClusterDetail({
   };
 
   // Inline warning (D5): an enabled operator whose GPU-tagged members boot an
-  // image without the matching tag (e.g. the plain Alpine k8s image).
-  const memberImageWarning = (tag: '#nvidia' | '#amd', recipe: string): string | undefined => {
+  // image without a matching GPU driver tag (e.g. the plain Alpine k8s image).
+  // For NVIDIA, both #nvidia (k8s-nvidia) and #nvdriver (k8s-nvdriver) satisfy
+  // the check so opt-in nvdriver images don't need #nvidia in image.yaml.
+  const memberImageWarning = (
+    tag: '#nvidia' | '#amd',
+    acceptedImageTags: readonly string[],
+    recipe: string,
+  ): string | undefined => {
     const offenders = memberList.filter((m) => {
       if (!m.node?.tags.includes(tag)) return false;
-      const img = imagesById.get(m.node.pinned_image_id ?? cluster.image_id ?? '');
-      return img !== undefined && !img.tags.some((t) => t.tag === tag);
+      const img = imagesById.get(m.image_id || m.node.pinned_image_id || cluster.image_id || '');
+      return img !== undefined && !img.tags.some((t) => acceptedImageTags.includes(t.tag));
     });
     if (offenders.length === 0) return undefined;
-    return `${offenders.length} ${tag}-tagged member${offenders.length === 1 ? '' : 's'} boot an image without the ${tag} tag — switch them to ${recipe} (per-node image override above) or the operator will find no GPUs.`;
+    const verb = offenders.length === 1 ? 'boots' : 'boot';
+    return `${offenders.length} ${tag}-tagged member${offenders.length === 1 ? '' : 's'} ${verb} an image without a ${acceptedImageTags.join(' / ')} tag — switch them to ${recipe} (per-node image override above) or the operator will find no GPUs.`;
   };
 
   const onAddonSaved = () => {
@@ -1070,7 +1078,9 @@ function ClusterDetail({
               const effImgId = rowImageId || cluster.image_id || '';
               const effImg = effImgId ? imagesById.get(effImgId) : undefined;
               const archMismatch = Boolean(n.arch && effImg?.arch && n.arch !== effImg.arch);
-              const badges = n.tags.filter((t) => t === '#nvidia' || t === '#amd' || t === '#k8s');
+              const badges = n.tags.filter(
+                (t) => t === '#nvidia' || t === '#nvdriver' || t === '#amd' || t === '#k8s',
+              );
 
               return (
                 <div
@@ -1140,6 +1150,7 @@ function ClusterDetail({
                       <option key={i.id} value={i.id}>
                         {i.name}
                         {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
+                        {i.tags.some((t) => t.tag === '#nvdriver') ? ' · nvdriver' : ''}
                         {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
                         {imageBuildSuffix(i)}
                       </option>
@@ -1198,6 +1209,7 @@ function ClusterDetail({
                     <option key={i.id} value={i.id}>
                       {i.name}
                       {i.tags.some((t) => t.tag === '#nvidia') ? ' · nvidia' : ''}
+                      {i.tags.some((t) => t.tag === '#nvdriver') ? ' · nvdriver' : ''}
                       {i.tags.some((t) => t.tag === '#amd') ? ' · amd' : ''}
                       {imageBuildSuffix(i)}
                     </option>
@@ -1350,7 +1362,15 @@ function ClusterDetail({
               clusterId={cluster.id}
               addon={nvAddon}
               vendor="nvidia"
-              imageWarning={nvAddon.enabled ? memberImageWarning('#nvidia', 'k8s-nvidia-x86_64') : undefined}
+              imageWarning={
+                nvAddon.enabled
+                  ? memberImageWarning(
+                      '#nvidia',
+                      ['#nvidia', '#nvdriver'],
+                      'k8s-nvidia-x86_64 or k8s-nvdriver-x86_64',
+                    )
+                  : undefined
+              }
               onSaved={onAddonSaved}
             />
           )}
@@ -1359,7 +1379,9 @@ function ClusterDetail({
               clusterId={cluster.id}
               addon={amdAddon}
               vendor="amd"
-              imageWarning={amdAddon.enabled ? memberImageWarning('#amd', 'k8s-rocm-x86_64') : undefined}
+              imageWarning={
+                amdAddon.enabled ? memberImageWarning('#amd', ['#amd'], 'k8s-rocm-x86_64') : undefined
+              }
               onSaved={onAddonSaved}
             />
           )}
