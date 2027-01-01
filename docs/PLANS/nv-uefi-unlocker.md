@@ -12,7 +12,7 @@ Add opt-in, zero-disk **UEFI pre-driver NVIDIA GPU unlocking** (`physicsdolphin/
 1. **Zero USB sticks & zero local disk writes**: iPXE loads `BOOTX64.EFI`, a generated `\tx.ini`, and only the `.bin` firmware/payload assets matching the node's discovered GPU family(ies) into RAM via `imgfetch`, executes `BOOTX64.EFI` with `exit_fw = true` + `no_log = true`, reclaims the NIC when `BOOTX64.EFI` returns `EFI_SUCCESS`, frees the assets with `imgfree`, and immediately boots Linux (`k8s-nvdriver-x86_64` or any other assigned `x86_64` image).
 2. **Bundled toolchain, zero proprietary blobs in git/GHCR**: FastFarm's `Dockerfile` compiles `nv-uefi-unlocker`'s `assets` CLI (native `amd64`/`arm64` musl) and `BOOTX64.EFI` (`x86_64-unknown-uefi`, `--features tx`) from a pinned upstream ref. Proprietary NVIDIA firmware inputs are **never** committed or baked into the container image; instead, FastFarm downloads, SHA-256-verifies, and extracts them on-demand into `/data/unlocker/` (also supporting offline drop-in).
 3. **Global opt-in + per-node flexibility**: Disabled by default (`mode = "off"`). Operators choose `off` | `tagged` (`#nv-unlock` manual tag) | `all` (every eligible UEFI `x86_64` node with an in-scope GPU), with `#no-nv-unlock` as an unconditional per-node deny tag. Clean UI controls cover safe universal knobs (`countdown_sec`, `reconnect`, `quadro`), paired with a syntax-validated optional **Extra `tx.ini` lines** field (global + per-node override) so community testers can exercise ReBAR (`rebar = auto`), Turing core recovery (`tpc_unlock = all-off`, `gpc_unlock = all-off`), `msix`, or `select_bdf` without waiting on new FastFarm UI widgets.
-4. **End-to-end `k8s-nvdriver` verification & Kubernetes scheduling**: `x86_64/k8s-nvdriver` prevents Linux PCIe D3cold relock via udev, runs pinned read-only `diag-unlock.py` when `FF_NV_UNLOCK=1` is passed on `/proc/cmdline`, ships per-GPU `UNLOCKED`/`LOCKED` verdicts to FastFarm's unified `/logs`, and exposes `fastfarm.dev/nv-unlocked=true` as a k3s node label so workloads can target verified-unlocked GPUs via `nodeSelector`.
+4. **End-to-end `k8s-nvdriver` verification, Inventory verdict badge & Kubernetes scheduling**: `x86_64/k8s-nvdriver` prevents Linux PCIe D3cold relock via udev, runs pinned read-only `diag-unlock.py` when `FF_NV_UNLOCK=1` is passed on `/proc/cmdline`, ships per-GPU `UNLOCKED`/`LOCKED` verdicts to FastFarm's unified `/logs`, reports the live per-boot verdict (`unlocked` | `locked` | `partial` | `error` + detail) via `fastfarm-ready` heartbeats so **Node Inventory** displays an **Unlock Verdict** badge directly in the Node Inspector (cleared on reboot/offline since unlock state is volatile), and exposes `fastfarm.dev/nv-unlocked=true` as a k3s node label so workloads can target verified-unlocked GPUs via `nodeSelector`.
 
 ### Explicit Non-Goals for v1
 
@@ -34,7 +34,7 @@ Add opt-in, zero-disk **UEFI pre-driver NVIDIA GPU unlocking** (`physicsdolphin/
 | **D4** | Per-node GPU family selection | Pure PCI Device ID matcher in `internal/unlocker` over `HardwareReport.PCIDevices` (vendor `0x10de`, class `0x03xx`), mirroring `loader/src/main.rs::asset_family()` verbatim (`tu10x`, `tu11x`, `ga102`, `ad102`). | A node only downloads assets for the GPU family(ies) physically installed (~29 MB Turing / ~85 MB Ampere or Ada — < 1 s over 1 GbE HTTP). Mixed-generation rigs get the deduplicated union (e.g., shared `scrubber_ad10x.bin`); non-GPU or out-of-scope GPU nodes skip the unlocker cleanly. |
 | **D5** | `tx.ini` configuration surface | Safe structured global knobs (`countdown_sec`, `reconnect`, `quadro`, `fail_policy`) + **optional `extra_tx_ini` text** (global default + per-node override on `nodes.unlocker_tx_ini`, migration `009`), validated by Go before saving and merged cleanly at render time (`GET /boot/{mac}/unlocker.ini`). Always enforces `exit_fw = true` and `no_log = true`; refuses `output = quiet` (which upstream rejects when `no_log = true`) and reserved keys. | Keeps the UI clean for 95% of users while letting open-source testers immediately try any upstream `tx.ini` feature (`rebar = auto`, `rebar_realloc = best-effort`, `tpc_unlock = all-off`, `gpc_unlock = all-off`, `msix = true`, `select_bdf = ...`) per node without FastFarm UI churn. |
 | **D6** | NIC / early-reconnect & fail-safe posture | Always stage a 1-byte `tx-no-early-reconnect.txt` alongside `tx.ini` (bench marker skipping `reconnect_block_devices("EARLY")`, no `tx.ini` conflict). Default `fail_policy = "continue"` (`|| goto ff_unlock_fail` → `imgfree` → normal Linux boot); optional `"halt"` for strict validation benches. | Prevents unnecessary recursive `ConnectController` churn over PCI/NIC handles before returning to iPXE, and guarantees a transient HTTP or EFI error never leaves a headless node unbootable. |
-| **D7** | `k8s-nvdriver` verification & K8s label | Bake pinned `diag-unlock.py` into `x86_64/k8s-nvdriver` (`/usr/local/sbin/nv-diag-unlock`), add a udev rule keeping NVIDIA PCIe devices in `D0` (`power/control="on"`), run `nv-unlock-verify.service` when `FF_NV_UNLOCK=1` is on `/proc/cmdline` (shipping per-GPU verdicts to `/api/v1/nodes/{mac}/logs?source=agent`), and pass `--node-label fastfarm.dev/nv-unlocked=true` from `k8s-agent` when verified unlocked. | Solves headless D3cold relock automatically, gives operators zero-SSH visibility into unlock outcomes directly in FastFarm's `/logs`, and lets Kubernetes users schedule GPU workloads onto verified-unlocked nodes. |
+| **D7** | `k8s-nvdriver` verification, Inventory verdict badge & K8s label | Bake pinned `diag-unlock.py` into `x86_64/k8s-nvdriver` (`/usr/local/sbin/nv-diag-unlock`), add a udev rule keeping NVIDIA PCIe devices in `D0` (`power/control="on"`), run `nv-unlock-verify.service` when `FF_NV_UNLOCK=1` is on `/proc/cmdline` (shipping per-GPU verdicts to `/api/v1/nodes/{mac}/logs?source=agent` and writing `/run/fastfarm/nv-unlock-state` for `fastfarm-ready` heartbeats), and pass `--node-label fastfarm.dev/nv-unlocked=true` from `k8s-agent` when verified unlocked. FastFarm persists the per-boot verdict (`nodes.nv_unlock_status` / `nodes.nv_unlock_detail`), surfaces it as a badge in `InventoryPage`, and clears it on PXE/Discovery re-entry and `MarkOfflineBefore` (mirroring `k8s_ready`). | Solves headless D3cold relock automatically, closes the UX loop right in `InventoryPage` (no jumping to `/logs` or `kubectl` after toggling `#nv-unlock` and rebooting), never shows stale badges across cold power-cycles, and lets Kubernetes users schedule GPU workloads onto verified-unlocked nodes. |
 | **D8** | Audit & regression gates | Update `test/e2e/audit_routes_test.go` and `test/e2e/audit_contracts_test.go` with exact new route/DTO counts; add an OVMF QEMU dry-run (`dry_run = true` + `exit_fw = true`) PXE smoke test proving iPXE → `BOOTX64.EFI` → `EFI_SUCCESS` → `imgfree` → Linux boot end-to-end without requiring physical NVIDIA hardware in CI. | Preserves FastFarm's automated Go↔TS and route-coverage tripwires and gives CI real UEFI execution coverage of the iPXE chain-and-return path. |
 
 ---
@@ -47,7 +47,7 @@ Exact mirror of `nv-uefi-unlocker/loader/src/main.rs::asset_family`:
 
 | Family | GPUs | PCI Device ID Ranges (`vendor == 0x10de`, base class `0x03`) | Required Assets |
 | :--- | :--- | :--- | :--- |
-| `tu10x` | RTX 20 (TU102/104/106, TITAN/Quadro RTX, CMP 40/50HX) | `0x1e02..=0x1f80` | `booter_load_tu10x.bin`, `gsp_boot_desc_tu10x.bin`, `gsp_boot_tu10x.bin`, `fwimage_tu10x.bin`, `fwsignature_tu10x.bin`, `sec2_bl_tu10x.bin`, `v67-tu10x-four-plm.bin` *(+ `v67-cmp40hx-gen3.bin` if `cmp_gen3` enabled)* |
+| `tu10x` | RTX 20 (TU102/104/106, TITAN/Quadro RTX, CMP 40/50HX) | `0x1e02..=0x1f80` | `booter_load_tu10x.bin`, `gsp_boot_desc_tu10x.bin`, `gsp_boot_tu10x.bin`, `fwimage_tu10x.bin`, `fwsignature_tu10x.bin`, `sec2_bl_tu10x.bin`, `v67-tu10x-four-plm.bin` *(plus `v67-cmp40hx-gen3.bin`, always staged alongside `tu10x` and fetched by iPXE when `cmp_gen3` is active in the node's effective `tx.ini`)* |
 | `tu11x` | GTX 16 (TU116/117), CMP 30HX | `0x1f81..=0x1fff`, `0x2182..=0x21d1` | `booter_load_tu11x.bin`, `gsp_boot_desc_tu11x.bin`, `gsp_boot_tu11x.bin`, `fwimage_tu11x.bin`, `fwsignature_tu11x.bin`, `sec2_bl_tu11x.bin`, `v67-tu11x-four-plm.bin` |
 | `ga102` | RTX 30 (GA102/103/104/106/107, CMP 70/90HX) | `0x2200..=0x223f`, `0x2400..=0x25ff` | `booter_load_ga102.bin`, `gsp_boot_desc_ga102.bin`, `gsp_boot_ga102.bin`, `fwimage_ga102.bin`, `fwsignature_ga102.bin`, `scrubber_ad10x.bin`, `v67-ga102-four-plm.bin` |
 | `ad102` | RTX 40 (AD102/103/104/106/107) | `0x2600..=0x28ff` | `booter_load_ad102.bin`, `gsp_boot_desc_ad102.bin`, `gsp_boot_ad102.bin`, `fwimage_ad102.bin`, `fwsignature_ad102.bin`, `scrubber_ad10x.bin`, `v67-ad102-four-plm.bin` |
@@ -108,7 +108,7 @@ initrd http://<host>:<port>/assets/<image_id>/initrd.img
 boot
 ```
 
-*(When `fail_policy == "halt"`, `:ff_unlock_fail` runs `imgfree`, prints an error, and executes `exit 1` instead of falling through to `:ff_boot`.)*
+*(When `fail_policy == "halt"`, `:ff_unlock_fail` runs `imgfree`, prints an error, and executes `exit 1` instead of falling through to `:ff_boot`. When `fail_policy == "continue"`, `:ff_unlock_fail` intentionally falls through to `:ff_boot` with `FF_NV_UNLOCK=1` still on `/proc/cmdline`: this causes `nv-unlock-verify.service` to run read-only `nv-diag-unlock`, log `LOCKED` to `/logs`, and report `nv_unlock_status: "locked"` back to **Node Inventory** instead of staying silent. `docs/UEFI_UNLOCKER.md` explicitly documents that a `LOCKED` verdict can therefore mean either a pre-boot UEFI failure/skip or an in-OS driver FLR / D3cold relock.)*
 
 ---
 
@@ -118,10 +118,12 @@ boot
 
 ```sql
 -- 009_nv_unlocker.sql — Per-node optional nv-uefi-unlocker tx.ini overrides
--- (docs/PLANS/nv-uefi-unlocker.md). Global unlocker config lives in the
--- existing key/value settings table.
+-- and per-boot live unlock verdict telemetry (docs/PLANS/nv-uefi-unlocker.md).
+-- Global unlocker config lives in the existing key/value settings table.
 
 ALTER TABLE nodes ADD COLUMN unlocker_tx_ini TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN nv_unlock_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE nodes ADD COLUMN nv_unlock_detail TEXT NOT NULL DEFAULT '';
 ```
 
 Global settings keys persisted in the existing `settings` table (`internal/core/types.go`):
@@ -139,16 +141,25 @@ Manual node tag constants (`internal/core/types.go`):
 
 ### 4.2 Core Types (`internal/core/types.go`), DTOs (`internal/core/dto.go`) & TS Mirror (`web/src/api/types.ts`)
 
-1. **`core.Node`** (+1 field):
+1. **`core.Node`** (+3 fields):
    - `UnlockerTxINI string` (`json:"unlocker_tx_ini,omitempty"`)
-2. **`core.NodePatch`** (+1 pointer field):
+   - `NvUnlockStatus string` (`json:"nv_unlock_status,omitempty"` — `""` | `"unlocked"` | `"locked"` | `"partial"` | `"error"`; cleared on PXE/Discovery re-entry and `MarkOfflineBefore`)
+   - `NvUnlockDetail string` (`json:"nv_unlock_detail,omitempty"` — bounded ≤ 256 chars, sanitized)
+2. **`core.ReadyRequest`** (+2 additive `omitempty` fields — old agents omit both unchanged):
+   - `NvUnlockStatus string` (`json:"nv_unlock_status,omitempty"`)
+   - `NvUnlockDetail string` (`json:"nv_unlock_detail,omitempty"`)
+3. **`core.NodePatch`** (+1 pointer field):
    - `UnlockerTxINI *string`
-3. **`core.NodeDTO`** (`31 → 33` fields; mirror 1:1 in `web/src/api/types.ts`):
+4. **`core.NodeDTO`** (`31 → 35` fields; mirror 1:1 in `web/src/api/types.ts`):
    - `UnlockerFamilies []string` (`json:"unlocker_families,omitempty"` — derived on read from latest `HardwareReport` when present)
    - `UnlockerTxINI string` (`json:"unlocker_tx_ini,omitempty"`)
-4. **`core.PatchNodeRequest`** (`8 → 9` fields; mirror 1:1 in `web/src/api/types.ts`):
+   - `NvUnlockStatus string` (`json:"nv_unlock_status,omitempty"`)
+   - `NvUnlockDetail string` (`json:"nv_unlock_detail,omitempty"`)
+5. **`core.PatchNodeRequest`** (`8 → 9` fields; mirror 1:1 in `web/src/api/types.ts`):
    - `UnlockerTxINI *string` (`json:"unlocker_tx_ini,omitempty"`)
-5. **Unlocker DTOs (`internal/core/dto.go` ↔ `web/src/api/types.ts`)**:
+6. **`core.Store` (`internal/core/ports.go`)** (+1 method, mirroring `MarkK8sState`):
+   - `MarkNvUnlockState(ctx context.Context, mac, status, detail string) error`
+7. **Unlocker DTOs (`internal/core/dto.go` ↔ `web/src/api/types.ts`)**:
    - `UnlockerConfigDTO` (7 fields): `mode`, `countdown_sec`, `reconnect`, `quadro`, `fail_policy`, `tu10x_payload`, `extra_tx_ini`
    - `UpdateUnlockerConfigRequest` (7 optional pointer fields matching `UnlockerConfigDTO`)
    - `UnlockerFamilyStatusDTO` (4 fields): `family`, `ready`, `missing_files`, `total_bytes`
@@ -167,13 +178,14 @@ Manual node tag constants (`internal/core/types.go`):
   - `internal/store/migrations/009_nv_unlocker.sql` *(new)*
   - `internal/core/types.go`
   - `internal/core/dto.go`
+  - `internal/core/ports.go`
   - `web/src/api/types.ts`
   - `test/e2e/audit_contracts_test.go`
 - **Deliverables**:
   1. Add `009_nv_unlocker.sql`.
-  2. Add setting/tag constants, `Node.UnlockerTxINI`, `NodePatch.UnlockerTxINI`, and the 5 unlocker DTOs to `internal/core/{types,dto}.go`.
+  2. Add setting/tag constants, `Node.{UnlockerTxINI,NvUnlockStatus,NvUnlockDetail}`, `ReadyRequest.{NvUnlockStatus,NvUnlockDetail}`, `NodePatch.UnlockerTxINI`, `Store.MarkNvUnlockState`, and the 5 unlocker DTOs to `internal/core/{types,dto,ports}.go`.
   3. Mirror all new/updated interfaces 1:1 in `web/src/api/types.ts`.
-  4. Update `test/e2e/audit_contracts_test.go` (`NodeDTO` `31 → 33`, `PatchNodeRequest` `8 → 9`, plus the 5 new unlocker DTOs).
+  4. Update `test/e2e/audit_contracts_test.go` (`NodeDTO` `31 → 35`, `PatchNodeRequest` `8 → 9`, plus the 5 new unlocker DTOs).
 - **Exit Gate**: `gofmt -l .`, `go vet ./...`, `go test -race ./internal/core/... ./test/e2e -run TestGoDTOsMatchTypeScript`, `cd web && npm run typecheck`.
 
 ---
@@ -185,7 +197,7 @@ Manual node tag constants (`internal/core/types.go`):
   - `internal/unlocker/txini.go`, `internal/unlocker/txini_test.go` *(new)*
   - `internal/unlocker/manifest.go` *(new)* — pinned NVIDIA source URLs, SHA-256 hashes, V67 payload readback pins (mirroring `nv-uefi-unlocker/assets/src/manifest.rs` + `make-usbroot.sh`)
   - `internal/unlocker/manager.go`, `internal/unlocker/manager_test.go` *(new)* — resumable HTTP download + SHA-256 gate + `nvuu-assets` execution + readback verification + atomic swap into `/data/unlocker/assets/` + offline drop-in detection
-  - `internal/store/nodes.go`, `internal/store/nodes_test.go` (persist & patch `nodes.unlocker_tx_ini`)
+  - `internal/store/nodes.go`, `internal/store/nodes_test.go` (persist & patch `nodes.unlocker_tx_ini`, implement `MarkNvUnlockState`, and clear `nv_unlock_status`/`nv_unlock_detail` in `MarkOfflineBefore`)
 - **Deliverables**:
   1. `DetectFamilies(report core.HardwareReport) []string` and `FilesForFamilies(families []string, cmpGen3 bool) []string` with full unit tests covering every boundary PCI ID (`0x1e02`, `0x1f80`, `0x1f81`, `0x1fff`, `0x2182`, `0x21d1`, `0x2200`, `0x223f`, `0x2240` audio excluded, `0x2330` Hopper excluded, `0x20b0` GA100 excluded, `0x2600..0x28ff`, `0x2b85` Blackwell excluded, mixed-gen rigs).
   2. `ValidateExtraTxINI(raw string) error` and `RenderTxINI(global core.UnlockerConfigDTO, nodeOverride string) (string, error)` with unit tests for UTF-16 BOM rejection, reserved key refusal, `output = quiet` refusal, duplicate non-repeatable key refusal, repeatable key preservation, and per-node key override semantics.
@@ -211,6 +223,8 @@ Manual node tag constants (`internal/core/types.go`):
   1. `internal/pxe/ipxe.go`: add `UnlockerParams` (`BaseURL`, `TxINIPath`, `AssetFiles`, `Families`, `FailHalt`) to `ImageParams`; render the `iseq ${platform} efi` guarded preamble + `imgfetch` + `chain` + `imgfree` + `:ff_boot` flow when non-nil (leaving existing output byte-identical when nil).
   2. `internal/api/boot_handlers.go`:
      - In `handleIPXEScript`: when serving `ScriptImage` for an `x86_64` node, evaluate unlocker eligibility (`mode`, `#nv-unlock` / `#no-nv-unlock`, latest `HardwareReport` families, staged asset readiness). When eligible, populate `imgParams.Unlocker`, append `FF_NV_UNLOCK=1` to `KernelArgs`, and log/publish the selected family list. If opted in (`#nv-unlock`) but assets for its family are missing, log a clear warning and boot normally (never brick a node).
+     - Add `clearStaleNvUnlockState` (called right alongside `clearStaleK8sState` on PXE/Discovery re-entry) so volatile unlock badges never linger across reboots.
+     - In `handleReady`: accept additive `req.NvUnlockStatus` (validated against `unlocked`|`locked`|`partial`|`error`) + `req.NvUnlockDetail` (sanitized & capped to 256 chars) and persist best-effort via `s.st.MarkNvUnlockState`, logging transitions.
      - Add `GET /boot/{mac}/unlocker.ini` returning rendered `text/plain` `\tx.ini` (`404` for unknown MAC).
      - Extend `GET /assets/{image_id}/{file}` to accept `imageID == "unlocker"` with a strict whitelist of known unlocker asset filenames (`BOOTX64.EFI`, `tx-no-early-reconnect.txt`, and the exact per-family `.bin` set), keeping single-segment path traversal guards intact and `handleSPA` unaffected.
   3. `internal/api/unlocker_handlers.go`:
@@ -218,7 +232,7 @@ Manual node tag constants (`internal/core/types.go`):
      - `PATCH /api/v1/unlocker` — validate & persist global settings in SQLite `settings`.
      - `POST /api/v1/unlocker/prepare` — start background `Manager.Prepare(...)` (`202 Accepted`, `409` if already running, `501` if unwired).
   4. `internal/api/node_handlers.go`:
-     - Populate `NodeDTO.UnlockerFamilies` (from latest `HardwareReport`) and `NodeDTO.UnlockerTxINI`.
+     - Populate `NodeDTO.UnlockerFamilies` (from latest `HardwareReport`), `NodeDTO.UnlockerTxINI`, `NodeDTO.NvUnlockStatus`, and `NodeDTO.NvUnlockDetail`.
      - Validate `PatchNodeRequest.UnlockerTxINI` via `unlocker.ValidateExtraTxINI` before persisting.
   5. `cmd/fastfarm/{config,main}.go`:
      - Add `UnlockerDir` (`<data>/unlocker`), `UnlockerBinDir` (`FF_UNLOCKER_BIN_DIR`, default `/opt/fastfarm/unlocker` when present).
@@ -266,26 +280,35 @@ Manual node tag constants (`internal/core/types.go`):
   2. `web/src/pages/PxePage.tsx`: add **NVIDIA UEFI Unlocker** card:
      - Shows pinned `nv-uefi-unlocker` version, `BOOTX64.EFI` readiness, per-family status pills (`tu10x` RTX 20, `tu11x` GTX 16, `ga102` RTX 30, `ad102` RTX 40), and count of eligible `#nvidia` nodes.
      - **Stage Assets** button (with family picker or `All Families`, live `Preparing…` indicator, link to `/logs` for download/SHA-256 progress).
-     - Global **Mode** selector (`Off` / `Tagged Nodes (#nv-unlock)` / `All Eligible UEFI x86_64`), **Countdown (0–30s)**, **GOP Reconnect (`on`/`off`)**, **Quadro Override (`on`/`off`)**, **Failure Policy (`continue`/`halt`)**, and collapsible **Advanced: Extra `tx.ini` Lines** textarea with inline server validation feedback.
+     - Global **Mode** selector (`Off` / `Tagged Nodes (#nv-unlock)` / `All Eligible UEFI x86_64`), **Countdown (0–30s)**, **GOP Reconnect (`on`/`off`)**, **Quadro Override (`on`/`off`)**, **Failure Policy (`continue`/`halt`)**, and collapsible **Advanced** section containing:
+       - **TU10x Payload (`tu10x_payload`)**: `All-Gates (default — required for TPC/GPC unlock)` | `SS-Only (conservative 2-write)` with a note that changing it requires re-staging `tu10x` assets.
+       - **Extra `tx.ini` Lines** textarea with inline server validation feedback.
      - Explicit caution banner noting volatile per-boot replay, Secure Boot off requirement, and cold power-cycle recovery on hardware faults.
   3. `web/src/pages/InventoryPage.tsx`:
-     - In the Node Inspector for eligible `#nvidia` `x86_64` nodes: display detected unlocker family badge(s) (e.g. `ga102`), quick toggle button to add/remove `#nv-unlock` (or `#no-nv-unlock`), and a collapsible **Per-Node `tx.ini` Override** editor (calling `PATCH /api/v1/nodes/{id}` with `unlocker_tx_ini`).
+     - In the Node Inspector for eligible `#nvidia` `x86_64` nodes: display detected unlocker family badge(s) (e.g. `ga102`), live **Unlock Verdict badge** (`Unlocked` green / `Partial` amber / `Locked` red / `Error` red, with `nv_unlock_detail` tooltip/subtext when reported; omitted when unset), quick toggle button to add/remove `#nv-unlock` (or `#no-nv-unlock`), and a collapsible **Per-Node `tx.ini` Override** editor (calling `PATCH /api/v1/nodes/{id}` with `unlocker_tx_ini`).
+     - In the Node Inventory table row: show a compact unlock verdict chip alongside the node status when `nv_unlock_status` is non-empty so fleet unlock health is visible at a glance without leaving `/inventory`.
   4. `docs/UEFI_UNLOCKER.md` + normative doc sync:
-     - Document supported/unsupported GPU matrix, zero-disk iPXE boot flow, offline drop-in path (`/data/unlocker/assets/`), safe `tx.ini` recipes (ReBAR, Turing `tpc_unlock`/`gpc_unlock`, headless `reconnect = off`, multi-GPU `select_bdf`), `k8s-nvdriver` verification & `fastfarm.dev/nv-unlocked=true` pod scheduling, and cold-power-off recovery.
+     - Document supported/unsupported GPU matrix, zero-disk iPXE boot flow, offline drop-in path (`/data/unlocker/assets/`), safe `tx.ini` recipes (ReBAR, Turing `tpc_unlock`/`gpc_unlock`, `tu10x_payload` all-gates vs `ss`, headless `reconnect = off`, multi-GPU `select_bdf`), `k8s-nvdriver` verification & `fastfarm.dev/nv-unlocked=true` pod scheduling, and cold-power-off recovery.
+     - Explicitly explain that with `fail_policy = "continue"`, `FF_NV_UNLOCK=1` is still passed on fallback so `nv-unlock-verify.service` reports `LOCKED` cleanly — and therefore seeing **`LOCKED`** in `/logs` or on the Inventory badge can mean **either** a pre-boot UEFI failure/skip (asset fetch error, `BOOTX64.EFI` failure, or Legacy BIOS skip) **or** an in-OS relock (driver FLR on Turing or PCIe D3cold), with step-by-step instructions for distinguishing the two via UEFI console logs vs `dmesg`.
 - **Exit Gate**: `cd web && npm run typecheck && npm run build`, `go test -race ./test/e2e/...`.
 
 ---
 
-### Track E — `discovery/k8s-agent.sh` Optional Node-Label Handoff *(FastFarm repo)*
+### Track E — Node Agents (`discovery/fastfarm-ready.sh` & `discovery/k8s-agent.sh`) *(FastFarm repo)*
 
 - **Owned paths**:
+  - `discovery/fastfarm-ready.sh`, `packaging/default-image/fastfarm-ready.sh` *(kept byte-identical per `docs/CUSTOM_IMAGES.md`)*
   - `discovery/k8s-agent.sh`
   - `discovery/agents_test.go`
 - **Deliverables**:
-  1. Add support for an optional runtime node-label file (`/run/fastfarm/k3s-node-labels`, overrideable via `FF_K3S_NODE_LABELS_FILE`) containing `key=value` lines (strictly validated `[A-Za-z0-9._/-]+=[A-Za-z0-9._-]+`, zero single-quote characters in `k8s-agent.sh` so `Containerfile` embedding stays intact!).
-  2. When launching `k3s server` or `k3s agent`, append `--node-label <k>=<v>` for each valid entry (e.g. `fastfarm.dev/nv-unlocked=true`).
-  3. Unit tests in `discovery/agents_test.go` asserting valid labels are forwarded to both `k3s server` and `k3s agent` and malformed lines are ignored safely.
-- **Exit Gate**: `go test -race ./discovery/...`, zero single-quote check on `discovery/k8s-agent.sh`.
+  1. `discovery/fastfarm-ready.sh` (mirrored byte-identically to `packaging/default-image/fastfarm-ready.sh`, zero single-quote characters):
+     - Read optional `/run/fastfarm/nv-unlock-state` (overrideable via `FF_NV_UNLOCK_STATE_FILE`) using the same non-sourced `key=value` parser pattern as `/run/fastfarm/k8s-state` (`NV_UNLOCK_STATUS`, `NV_UNLOCK_DETAIL`).
+     - When `NV_UNLOCK_STATUS` is non-empty, include `"nv_unlock_status"` and `"nv_unlock_detail"` in `POST /api/v1/nodes/{mac}/ready` heartbeats (omitted unchanged when the file is absent).
+  2. `discovery/k8s-agent.sh` (zero single-quote characters):
+     - Add support for an optional runtime node-label file (`/run/fastfarm/k3s-node-labels`, overrideable via `FF_K3S_NODE_LABELS_FILE`) containing `key=value` lines (strictly validated `[A-Za-z0-9._/-]+=[A-Za-z0-9._-]+`).
+     - When launching `k3s server` or `k3s agent`, append `--node-label <k>=<v>` for each valid entry (e.g. `fastfarm.dev/nv-unlocked=true`).
+  3. Unit tests in `discovery/agents_test.go` asserting `nv-unlock-state` heartbeat reporting (and clean omission when absent), valid k3s label forwarding to both `k3s server` and `k3s agent`, malformed-line rejection, and `packaging/default-image/fastfarm-ready.sh` parity.
+- **Exit Gate**: `go test -race ./discovery/...`, `cmp -s discovery/fastfarm-ready.sh packaging/default-image/fastfarm-ready.sh`, zero single-quote check on both scripts.
 
 ---
 
@@ -304,8 +327,9 @@ Manual node tag constants (`internal/core/types.go`):
      - `After=nvdriver-devnodes.service` and `Before=k8s-agent.service` (fast read-only check, bounded `timeout 15`, non-fatal `|| true` so it can never block cluster join).
      - Exits `0` immediately unless `FF_NV_UNLOCK=1` is present in `/proc/cmdline` and at least one `0x10de` PCI device exists.
      - Runs `python3 /usr/local/sbin/nv-diag-unlock` (read-only BAR0 MMIO check), extracts per-GPU status (`UNLOCKED` / `LOCKED` / `OUT-OF-SCOPE`, device ID, BDF), and ships a concise summary to FastFarm via `POST $FF_SERVER/api/v1/nodes/$FF_MAC/logs?source=agent`.
+     - Writes `/run/fastfarm/nv-unlock-state` (`NV_UNLOCK_STATUS=unlocked|partial|locked|error` + concise `NV_UNLOCK_DETAIL=...`) so `fastfarm-ready` reports the live per-boot verdict to FastFarm's **Node Inventory** badge.
      - If ≥1 GPU reports `UNLOCKED`, writes `fastfarm.dev/nv-unlocked=true` to `/run/fastfarm/k3s-node-labels` (consumed by updated `k8s-agent` from Track E).
-  4. **Refresh embedded `k8s-agent`** in `x86_64/k8s-nvdriver/Containerfile` from Track E's `discovery/k8s-agent.sh` (picking up `/run/fastfarm/k3s-node-labels`).
+  4. **Refresh embedded `fastfarm-ready` and `k8s-agent`** in `x86_64/k8s-nvdriver/Containerfile` from Track E's `discovery/fastfarm-ready.sh` and `discovery/k8s-agent.sh` (picking up `/run/fastfarm/nv-unlock-state` and `/run/fastfarm/k3s-node-labels`).
   5. **Optional Ada 40-series OVR hook (strictly opt-in)**: document `FF_NV_OVR_RACE=1` as a follow-up/experimental opt-in only after baseline `SS0`/`SS1` + `nvidia_rs.ko` verification is complete on real 40-series silicon.
 
 ---
